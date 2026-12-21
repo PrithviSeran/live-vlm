@@ -1,0 +1,1128 @@
+"""Teaches Qwen4 to use the squares of a picture that changed, and measures whether it has learned.
+
+The engine gives the model a whole picture once and after that only the squares that changed. The model as it comes
+reads what is in those squares but takes them for another, smaller picture. Here the same model, given whole pictures,
+is the teacher, and a small addition to it is trained until the model given squares writes what the teacher wrote.
+
+Everything the model is given comes from the engine, which writes it down with `real export`: the tokens, the
+squares, and the position of each piece. Nothing of the engine's loop is rebuilt here. This file reads those pieces
+with the official Qwen4 code.
+
+    real export --model MODEL --cases CASES --out samples.json [--values 3]
+    tune.py check --model MODEL --samples samples.json --screens CASES --values samples.values.safetensors
+    tune.py score --model MODEL --samples samples.json --screens CASES --way whole --last-only --out teacher.json
+    real judge  --model MODEL --samples samples.json --answers teacher.json --out teacher.judged.json
+    tune.py train --model MODEL --samples samples.json --screens CASES --teacher teacher.judged.json --out adapter.safetensors
+    tune.py score --model MODEL --samples samples.json --screens CASES --way squares --thoughts teacher.json --adapter adapter.safetensors --out tuned.json
+    tune.py loss  --model MODEL --samples samples.json --screens CASES --way squares --teacher teacher.judged.json --adapter adapter.safetensors --out tuned.loss.json
+
+`check` is the proof that this file reads the pieces as the engine does: the picture values and the scores for the
+next token have to agree with the ones the engine wrote down. `score` writes the model's thought and answer, the
+right answer standing at every earlier moment as in the engine's own behaviour check; `real judge` says which are
+right. `loss` says how far the model is from writing the teacher's own words, for questions with no one right answer.
+
+What is trained is kept in 32-bit and saved on its own, and the model's own weights are never changed permanently:
+
+- rank-r strips (default rank 16: 21.2 million values on Qwen4-35B-A3B) across all 310 dense language-model
+  projections: every recurrent mixer (`linear_attn`: `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`),
+  every full attention layer (`self_attn`: `q_proj`, `k_proj`, `v_proj`, `o_proj`), and every always-on shared expert
+  (`mlp.shared_expert`: `gate_proj`, `up_proj`, `down_proj`). During evaluation, strips are merged into the base
+  weights with a bit-exact CPU backup so inference runs at full stock speed with zero extra GPU memory.
+
+`train --kl` blends hard cross-entropy with forward KL distillation against the frozen whole-picture teacher logits
+(computed free in the same teacher pass). `train --states` adds LLM-JEPA state alignment from `--state-from` onward
+(default 0.0; 0.5 aligns only the upper half of layers so lower layers stay free to re-anchor changed squares).
+`train --accum` accumulates gradients across multiple lessons per optimiser step.
+
+`probe` trains a lightweight 3-class trigger head (`quiet` / `act` / `speak`) on frozen last-token hidden states to
+measure how cleanly silence and action triggering can be decided before generating a single token.
+
+`gate` stops everything when what has been measured says that going on would be money wasted.
+
+The real model takes minutes to load, so several of these can be done with it loaded once:
+
+    tune.py many --model MODEL --jobs jobs.json
+
+where the file is a list such as `[{"what": "score", "samples": ..., "way": "whole", "out": ...}, {"what": "judge",
+...}]`, each with the options it would have on the command line. `judge` there runs the engine's own judge.
+"""
+
+import argparse
+import contextlib
+import functools
+import json
+import random
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from make_real import DTYPES, settle_ties
+from PIL import Image
+from safetensors.torch import load_file, save_file
+from torch import nn
+from transformers import DynamicCache, Qwen4MoeForConditionalGeneration, cache_utils, vision_utils
+
+# ---------------------------------------------------------------- the low-rank strips
+
+
+def write_json(path, obj, **kwargs):
+    """Atomic JSON write via sibling temp file + rename so SIGTERM/timeout never truncates saved progress."""
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, **kwargs))
+    tmp.replace(path)
+
+
+class Strip(nn.Module):
+    """A dense linear table with a 32-bit low-rank addition. Starts as zero so untrained strips change nothing.
+    Can optionally be folded into `linear.weight` with an exact CPU backup via `--merge`."""
+
+    def __init__(self, linear, rank):
+        super().__init__()
+        assert isinstance(linear, nn.Linear), f"expected nn.Linear, got {type(linear)}"
+        self.linear, self.on, self.merged, self._base = linear, False, False, None
+        new = lambda *shape: nn.Parameter(torch.zeros(*shape, device=linear.weight.device), requires_grad=False)
+        self.into, self.out = new(rank, linear.in_features), new(linear.out_features, rank)
+
+    def start(self):
+        self.unmerge()
+        nn.init.normal_(self.into, std=self.into.shape[-1] ** -0.5)
+        nn.init.zeros_(self.out)
+
+    def merge(self):
+        if not self.on or self.merged:
+            return 0.0, 0.0
+        with torch.no_grad():
+            self._base = self.linear.weight.detach().to(device="cpu", copy=True)
+            base_f = self.linear.weight.detach().float()
+            dw = self.out.detach().float() @ self.into.detach().float()
+            merged = (base_f + dw).to(self.linear.weight.dtype)
+            err_sq = ((merged.float() - base_f) - dw).pow(2).sum().item()
+            dw_sq = dw.pow(2).sum().item()
+            self.linear.weight.data.copy_(merged)
+        self.merged = True
+        return err_sq, dw_sq
+
+    def unmerge(self):
+        if not self.merged:
+            return
+        with torch.no_grad():
+            self.linear.weight.data.copy_(self._base.to(self.linear.weight.device))
+        self._base = None
+        self.merged = False
+
+    def forward(self, x):
+        y = self.linear(x)
+        if not self.on or self.merged:
+            return y
+        return y + nn.functional.linear(nn.functional.linear(x.float(), self.into), self.out).to(y.dtype)
+
+    def named(self):
+        return {"into": self.into, "out": self.out}
+
+
+def keep_states_while_learning():
+    """The official code writes each layer's new running state over the old one. Learning needs the old one once more,
+    on the way back. So while learning, the cache is handed a copy to write over, and the old state is left as it was."""
+    layer = cache_utils.LinearAttentionLayer
+    if getattr(layer, "_kept_states", False):
+        return
+    for name, held in (("update_conv_state", "conv_states"), ("update_recurrent_state", "recurrent_states")):
+
+        def update(self, states, state_idx=0, write=getattr(layer, name), held=held, **more):
+            kept = getattr(self, held)
+            if torch.is_grad_enabled() and torch.is_tensor(kept[state_idx]):
+                kept[state_idx] = kept[state_idx].clone()
+            return write(self, states, state_idx, **more)
+
+        setattr(layer, name, update)
+    layer._kept_states = True
+
+
+# ---------------------------------------------------------------- reading what the engine wrote down
+
+
+class Reader:
+    """The model, loaded once, with the strips on its experts and attention layers switched off."""
+
+    def __init__(self, a):
+        # Straight onto the GPU: the real checkpoint is 114 GB.
+        where = {} if a.device == "cpu" else {"device_map": {"": a.device}}
+        self.model = Qwen4MoeForConditionalGeneration.from_pretrained(a.model, dtype=DTYPES[a.dtype], **where).eval()
+        self.model.requires_grad_(False)
+        settle_ties()
+        keep_states_while_learning()
+        self.device, self.text, self.max_thought = a.device, self.model.model.language_model, a.max_thought
+        # How part of a picture is encoded. As the engine does it: with nothing around it.
+        self.placed = False
+        # Every dense LLM strip by the name it is saved under.
+        self.strips = {}
+
+        def wrap(parent, attr, key):
+            strip = Strip(getattr(parent, attr), a.rank)
+            setattr(parent, attr, strip)
+            self.strips[key] = strip
+
+        for i, layer in enumerate(self.text.layers):
+            if hasattr(layer, "linear_attn"):
+                for table in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+                    wrap(layer.linear_attn, table, f"layers.{i}.linear_attn.{table}")
+            if hasattr(layer, "self_attn"):
+                for table in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    wrap(layer.self_attn, table, f"layers.{i}.self_attn.{table}")
+            for table in ("gate_proj", "up_proj", "down_proj"):
+                wrap(layer.mlp.shared_expert, table, f"layers.{i}.shared_expert.{table}")
+        # What each layer hands to the next, kept from `keep_from` onward while a reading asks for it.
+        self.kept, self.keep_from, self.streams = None, 0, self.model.config.text_config.hc_count
+        for i, layer in enumerate(self.text.layers):
+
+            def keep(layer, given, made, i=i):
+                if self.kept is not None and i >= self.keep_from:
+                    self.kept.append(made[0])
+
+            layer.register_forward_hook(keep)
+        # The tiny model knows fewer tokens than the tokenizer has, and folds them into its range as the engine does.
+        self.vocab = self.model.config.text_config.vocab_size
+
+    def use(self, samples, screens):
+        """Which of the engine's files to read, and where its screens are."""
+        samples = json.loads(Path(samples).read_text())
+        self.marks, self.cases, self.screens = samples["marks"], samples["cases"], Path(screens)
+        self.patches.cache_clear()
+        self.whole.cache_clear()
+        if self.max_thought:
+            self.marks["max_thought"] = self.max_thought
+
+    def strips_from(self, path):
+        """Puts trained strips on, or with no path leaves the model as it came."""
+        for s in self.strips.values():
+            s.unmerge()
+        if path:
+            saved = load_file(path)
+            expected = self.values()
+            assert set(saved) == set(expected), f"{path}: adapter keys do not match this model's strips"
+            with torch.no_grad():
+                for name, value in expected.items():
+                    assert saved[name].shape == value.shape, f"{path}: {name} has shape {tuple(saved[name].shape)}, expected {tuple(value.shape)}"
+                    value.copy_(saved[name])
+        for s in self.strips.values():
+            s.on = bool(path)
+
+    @contextlib.contextmanager
+    def merged_strips(self):
+        """Folds active strips into base weights and restores exact base weights on exit."""
+        try:
+            err_sq, dw_sq = 0.0, 0.0
+            for s in self.strips.values():
+                e, d = s.merge()
+                err_sq += e
+                dw_sq += d
+            if dw_sq > 0:
+                rel = (err_sq / dw_sq) ** 0.5
+                print(f"merged {sum(s.merged for s in self.strips.values())} strips: relative dtype quantization error {100 * rel:.2f}%", flush=True)
+            yield
+        finally:
+            for s in self.strips.values():
+                s.unmerge()
+
+    def values(self):
+        """Everything that is trained, by the name it is saved under."""
+        return {f"{where}.{name}": value for where, s in self.strips.items() for name, value in s.named().items()}
+
+    def save_strips(self, path):
+        save_file({name: value.detach().cpu() for name, value in self.values().items()}, path)
+
+    def fold(self, ids):
+        return [t if t < self.vocab else 2 + t % (self.vocab - 100) for t in ids]
+
+    @functools.lru_cache(maxsize=16)
+    def patches(self, name):
+        """A screen cut into patches as the engine cuts it: in blocks of four, each a colour at a time, the picture
+        standing in both of the encoder's two frames."""
+        v = self.model.config.vision_config
+        p, m, frames = v.patch_size, v.spatial_merge_size, v.temporal_patch_size
+        a = (np.asarray(Image.open(self.screens / name).convert("RGB"), dtype=np.float32) / 255.0 - 0.5) / 0.5
+        rows, cols = a.shape[0] // p, a.shape[1] // p
+        a = a.reshape(rows // m, m, p, cols // m, m, p, 3).transpose(0, 3, 1, 4, 6, 2, 5).reshape(-1, 3, 1, p, p)
+        return torch.from_numpy(np.ascontiguousarray(a.repeat(frames, axis=2).reshape(a.shape[0], -1))), rows, cols
+
+    @functools.lru_cache(maxsize=128)
+    @torch.no_grad()
+    def whole(self, name):
+        """The encoder's values for every square of a screen, the encoder given the whole screen."""
+        visual = self.model.model.visual
+        pixels, rows, cols = self.patches(name)
+        return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
+
+    @torch.no_grad()
+    def see(self, name, squares):
+        """The encoder's values for these squares of a screen, given those squares and nothing around them, each at
+        the place it has on the whole screen. `None` is the whole screen. With `placed`, the encoder is given the
+        whole screen and the squares' values are taken out of that."""
+        if squares is None:
+            return self.whole(name)
+        if self.placed:
+            return self.whole(name)[torch.tensor(squares, device=self.device)]
+        visual = self.model.model.visual
+        pixels, rows, cols = self.patches(name)
+        grid = torch.tensor([[1, rows, cols]], device=self.device)
+        unit = visual.spatial_merge_unit
+        keep = (torch.tensor(squares, device=self.device)[:, None] * unit + torch.arange(unit, device=self.device)).flatten()
+        index, weight = vision_utils.get_vision_interpolation_indices_and_weights(
+            grid, visual.num_grid_per_side, visual.interpolation_mode, visual.interpolation_align_corners, visual.spatial_merge_size
+        )
+        places = vision_utils.get_vision_position_ids(grid, visual.spatial_merge_size)
+        given = {"interp_indices": index[keep], "interp_weights": weight[keep], "position_ids": places[keep], "cu_seqlens": torch.tensor([0, len(keep)], device=self.device)}
+        pixels = pixels[keep.cpu()]
+        return visual(pixels.to(self.device, visual.dtype), grid_thw=grid, **given).pooler_output
+
+    def lay(self, case, moment, thoughts, more=()):
+        """One moment's pieces as the model reads them: ids, three positions for each, and the values. `thoughts` are
+        the model's own thoughts at earlier moments, which the engine's file leaves out: each goes where it stood, and
+        everything after moves along by its length. `more` is written after it all, as the model's own turn."""
+        cols, rows = case["width"] // self.marks["unit"], case["height"] // self.marks["unit"]
+        ids, places, values, moved, at, last = [], [], [], 0, 0, 0
+        embed = self.model.get_input_embeddings()
+
+        def text(tokens):
+            nonlocal at
+            if tokens:
+                ids.extend(tokens)
+                places.extend([p, p, p] for p in range(at, at + len(tokens)))
+                values.append(embed(torch.tensor(self.fold(tokens), device=self.device)))
+                at += len(tokens)
+
+        for piece in moment["pieces"]:
+            if "thought" in piece:
+                text(thoughts[piece["thought"]])
+                moved += len(thoughts[piece["thought"]])
+                continue
+            # The engine's own count of where this piece starts has to be where the pieces before it end.
+            assert piece["at"] + moved == at, f"{case['name']} moment {moment['step']}: a piece starts at {piece['at'] + moved}, after pieces that end at {at}"
+            if "t" in piece:
+                text(piece["t"])
+            else:
+                # The engine gives part of a picture as a picture is read, row by row.
+                some = piece["s"]
+                squares = some if some is not None else list(range(rows * cols))
+                last = len(ids)
+                ids.extend([self.marks["image"]] * len(squares))
+                places.extend([at, at + s // cols, at + s % cols] for s in squares)
+                values.append(self.see(case["screens"][piece["p"]], some).to(embed.weight.dtype))
+                at += max(rows, cols)
+        assert moment["next"] + moved == at
+        text(list(more))
+        return Laid(ids, torch.tensor(places, device=self.device).T.contiguous(), torch.cat(values), at, last)
+
+    def read(self, laid, cache=None, start=0, stop=None, states=False, state_from=0.0):
+        """Scores for the next token after each of these places. With `states`, also layer outputs from `state_from` onward."""
+        part = slice(start, stop)
+        folded = torch.tensor(self.fold(laid.ids[part]), device=self.device)
+        self.keep_from = int(len(self.text.layers) * state_from) if states else 0
+        self.kept = [] if states else None
+        try:
+            out = self.text(inputs_embeds=laid.values[None, part], position_ids=laid.places[:, None, part], ple_input_ids=folded[None], cache=cache, use_cache=cache is not None)
+            scores, kept = self.model.lm_head(out.last_hidden_state[0]), self.kept
+        finally:
+            # Whatever happened, nothing is kept for the next reading.
+            self.kept, self.keep_from = None, 0
+        return (scores, kept) if states else scores
+
+    @torch.no_grad()
+    def hidden_last(self, laid):
+        """Final normalized hidden state at the last token position, without running `lm_head`."""
+        folded = torch.tensor(self.fold(laid.ids), device=self.device)
+        out = self.text(inputs_embeds=laid.values[None], position_ids=laid.places[:, None], ple_input_ids=folded[None], use_cache=False)
+        return out.last_hidden_state[0, -1].float().cpu()
+
+    @torch.no_grad()
+    def write(self, laid, answer=True):
+        """The model's thought and its answer after what it was given, always the most likely token, cut where the
+        engine's check cuts them. Without `answer`, the thought only."""
+        close, end = self.marks["close"], self.marks["end"]
+        cache, at = DynamicCache(config=self.model.config), laid.next
+        scores = self.read(laid, cache)[-1]
+        embed = self.model.get_input_embeddings()
+
+        def give(token):
+            nonlocal at
+            one = torch.tensor(self.fold([token]), device=self.device)
+            place = torch.full((3, 1, 1), at, device=self.device)
+            at += 1
+            return self.model.lm_head(self.text(inputs_embeds=embed(one)[None], position_ids=place, ple_input_ids=one[None], cache=cache, use_cache=True).last_hidden_state[0, -1])
+
+        thought, wrote = [], []
+        while len(thought) < self.marks["max_thought"]:
+            token = scores.argmax().item()
+            # A turn ended inside the thought closes the thought instead.
+            if token in (close, end):
+                break
+            thought.append(token)
+            scores = give(token)
+        if not answer:
+            return thought, None
+        scores = give(close)
+        while len(wrote) < self.marks["longest"]:
+            token = scores.argmax().item()
+            if token == end:
+                break
+            wrote.append(token)
+            scores = give(token)
+        return thought, wrote
+
+
+class Laid:
+    def __init__(self, ids, places, values, next, last):
+        # `last` is where the newest picture begins.
+        self.ids, self.places, self.values, self.next, self.last = ids, places, values, next, last
+
+
+# ---------------------------------------------------------------- check
+
+
+def cuts(ids, image):
+    """Where the engine starts a new reading: at each picture, and at the text after it."""
+    edges = [0] + [i for i in range(1, len(ids)) if (ids[i] == image) != (ids[i - 1] == image)] + [len(ids)]
+    return list(zip(edges, edges[1:]))
+
+
+@torch.no_grad()
+def in_pieces(r, laid):
+    """The scores after the last place, the moment read in the engine's pieces, as a stream arrives."""
+    cache = DynamicCache(config=r.model.config)
+    for start, stop in cuts(laid.ids, r.marks["image"]):
+        scores = r.read(laid, cache, start, stop)
+    return scores[-1]
+
+
+def check(r, a):
+    """Against the engine's own values for the same pieces. In 32-bit they should agree to rounding. In 16-bit both
+    round, and on the real model rounding alone changes the most likely next token at many moments: the official code
+    read in the engine's pieces agreed with itself read at once at 28 of 40 (2026-12-20). So the engine is held to
+    the official code's agreement with itself. With `least`, it stops if the engine's share of moments with the same
+    next token is more than `least` below that of the official code read in pieces. Rounding shows as the two shares
+    being alike. On the real model the first token is nearly always one of two, so this catches only a mistake that
+    moves the model off both. With `pictures`, it also stops if any picture's values from this file's encoder are
+    further than that from the engine's, as a share of their size: 0.04 to 0.06 on the real model (2026-12-20), and
+    about 1 for a wrong square or a wrong screen. That is the check that does not depend on a close race."""
+    r.use(a.samples, a.screens)
+    r.strips_from(None)
+    key = load_file(a.values)
+    worst_picture, worst_scores, same, itself, moments = 0.0, 0.0, 0, 0, 0
+    for case in r.cases:
+        for way in ("whole", "squares"):
+            for moment in case[way]:
+                name = f"{case['name']}.{way}.{moment['step']}"
+                if f"{name}.scores" not in key:
+                    continue
+                pictures = [p for p in moment["pieces"] if "p" in p]
+                for n, piece in enumerate(pictures):
+                    want = key[f"{name}.picture.{n}"]
+                    got = r.see(case["screens"][piece["p"]], piece["s"]).float().cpu()
+                    worst_picture = max(worst_picture, ((got - want).norm() / want.norm()).item())
+                laid = r.lay(case, moment, [[]] * moment["step"])
+                with torch.no_grad():
+                    got = r.read(laid)[-1].float().cpu()
+                pieces = in_pieces(r, laid).float().cpu()
+                want = key[f"{name}.scores"]
+                off = ((got - want).abs().max() / want.std()).item()
+                agree, kept = (got.argmax() == want.argmax()).item(), (got.argmax() == pieces.argmax()).item()
+                worst_scores, same, itself, moments = max(worst_scores, off), same + agree, itself + kept, moments + 1
+                print(f"{name}: {len(laid.ids)} tokens, {len(pictures)} pictures, scores off by {off:.2e} of their spread, most likely token {'the same' if agree else 'ANOTHER'}; this file in pieces: {'the same' if kept else 'ANOTHER'}", flush=True)
+    assert moments, "the engine wrote no values for any moment of these samples"
+    print(f"\n{moments} moments. Picture values off by at most {worst_picture:.2e} of their size, scores by at most {worst_scores:.2e} of their spread.")
+    print(f"The most likely next token is the same as this file's at once: the engine at {same} of {moments}, this file in pieces at {itself} of {moments}.", flush=True)
+    if a.pictures is not None and worst_picture > a.pictures:
+        raise SystemExit(f"STOP: a picture's values from this file's encoder are {worst_picture:.2f} of their size from the engine's, and at most {a.pictures} was allowed")
+    if a.least is not None and itself - same > a.least * moments:
+        raise SystemExit(f"STOP: the engine agrees with this file on the next token at {same} of {moments} moments, and this file with itself in pieces at {itself}: more than {a.least:.0%} of the moments apart")
+
+
+# ---------------------------------------------------------------- score
+
+
+def chosen(r, a):
+    """The cases a job is about: those whose name has `only` in it, and of those the first `limit`."""
+    return [c for c in r.cases if not a.only or a.only in c["name"]][: a.limit]
+
+
+def score(r, a):
+    """The model's thought and answer for every case, written to a file after each case. Cases the file already has
+    are not answered again, so nothing is paid for twice."""
+    r.use(a.samples, a.screens)
+    r.strips_from(a.adapter)
+    r.placed = a.placed
+    try:
+        earlier = by_moment(a.thoughts) if a.thoughts else None
+        name, out, done = a.name or a.way, [], set()
+        if Path(a.out).exists():
+            had = json.loads(Path(a.out).read_text())
+            if had.get("name") == name:
+                out = had["answers"]
+                done = {x["case"] for x in out}
+        start, cases = time.time(), chosen(r, a)
+        if any(c["name"] not in done for c in cases):
+            with (r.merged_strips() if a.merge else contextlib.nullcontext()):
+                for n, case in enumerate(cases, 1):
+                    if case["name"] not in done:
+                        out.extend(answer_case(r, case, a.way, earlier, a.last_only))
+                        write_json(a.out, {"name": name, "answers": out})
+                    if n % a.every == 0 or n == len(cases):
+                        print(f"{name}: {n} of {len(cases)} cases, {time.time() - start:.0f} s", flush=True)
+        else:
+            print(f"{name}: {len(cases)} of {len(cases)} cases already done", flush=True)
+    finally:
+        r.placed = False
+
+
+def by_moment(path):
+    return {(x["case"], x["step"]): x for x in json.loads(Path(path).read_text())["answers"]}
+
+
+def standing(moment):
+    """The earlier moments whose thoughts still stand in what the model is given at this one."""
+    return {p["thought"] for p in moment["pieces"] if "thought" in p}
+
+
+def answer_case(r, case, way, earlier, last_only):
+    """One case. As it is, every moment is thought about and answered. With `last_only` only the last moment is
+    answered: an earlier one is thought about if its thought still stands at the last, and not otherwise, and the
+    right answer stands there whatever the model would have written. With `earlier`, those thoughts are taken from
+    there instead, so that the same thoughts stand whoever answers."""
+    thoughts, out, moments = {}, [], case[way]
+    needed = standing(moments[-1])
+    for moment in moments:
+        final, step = moment is moments[-1], moment["step"]
+        if not final and (earlier or last_only):
+            if step not in needed:
+                continue
+            if earlier:
+                thoughts[step] = earlier[(case["name"], step)]["thought"]
+                continue
+        start = time.time()
+        laid = r.lay(case, moment, thoughts)
+        thought, answer = r.write(laid, answer=final or not last_only)
+        thoughts[step] = thought
+        out.append({"case": case["name"], "step": step, "thought": thought, "answer": answer, "given": len(laid.ids), "seconds": round(time.time() - start, 2)})
+    return out
+
+
+def right(a):
+    """The right answer at every moment as if a model had written it, with no thought. For trying the rest out. Where
+    any words would be right, the answer is as long as an answer may be, made of the words the model was first given:
+    then a trial of memory and speed has the largest lessons there will be."""
+    samples = json.loads(Path(a.samples).read_text())
+    end, longest = samples["marks"]["end"], samples["marks"]["longest"]
+    words = lambda m: next(p["t"] for p in m["pieces"] if "t" in p)[40 : 40 + longest]
+    said = lambda m: [t for t in m["right"] if t != end] or words(m)
+    answers = [{"case": c["name"], "step": m["step"], "thought": [], "answer": said(m)} for c in samples["cases"][: a.limit] for m in c["squares"]]
+    write_json(a.out, {"name": "the right answers", "answers": answers})
+
+
+def judge(a):
+    """The engine's own judge, on answers written here."""
+    command = [a.real, "judge", "--model", a.model, "--samples", a.samples, "--answers", a.answers] + (["--out", a.out] if a.out else [])
+    print(subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout, flush=True)
+
+
+# ---------------------------------------------------------------- gate
+
+
+def rate(path, only):
+    """Of the judged answers for cases with `only` in their name: how many are right, and how many there are."""
+    judged = [x for x in json.loads(Path(path).read_text())["answers"] if x.get("right") is not None and only in x["case"]]
+    return sum(x["right"] for x in judged), len(judged)
+
+
+def gate(a):
+    """Stops everything when what has been measured says that going on would be money wasted.
+
+    `landed`: of the answers for cases with `only` in their name, at least `least` have to be right.
+    `gap`: on those cases, the answers in `answers` have to be right more often than those in `against`, by at
+    least `least` points in a hundred. Otherwise there is nothing here for the model to learn.
+    `signal`: both are files of `loss --states`. `against` is the model given whole pictures, measured against
+    itself: what rounding alone puts between the states. The model given squares, in `answers`, has to be at least
+    `least` times as far from them, or training on states would be training on rounding."""
+    if a.rule == "signal":
+        apart = lambda path: (lambda rows: sum(sum(x["apart"]) / len(x["apart"]) for x in rows) / len(rows))(json.loads(Path(path).read_text())["losses"])
+        squares, rounding = apart(a.answers), apart(a.against)
+        print(f"gate: given squares the states are {squares:.2e} apart from whole pictures', and rounding alone makes {rounding:.2e}, where {a.least:.0f} times that is needed", flush=True)
+        if squares < a.least * rounding:
+            raise SystemExit(f"STOP: the states given squares are no further from whole pictures' than {a.least:.0f} times what rounding makes")
+        return
+    good, asked = rate(a.answers, a.only or "")
+    if a.rule == "landed":
+        print(f"gate: {good} of {asked} right in {a.answers}, where {a.least:.0f} are needed", flush=True)
+        if good < a.least:
+            raise SystemExit(f"STOP: only {good} of {asked} were right")
+    else:
+        other, asked_other = rate(a.against, a.only or "")
+        gap = 100 * (good / asked - other / asked_other)
+        print(f"gate: {good} of {asked} right in {a.answers} against {other} of {asked_other} in {a.against}: {gap:.0f} points apart, where {a.least:.0f} are needed", flush=True)
+        if gap < a.least:
+            raise SystemExit(f"STOP: the two are only {gap:.0f} points apart")
+
+
+# ---------------------------------------------------------------- train
+
+
+def taught_at_last(r, case, way, teacher):
+    """What the teacher wrote at the last moment of a case, as the pupil is to write it: its thought, its answer and
+    the end of its turn. With it, the moment and the teacher's thoughts that stand at it. The pupil is given the same
+    thoughts at the earlier moments, so that only what it is shown differs."""
+    moment = case[way][-1]
+    taught = teacher.get((case["name"], moment["step"]))
+    if taught is None or taught["answer"] is None:
+        return None
+    thoughts = {step: teacher[(case["name"], step)]["thought"] for step in standing(moment)}
+    # An answer that was cut for length did not end there, so no end of turn is taught after it.
+    ended = [] if len(taught["answer"]) >= r.marks["longest"] else [r.marks["end"]]
+    return moment, thoughts, taught["thought"] + [r.marks["close"]] + taught["answer"] + ended, taught
+
+
+def lessons(r, teacher):
+    """One lesson for every case at whose last moment the teacher, given whole pictures, was right. The pupil is given
+    that moment as the engine gives it, squares only, and is to write what the teacher wrote."""
+    out = []
+    for case in r.cases:
+        found = taught_at_last(r, case, "squares", teacher)
+        if found and found[3].get("right"):
+            out.append((case, *found[:3]))
+    return out
+
+
+def learned_from(moment, target, total_squares=0):
+    """How many tokens a lesson is learned from: the newest picture and all that follows it."""
+    pieces = moment["pieces"]
+    newest = max(i for i, p in enumerate(pieces) if "p" in p)
+    assert not any("thought" in p for p in pieces[newest:]), "a thought stands after the newest picture"
+    return sum(len(p["t"]) if "t" in p else (len(p["s"]) if p["s"] is not None else total_squares) for p in pieces[newest:]) + len(target)
+
+
+def follows(moment, target):
+    """How many tokens follow the newest picture: the words after it and what is to be written."""
+    pieces = moment["pieces"]
+    newest = max(i for i, p in enumerate(pieces) if "p" in p)
+    return sum(len(p["t"]) for p in pieces[newest + 1 :]) + len(target)
+
+
+@torch.no_grad()
+def states_whole(r, case, thoughts, target, laid, count, state_from=0.0, need_states=True):
+    """What the model as it came makes of the last `count` places, given whole pictures and the same words:
+    target-aligned teacher logits, and (when `need_states`) each kept layer's output from `state_from` onward.
+    `laid` is the same moment as the pupil is given it, and the two have to hold the same tokens at the same
+    positions there."""
+    assert not any(s.merged for s in r.strips.values()), "states_whole cannot run while strips are merged"
+    assert count > len(target), f"{case['name']}: expected prefix tokens before target ({count} <= {len(target)})"
+    whole = r.lay(case, case["whole"][-1], thoughts, more=target)
+    same = whole.ids[-count:] == laid.ids[-count:] and torch.equal(whole.places[:, -count:], laid.places[:, -count:])
+    assert same, f"{case['name']}: what follows the newest picture is not the same given whole pictures and given squares"
+    was = [s.on for s in r.strips.values()]
+    for s in r.strips.values():
+        s.on = False
+    try:
+        cache, before = DynamicCache(config=r.model.config), len(whole.ids) - count
+        r.read(whole, cache, 0, before)
+        res = r.read(whole, cache, before, states=need_states, state_from=state_from)
+        t_scores, t_states = res if need_states else (res, None)
+        return t_scores[-len(target) - 1 : -1].detach(), t_states
+    finally:
+        # The strips go back on whatever happened, a reading that did not fit in memory included.
+        for s, on in zip(r.strips.values(), was):
+            s.on = on
+
+
+def loss_of(r, case, moment, thoughts, target, learn=True, states=False, kl=0.0, state_from=0.0):
+    """How far the pupil is from writing the target. Everything before the newest picture is read without keeping
+    what learning needs: only the picture and what follows it are learned from. With `kl > 0`, blends hard
+    cross-entropy with forward KL to the frozen whole-picture teacher logits. With `states`, also returns per-layer
+    cosine distance from `state_from` onward against the frozen whole-picture states."""
+    laid = r.lay(case, moment, thoughts, more=target)
+    count = follows(moment, target)
+    t_logits, like = states_whole(r, case, thoughts, target, laid, count, state_from=state_from, need_states=states) if (states or kl > 0) else (None, None)
+    cache = DynamicCache(config=r.model.config)
+    with torch.no_grad():
+        r.read(laid, cache, 0, laid.last)
+    with torch.set_grad_enabled(learn):
+        res = r.read(laid, cache, laid.last, states=states, state_from=state_from)
+        scores, own = res if states else (res, None)
+        s_logits = scores[-len(target) - 1 : -1].float()
+        want = torch.tensor(r.fold(target), device=r.device)
+        # The score at each place is for the token after it.
+        ce = nn.functional.cross_entropy(s_logits, want)
+        if kl > 0:
+            s_logp = nn.functional.log_softmax(s_logits, dim=-1)
+            t_logp = nn.functional.log_softmax(t_logits.float(), dim=-1)
+            kl_loss = nn.functional.kl_div(s_logp, t_logp, reduction="batchmean", log_target=True)
+            words = (1.0 - kl) * ce + kl * kl_loss
+        else:
+            words = ce
+        if not states:
+            return words
+        streams = lambda x: x[-count:].float().unflatten(-1, (r.streams, -1))
+        apart = torch.stack([(1 - nn.functional.cosine_similarity(streams(x), streams(y), dim=-1)).mean() for x, y in zip(own, like, strict=True)])
+        return words, apart
+
+
+def loss(r, a):
+    """For every case, how far the model is from writing what the teacher wrote at its last moment, given whole
+    pictures or squares. This is the measure for questions that have no one right answer."""
+    if Path(a.out).exists():
+        print(f"{a.out} is there already: not measured again", flush=True)
+        return
+    r.use(a.samples, a.screens)
+    r.strips_from(a.adapter)
+    r.placed = a.placed
+    try:
+        teacher, out, start, cases = by_moment(a.teacher), [], time.time(), chosen(r, a)
+        for n, case in enumerate(cases, 1):
+            found = taught_at_last(r, case, a.way, teacher)
+            if found:
+                moment, thoughts, target, _ = found
+                words = loss_of(r, case, moment, thoughts, target, learn=False, states=a.states, kl=0.0, state_from=0.0)
+                row = {"case": case["name"], "step": moment["step"], "tokens": len(target)}
+                if a.states:
+                    # Layer by layer, how far the states are from the model's own given whole pictures.
+                    words, apart = words
+                    row["apart"] = apart.tolist()
+                out.append({**row, "loss": words.item()})
+            if n % a.every == 0 or n == len(cases):
+                print(f"{a.name or a.way}: the teacher's words in {n} of {len(cases)} cases, {time.time() - start:.0f} s", flush=True)
+        write_json(a.out, {"name": a.name or a.way, "losses": out})
+        print(f"{a.name or a.way}: {sum(x['loss'] for x in out) / max(1, len(out)):.3f} a token on average over {len(out)} cases", flush=True)
+        if a.states and out:
+            print(f"{a.name or a.way}: states {sum(sum(x['apart']) / len(x['apart']) for x in out) / len(out):.4f} apart from whole pictures' on average", flush=True)
+    finally:
+        r.placed = False
+
+
+def train(r, a):
+    if Path(a.out).exists():
+        # A run that was stopped and started again does not pay for training twice.
+        print(f"{a.out} is there already: not trained again", flush=True)
+        return
+    assert a.accum >= 1, f"--accum must be >= 1, got {a.accum}"
+    assert a.warm >= 1, f"--warm must be >= 1, got {a.warm}"
+    assert 0.0 <= a.kl <= 1.0, f"--kl must be in [0, 1], got {a.kl}"
+    assert 0.0 <= a.state_from < 1.0, f"--state-from must be in [0, 1), got {a.state_from}"
+    r.use(a.samples, a.screens)
+    if a.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    # Every training starts from the same strips and takes the lessons in the same order, so that two trainings
+    # differ only in what they were told to learn from.
+    torch.manual_seed(a.seed)
+    todo = lessons(r, by_moment(a.teacher))
+    unit = r.marks["unit"]
+    lesson_len = lambda x: learned_from(x[1], x[3], (x[0]["width"] // unit) * (x[0]["height"] // unit))
+    # More than this does not fit in the GPU's memory beside the model.
+    fit = [x for x in todo if lesson_len(x) <= a.most_tokens]
+    print(f"{len(todo)} lessons the teacher got right; {len(todo) - len(fit)} left out as longer than {a.most_tokens} tokens", flush=True)
+    todo = fit
+    rng = random.Random(a.seed)
+    rng.shuffle(todo)
+    if a.largest_first:
+        todo.sort(key=lambda x: -lesson_len(x))
+    base = todo[: a.limit]
+    if a.least is not None and len(base) < a.least:
+        raise SystemExit(f"STOP: {len(base)} distinct lessons, and {a.least:.0f} were needed")
+    todo = list(base)
+    for _ in range(a.passes - 1):
+        extra = list(base)
+        if not a.largest_first:
+            rng.shuffle(extra)
+        todo.extend(extra)
+    held_thoughts = by_moment(a.held_teacher) if a.held else None
+    stops = [int(n) for n in a.at.split(",")] if a.at else []
+    values = list(r.values().values())
+    for s in r.strips.values():
+        s.start()
+        s.on = True
+    for v in values:
+        v.requires_grad_(True)
+    mode = f"kl {a.kl}, states {'from ' + str(a.state_from) if a.states else 'off'}, accum {a.accum}"
+    print(f"{len(todo)} lessons ({len(base)} x {a.passes}), {sum(v.numel() for v in values) / 1e6:.1f} million values to train, rate {a.rate}, {mode}", flush=True)
+    optimiser = torch.optim.AdamW(values, lr=a.rate, weight_decay=0.0)
+    start, recent, log, lost, micro = time.time(), [], [], 0, 0
+    # With `states`: how many times harder the teacher's words pulled on the strips than the states did, lesson by
+    # lesson while that is measured, and the weight the states are given to make the two pull equally.
+    ratios, weight = [], 0.0
+    numbered = lambda n: Path(a.out).with_suffix(f".at-{n}.safetensors")
+    try:
+        for n, (case, moment, thoughts, target) in enumerate(todo, 1):
+            began = time.time()
+            cost, apart, pulls = None, None, None
+            cost_val, apart_val, sizes = None, None, None
+            total_sq = (case["width"] // unit) * (case["height"] // unit)
+            try:
+                if not a.states:
+                    cost = loss_of(r, case, moment, thoughts, target, kl=a.kl)
+                    if not torch.isfinite(cost):
+                        write_json(Path(a.out).with_suffix(".log.json"), log)
+                        raise SystemExit(f"STOP: the loss at lesson {n} ({case['name']}) is not a number")
+                    cost_val = cost.item()
+                    cost.backward()
+                else:
+                    cost, apart = loss_of(r, case, moment, thoughts, target, states=True, kl=a.kl, state_from=a.state_from)
+                    apart = apart.mean()
+                    if not torch.isfinite(cost) or not torch.isfinite(apart):
+                        write_json(Path(a.out).with_suffix(".log.json"), log)
+                        raise SystemExit(f"STOP: the loss at lesson {n} ({case['name']}) is not a number")
+                    cost_val, apart_val = cost.item(), apart.item()
+                    if n <= a.warm or n % 50 == 0:
+                        # Measured apart, each by its own gradient, and added with the weight. Over the first lessons
+                        # this sets the weight. Every fiftieth lesson after that it only shows, in the log, whether the
+                        # two still pull alike.
+                        pulls = [torch.autograd.grad(x, values, retain_graph=x is cost) for x in (cost, apart)]
+                        sizes = [torch.sqrt(sum((g.double() ** 2).sum() for g in pull)).item() for pull in pulls]
+                        if sizes[1] > 0 and n <= a.warm:
+                            ratios.append(sizes[0] / sizes[1])
+                            weight = float(np.median(ratios))
+                        for v, by_words, by_states in zip(values, *pulls):
+                            if v.grad is None:
+                                v.grad = by_words + weight * by_states
+                            else:
+                                v.grad.add_(by_words).add_(by_states, alpha=weight)
+                        pulls = None
+                    else:
+                        (cost + weight * apart).backward()
+                cost, apart = None, None
+            except torch.OutOfMemoryError:
+                # Clear live graph refs and partial micro-batch before freeing CUDA memory.
+                cost, apart, pulls = None, None, None
+                cost_val, apart_val, sizes = None, None, None
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+                if a.device == "cuda":
+                    torch.cuda.empty_cache()
+                lost += 1
+                print(f"lesson {n} ({case['name']}, {learned_from(moment, target, total_sq)} tokens) did not fit in memory and was left out: {lost} so far", flush=True)
+                if lost > a.most_lost:
+                    raise SystemExit(f"STOP: {lost} lessons did not fit in memory, and {a.most_lost} is the most allowed")
+            if a.states and n == min(a.warm, len(todo)):
+                if not ratios:
+                    raise SystemExit(f"STOP: in {n} lessons the states pulled on nothing, so this would be training on the words alone")
+                print(f"the states are weighed {weight:.3g}: over {len(ratios)} lessons the teacher's words pulled that many times harder", flush=True)
+            if cost_val is not None:
+                micro += 1
+                recent.append(cost_val)
+                log.append({"lesson": n, "case": case["name"], "loss": cost_val, "learned_from": learned_from(moment, target, total_sq), "seconds": time.time() - began})
+                if apart_val is not None:
+                    log[-1].update(apart=apart_val, weight=weight)
+                if sizes:
+                    log[-1]["pulls"] = sizes
+                    if n > a.warm:
+                        print(f"lesson {n}: the words pull {sizes[0]:.2e} and the states, weighed, {weight * sizes[1]:.2e}", flush=True)
+            if micro > 0 and (micro >= a.accum or n == len(todo) or n in stops):
+                if micro > 1:
+                    for v in values:
+                        if v.grad is not None:
+                            v.grad.div_(micro)
+                # The rate climbs over the first lessons and decays linearly to the last.
+                lr = a.rate * min(1.0, n / a.warm) * (1 - (n - 1) / len(todo))
+                for group in optimiser.param_groups:
+                    group["lr"] = lr
+                torch.nn.utils.clip_grad_norm_(values, 1.0)
+                optimiser.step()
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+            if recent and (n % a.every == 0 or n == len(todo)):
+                memory = f", {torch.cuda.max_memory_allocated() / 2**30:.0f} GB at most" if a.device == "cuda" else ""
+                apart_now = f", states {sum(x['apart'] for x in log[-len(recent):]) / len(recent):.4f} apart" if a.states else ""
+                print(f"lesson {n}: loss {sum(recent) / len(recent):.3f} over the last {len(recent)}{apart_now}, {(time.time() - start) / n:.1f} s a lesson{memory}", flush=True)
+                recent = []
+            # While training goes on the strips are kept under another name, so that a run that was stopped is never
+            # taken for a finished one.
+            if n % 50 == 0 or n in stops:
+                r.save_strips(Path(a.out).with_suffix(".part.safetensors"))
+                write_json(Path(a.out).with_suffix(".log.json"), log)
+            if n in stops:
+                r.save_strips(numbered(n))
+            if a.falls_by == n and len(log) >= 2:
+                some = min(40, len(log) // 2)
+                first, last = [x["loss"] for x in log[:some]], [x["loss"] for x in log[-some:]]
+                print(f"loss over the first {some} lessons {sum(first) / some:.3f}, over the last {some} {sum(last) / some:.3f}", flush=True)
+                # The lessons are of several kinds and the two sets are not the same ones, so only a rise that no mix of
+                # kinds explains stops it: half again above where it began.
+                if sum(last) / len(last) > 1.5 * sum(first) / len(first):
+                    raise SystemExit(f"STOP: after {n} lessons the loss has risen by half")
+            if n in stops and a.held:
+                # Held-out cases are answered with the strips as they are now, then training resumes.
+                for v in values:
+                    v.requires_grad_(False)
+                try:
+                    r.use(a.held, a.held_screens)
+                    cases = [c for c in r.cases if not a.held_only or a.held_only in c["name"]][: a.held_cases]
+                    with (r.merged_strips() if a.merge else contextlib.nullcontext()):
+                        answers = [x for case in cases for x in answer_case(r, case, "squares", held_thoughts, True)]
+                    write_json(Path(a.out).with_suffix(f".held-{n}.json"), {"name": f"squares, after {n} lessons", "answers": answers})
+                    print(f"after {n} lessons: {len(answers)} held-out cases answered", flush=True)
+                finally:
+                    r.use(a.samples, a.screens)
+                    for v in values:
+                        v.requires_grad_(True)
+    finally:
+        optimiser.zero_grad(set_to_none=True)
+        for v in values:
+            v.requires_grad_(False)
+            v.grad = None
+    r.save_strips(a.out)
+    write_json(Path(a.out).with_suffix(".log.json"), log)
+    # The first lesson also pays for starting up, so it is not counted.
+    seconds = sorted(x["seconds"] for x in log[1:]) or [0.0]
+    print(f"saved {a.out}: {len(log)} lessons in {time.time() - start:.0f} s, {lost} left out for memory; the slowest took {seconds[-1]:.1f} s", flush=True)
+    if a.most_seconds is not None and seconds[-1] > a.most_seconds:
+        raise SystemExit(f"STOP: a lesson took {seconds[-1]:.1f} s, and {a.most_seconds:.0f} s is the most that fits the budget")
+
+
+# ---------------------------------------------------------------- probe
+
+
+PROBE_LABELS = ("quiet", "act", "speak")
+
+
+def probe_label(kind):
+    """Maps `Expect::kind()` to 3-class `{quiet, act, speak}`, or `-1` for `"no action"` (`Still`, words allowed)."""
+    if kind == "keep quiet":
+        return 0
+    if kind in ("click or scroll", "type or key"):
+        return 1
+    if kind == "speak to the user":
+        return 2
+    if kind == "no action":
+        return -1
+    raise ValueError(f"unknown moment kind: {kind!r}")
+
+
+def auroc(labels, scores):
+    """Exact ROC-AUC via Mann-Whitney U with average ranks for ties."""
+    pos = sum(labels)
+    neg = len(labels) - pos
+    if pos == 0 or neg == 0:
+        return None
+    order = sorted(range(len(scores)), key=lambda i: scores[i])
+    ranks = [0.0] * len(scores)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and scores[order[j + 1]] == scores[order[i]]:
+            j += 1
+        avg = 0.5 * (i + j) + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg
+        i = j + 1
+    pos_rank = sum(ranks[k] for k, y in enumerate(labels) if y)
+    return (pos_rank - pos * (pos + 1) / 2.0) / (pos * neg)
+
+
+@torch.no_grad()
+def eval_probe(head, x, y, kinds):
+    probs = torch.softmax(head(x), dim=-1)
+    assert torch.isfinite(probs).all(), "probe produced non-finite probabilities"
+    preds = probs.argmax(dim=-1)
+    yt_all, yp_all = y.tolist(), preds.tolist()
+    by_kind = {}
+    for kind, p in zip(kinds, yp_all):
+        row = by_kind.setdefault(kind, {"n": 0, "quiet": 0, "act": 0, "speak": 0})
+        row["n"] += 1
+        row[PROBE_LABELS[p]] += 1
+    # Score 3-class metrics and quiet-vs-respond only on strictly labeled moments (excluding `no action` / Still).
+    keep = [i for i, t in enumerate(yt_all) if t >= 0]
+    yt, yp = [yt_all[i] for i in keep], [yp_all[i] for i in keep]
+    p_quiet = [probs[i, 0].item() for i in keep]
+    n = len(yt)
+    conf = [[0] * 3 for _ in range(3)]
+    for t, p in zip(yt, yp):
+        conf[t][p] += 1
+    per_class = {}
+    for c, name in enumerate(PROBE_LABELS):
+        tp = conf[c][c]
+        total = sum(conf[c])
+        pred_c = sum(conf[r][c] for r in range(3))
+        rec = tp / total if total else None
+        prec = tp / pred_c if pred_c else None
+        f1 = 2 * prec * rec / (prec + rec) if (prec and rec) else (0.0 if total else None)
+        per_class[name] = {"count": total, "recall": rec, "precision": prec, "f1": f1}
+    is_quiet = [int(t == 0) for t in yt]
+    respond_p = sorted(p for p, q in zip(p_quiet, is_quiet) if q == 0)
+    quiet_p = [p for p, q in zip(p_quiet, is_quiet) if q == 1]
+    quiet_at_95 = None
+    if respond_p and quiet_p:
+        misses = int(0.05 * len(respond_p))
+        thr = respond_p[len(respond_p) - 1 - misses]
+        quiet_at_95 = sum(p > thr for p in quiet_p) / len(quiet_p)
+    return {
+        "n": n,
+        "n_total": len(yt_all),
+        "accuracy": sum(t == p for t, p in zip(yt, yp)) / max(1, n),
+        "per_class": per_class,
+        "quiet_vs_respond": {
+            "auroc": auroc(is_quiet, p_quiet),
+            "acc_at_05": sum((p >= 0.5) == bool(q) for p, q in zip(p_quiet, is_quiet)) / max(1, n),
+            "quiet_recall_at_95_respond": quiet_at_95,
+        },
+        "by_kind": by_kind,
+        "confusion": conf,
+    }
+
+
+def probe(r, a):
+    """Trains a regularized linear trigger head (`quiet` / `act` / `speak`) on frozen last-token hidden states."""
+    if Path(a.out).exists():
+        print(f"{a.out} is there already: not probed again", flush=True)
+        return
+    r.strips_from(a.adapter)
+    way = a.way or "squares"
+
+    def extract(samples_path, screens_path, only=None, limit=None):
+        r.use(samples_path, screens_path)
+        cases = [c for c in r.cases if not only or only in c["name"]][:limit]
+        feats, labels, kinds = [], [], []
+        start = time.time()
+        for n, case in enumerate(cases, 1):
+            for moment in case[way]:
+                thoughts = {step: [] for step in standing(moment)}
+                laid = r.lay(case, moment, thoughts)
+                feats.append(r.hidden_last(laid))
+                labels.append(probe_label(moment["kind"]))
+                kinds.append(moment["kind"])
+            if n % a.every == 0 or n == len(cases):
+                print(f"probe features ({Path(samples_path).name}): {n} of {len(cases)} cases ({len(feats)} moments), {time.time() - start:.0f} s", flush=True)
+        assert feats, f"probe: no moments extracted from {samples_path}"
+        return torch.stack(feats), torch.tensor(labels, dtype=torch.long), kinds
+
+    with (r.merged_strips() if a.merge else contextlib.nullcontext()):
+        train_x, train_y, train_k = extract(a.samples, a.screens, a.only, a.limit)
+        held = extract(a.held, a.held_screens) if a.held else None
+        extra = extract(a.extra, a.extra_screens) if a.extra else None
+
+    keep = train_y >= 0
+    assert keep.any(), "probe: no labeled train moments after excluding `no action`"
+    tx, ty = train_x[keep], train_y[keep]
+    torch.manual_seed(a.seed)
+    hidden = tx.shape[1]
+    head = nn.Sequential(nn.LayerNorm(hidden), nn.Dropout(0.2), nn.Linear(hidden, 3))
+    counts = torch.bincount(ty, minlength=3).float()
+    present = max(1, int((counts > 0).sum().item()))
+    weights = torch.where(counts > 0, len(ty) / (present * counts.clamp(min=1)), torch.zeros_like(counts))
+    opt = torch.optim.AdamW(head.parameters(), lr=3e-3, weight_decay=0.1)
+    epochs, batch = 100, 64
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    head.train()
+    for _ in range(epochs):
+        perm = torch.randperm(len(tx))
+        for i in range(0, len(tx), batch):
+            idx = perm[i : i + batch]
+            opt.zero_grad(set_to_none=True)
+            nn.functional.cross_entropy(head(tx[idx]), ty[idx], weight=weights).backward()
+            opt.step()
+        sched.step()
+    head.eval()
+
+    report = {"adapter": a.adapter, "way": way, "hidden": hidden, "train": eval_probe(head, train_x, train_y, train_k)}
+    if held:
+        report["held"] = eval_probe(head, *held)
+    if extra:
+        report["extra"] = eval_probe(head, *extra)
+    save_file({k: v.detach().cpu() for k, v in head.state_dict().items()}, Path(a.out).with_suffix(".safetensors"))
+    write_json(a.out, report, indent=2)
+    for split in ("train", "held", "extra"):
+        if split in report:
+            m = report[split]
+            q = m["quiet_vs_respond"]
+            roc = f"{q['auroc']:.3f}" if q["auroc"] is not None else "-"
+            q95 = f"{100 * q['quiet_recall_at_95_respond']:.1f}%" if q["quiet_recall_at_95_respond"] is not None else "-"
+            print(f"probe {split}: {m['n']} moments, 3-class acc {100 * m['accuracy']:.1f}%, quiet AUROC {roc}, quiet skip @95% respond {q95}", flush=True)
+
+
+# ---------------------------------------------------------------- main
+
+
+WHAT = ["check", "score", "train", "right", "judge", "loss", "gate", "probe"]
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("what", choices=WHAT + ["many"])
+    p.add_argument("--model", required=True)
+    p.add_argument("--samples", help="what `real export` wrote")
+    p.add_argument("--screens", help="the folder with the cases' screens")
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--dtype", default="f32", choices=list(DTYPES))
+    p.add_argument("--rank", type=int, default=16, help="of the strips on all dense LLM projections")
+    p.add_argument("--max-thought", type=int, help="the longest thought, if not the engine's")
+    p.add_argument("--jobs", help="many: a file with a list of things to do with the model loaded once")
+    p.add_argument("--real", default=str(Path(__file__).parent.parent / "target/release/real"), help="judge: the engine's program")
+    p.add_argument("--limit", type=int, default=None, help="only the first so many cases, or lessons")
+    p.add_argument("--only", help="score, loss, gate, probe: only cases with this in their name")
+    p.add_argument("--every", type=int, default=20, help="how often to say how far it has got")
+    p.add_argument("--out")
+    p.add_argument("--values", help="check: the engine's values, written beside the samples")
+    p.add_argument("--way", choices=["whole", "squares"], help="score, loss, probe: what the model is shown")
+    p.add_argument("--placed", action="store_true", help="score, loss: part of a picture has the values the encoder gives it in the whole picture")
+    p.add_argument("--adapter", help="score, loss, probe: trained strips to put on")
+    p.add_argument("--merge", action="store_true", help="score, probe: fold strips into base weights (faster, but rounds small deltas in bf16)")
+    p.add_argument("--name", help="score: what to call these answers")
+    p.add_argument("--thoughts", help="score: answers to take the earlier moments' thoughts from; only the last moment is answered")
+    p.add_argument("--last-only", action="store_true", help="score: answer only the last moment of each case")
+    p.add_argument("--answers", help="judge, gate: the answers")
+    p.add_argument("--against", help="gate: the answers to compare them with")
+    p.add_argument("--rule", choices=["landed", "gap", "signal"], help="gate: which rule")
+    p.add_argument("--spares", help="many: if this job stops, only the jobs about files that start like this are left out, and the rest goes on")
+    p.add_argument("--least", type=float, help="train, gate: stop everything below this many; check: if the engine agrees at this share of the moments fewer than this file does with itself in pieces")
+    p.add_argument("--pictures", type=float, help="check: stop if any picture's values are further than this from the engine's, as a share of their size")
+    p.add_argument("--teacher", help="train, loss: the teacher's answers, judged")
+    p.add_argument("--most-tokens", type=int, default=600, help="train: lessons learned from more tokens than this are left out")
+    p.add_argument("--most-seconds", type=float, help="train: stop everything if a lesson takes longer")
+    p.add_argument("--largest-first", action="store_true", help="train: the largest lessons first, to find out whether they fit")
+    p.add_argument("--falls-by", type=int, help="train: stop everything if after this many lessons the loss is half again above where it began")
+    p.add_argument("--most-lost", type=int, default=20, help="train: stop everything if more lessons than this do not fit in memory")
+    p.add_argument("--states", action="store_true", help="train: also pull the pupil's states towards the model's own given whole pictures; loss: also measure how far apart they are")
+    p.add_argument("--kl", type=float, default=0.0, help="train: weight in [0, 1] on forward KL distillation to whole-picture teacher logits")
+    p.add_argument("--state-from", type=float, default=0.0, help="train: fraction of layers skipped before applying JEPA state alignment")
+    p.add_argument("--accum", type=int, default=1, help="train: lessons accumulated per optimiser step")
+    p.add_argument("--rate", type=float, default=2e-4)
+    p.add_argument("--warm", type=int, default=20)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--passes", type=int, default=1, help="train: how many times over the lessons")
+    p.add_argument("--at", help="train: keep a copy, and answer the held-out cases, after these many lessons")
+    p.add_argument("--held", help="train, probe: the held-out samples")
+    p.add_argument("--held-screens")
+    p.add_argument("--held-teacher", help="train: the teacher's answers for the held-out samples")
+    p.add_argument("--held-cases", type=int, default=40)
+    p.add_argument("--held-only", help="train: only held-out cases with this in their name")
+    p.add_argument("--extra", help="probe: a second held-out samples file (e.g. zero-shot UI cases)")
+    p.add_argument("--extra-screens")
+    a = p.parse_args()
+    torch.manual_seed(a.seed)
+    jobs = json.loads(Path(a.jobs).read_text()) if a.what == "many" else [{"what": a.what}]
+    for job in jobs:
+        unknown = set(job) - set(vars(a))
+        assert not unknown, f"a job has options this program does not know: {unknown}"
+        assert job["what"] in WHAT, f"a job asks for {job['what']}"
+    # `gone` are the starts of the names of files that will not be there, because the job that was to decide on
+    # them or make them stopped and spared the rest.
+    reader, began, gone = None, time.time(), []
+    for n, job in enumerate(jobs, 1):
+        one = argparse.Namespace(**{**vars(a), **job})
+        if len(jobs) > 1:
+            print(f"--- job {n} of {len(jobs)}: {one.what}{' ' + one.name if one.name else ''}, {(time.time() - began) / 60:.0f} min in", flush=True)
+        if any(isinstance(v, str) and v.startswith(g) for v in job.values() for g in gone):
+            print("left out", flush=True)
+            continue
+        try:
+            if one.what in ("right", "judge", "gate"):
+                {"right": right, "judge": judge, "gate": gate}[one.what](one)
+            else:
+                reader = reader or Reader(a)
+                {"check": check, "score": score, "train": train, "loss": loss, "probe": probe}[one.what](reader, one)
+        except SystemExit as stop:
+            if not one.spares:
+                raise
+            gone.append(one.spares)
+            print(f"{stop}\nEverything about {one.spares} is left out, and the rest goes on.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
