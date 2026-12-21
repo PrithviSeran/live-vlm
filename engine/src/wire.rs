@@ -1,0 +1,248 @@
+//! What travels between the client and the engine: a length, a line of JSON, a length, and pixels if there are any.
+//!
+//! The screen is never sent twice. The client sends what differs from the picture the engine already has, as
+//! `patches::Diff` finds it with nothing left out, and the engine applies that to its copy. So the engine always holds
+//! the screen exactly as it was captured, and what the model is then shown is worked out from that copy: see `stream`.
+//!
+//! An area that only moved is sent as a move here, and the engine carries it out on its copy to the pixel. That saves
+//! sending pixels the engine already has. The model never hears of it: it is given squares only.
+//!
+//! Phase 1 connects over this Mac's own loopback address only. Phase 2 needs an encrypted connection in between.
+
+use crate::patches::{Diff, Move, UNIT, Update, apply, cut};
+use crate::recorder::{decode_png, encode_png};
+use crate::stream::{Event, Frame};
+use crate::vision::Image;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToEngine {
+    /// The client's clock, sent once on connecting. Every other time the client sends is on that clock, and the engine
+    /// brings it onto its own.
+    Clock { at: f64 },
+    Typed(String),
+    /// A whole phrase as text, as if it had been said. For trying things without a microphone.
+    Heard(String),
+    /// Sound from the microphone, as it is captured: one channel of 16-bit samples, `hear::RATE` of them a second. The
+    /// samples follow. The engine turns them into words itself, and gives the model each word as it is made out.
+    Sound,
+    /// What changed on a screen of this size since the frame before: an area that only moved, if there is one, and
+    /// then the squares that are new, counted row by row. Their pixels follow, packed in that order, as PNG, which
+    /// keeps every pixel as captured.
+    Frame {
+        at: f64,
+        width: usize,
+        height: usize,
+        #[serde(default)]
+        moved: Option<Move>,
+        squares: Vec<usize>,
+    },
+    Performed { id: u32, at: f64 },
+    Refused { id: u32, why: String },
+    Held { id: u32 },
+}
+
+const MOST: u32 = 64 << 20;
+/// The largest screen taken, in pixels each way.
+const WIDEST: usize = 16384;
+
+pub fn send(w: &mut impl Write, message: &impl Serialize, picture: &[u8]) -> Result<()> {
+    let text = serde_json::to_vec(message)?;
+    let mut all = Vec::with_capacity(text.len() + picture.len() + 8);
+    all.extend((text.len() as u32).to_le_bytes());
+    all.extend(text);
+    all.extend((picture.len() as u32).to_le_bytes());
+    all.extend(picture);
+    w.write_all(&all)?;
+    Ok(w.flush()?)
+}
+
+pub fn receive<T: DeserializeOwned>(r: &mut impl Read) -> Result<(T, Vec<u8>)> {
+    let mut part = || -> Result<Vec<u8>> {
+        let mut n = [0; 4];
+        r.read_exact(&mut n)?;
+        let n = u32::from_le_bytes(n);
+        ensure!(n <= MOST, "message of {n} bytes is too large");
+        let mut b = vec![0; n as usize];
+        r.read_exact(&mut b)?;
+        Ok(b)
+    };
+    let (text, picture) = (part()?, part()?);
+    Ok((serde_json::from_slice(&text)?, picture))
+}
+
+/// The client's end: remembers the screen as the engine has it, and sends only what differs.
+pub struct Sender {
+    has: Diff,
+}
+
+impl Default for Sender {
+    fn default() -> Self {
+        Self { has: Diff::new(UNIT, 0.0, usize::MAX) }
+    }
+}
+
+impl Sender {
+    /// Sends what this picture shows that the engine does not have. Returns what that was and its size in bytes, or
+    /// nothing if the engine has this picture already. The first picture, or one of a new size, goes whole.
+    pub fn frame(&mut self, w: &mut impl Write, at: f64, image: &Image) -> Result<Option<(Update, usize)>> {
+        let update = self.has.frame(image);
+        if update.is_empty() {
+            return Ok(None);
+        }
+        let pixels = if update.squares.is_empty() { vec![] } else { encode_png(&cut(image, &update.squares, UNIT))? };
+        let message = ToEngine::Frame { at, width: image.width, height: image.height, moved: update.moved.clone(), squares: update.squares.clone() };
+        send(w, &message, &pixels)?;
+        Ok(Some((update, pixels.len())))
+    }
+}
+
+/// What came from the client: something for the scheduler, or sound, which goes to the ears first.
+pub enum Arrived {
+    Event(Event),
+    Sound(Vec<f32>),
+    /// What the client's clock showed when it sent this.
+    Clock(f64),
+}
+
+/// The engine's end: the screen as it is now, kept up to date from what the client sends.
+#[derive(Default)]
+pub struct Receiver {
+    screen: Option<Image>,
+}
+
+impl Receiver {
+    pub fn arrived(&mut self, r: &mut impl Read) -> Result<Arrived> {
+        let (message, picture) = receive::<ToEngine>(r)?;
+        Ok(Arrived::Event(match message {
+            ToEngine::Sound => return Ok(Arrived::Sound(crate::hear::from_bytes(&picture))),
+            ToEngine::Clock { at } => return Ok(Arrived::Clock(at)),
+            ToEngine::Typed(w) => Event::Typed(w),
+            ToEngine::Heard(w) => Event::Heard(w),
+            ToEngine::Frame { at, width, height, moved, squares } => {
+                ensure!(width > 0 && height > 0 && width <= WIDEST && height <= WIDEST && width.is_multiple_of(UNIT) && height.is_multiple_of(UNIT), "a screen of {width} x {height} is not taken");
+                let all = (width / UNIT) * (height / UNIT);
+                if self.screen.as_ref().is_none_or(|s| (s.width, s.height) != (width, height)) {
+                    ensure!(squares.len() == all && moved.is_none(), "the first picture of a screen has to be whole");
+                    self.screen = Some(Image::new(width, height, vec![0; width * height * 3])?);
+                }
+                let screen = self.screen.as_mut().expect("just set");
+                let pixels = if squares.is_empty() { Image::new(width, 0, vec![])? } else { decode_png(&picture)? };
+                apply(screen, &Update { moved, squares }, &pixels, UNIT)?;
+                Event::Frame(Frame { at, image: Arc::new(screen.clone()) })
+            }
+            ToEngine::Performed { id, at } => Event::Performed { id, at },
+            ToEngine::Refused { id, why } => Event::Refused { id, why },
+            ToEngine::Held { id } => Event::Held { id },
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Receiver {
+        fn event(&mut self, r: &mut impl Read) -> Result<Event> {
+            match self.arrived(r)? {
+                Arrived::Event(e) => Ok(e),
+                _ => anyhow::bail!("not an event"),
+            }
+        }
+    }
+
+    #[test]
+    fn sound_arrives_as_it_was_sent() {
+        let sound: Vec<f32> = (0..crate::hear::CHUNK).map(|i| (i as f32 / 30.0).sin() * 0.5).collect();
+        let mut b = vec![];
+        send(&mut b, &ToEngine::Sound, &crate::hear::to_bytes(&sound)).unwrap();
+        let Arrived::Sound(got) = Receiver::default().arrived(&mut &b[..]).unwrap() else { panic!("not sound") };
+        assert_eq!(got.len(), sound.len());
+        assert!(got.iter().zip(&sound).all(|(a, b)| (a - b).abs() < 1.0 / 16000.0));
+    }
+
+    /// A screen of 256 x 256 with detail everywhere, and a window of text-like marks whose corner is at `left`, `top`.
+    fn screen(left: usize, top: usize, shade: u8) -> Image {
+        let mut rgb: Vec<u8> = (0..256 * 256).flat_map(|i| [60 + ((i % 256 * 7 + i / 256 * 13) % 97) as u8, shade, 90]).collect();
+        for y in top..top + 128 {
+            for x in left..left + 128 {
+                let ink = (y - top) % 11 > 3 && (((x - left) / 2 * 2654435761) ^ ((y - top) / 2 * 40503)) % 5 < 2;
+                rgb[(y * 256 + x) * 3..][..3].fill(if ink { 20 } else { 250 });
+            }
+        }
+        Image::new(256, 256, rgb).unwrap()
+    }
+
+    fn frame(r: &mut Receiver, from: &mut &[u8]) -> Frame {
+        match r.event(from).unwrap() {
+            Event::Frame(f) => f,
+            _ => panic!("expected a frame"),
+        }
+    }
+
+    #[test]
+    fn the_engine_has_the_screen_exactly_and_is_sent_only_what_changed() {
+        let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
+        let first = screen(40, 50, 60);
+        let (update, whole) = s.frame(&mut b, 1.25, &first).unwrap().unwrap();
+        assert_eq!(update.squares, (0..64).collect::<Vec<_>>(), "the first picture goes whole");
+        send(&mut b, &ToEngine::Typed("hi\n\"there\"".into()), &[]).unwrap();
+        assert!(s.frame(&mut b, 1.3, &first).unwrap().is_none(), "the same picture again is not sent");
+        // One value of one pixel changes, then the window moves, then it moves again and the background changes too.
+        let mut dot = first.clone();
+        dot.rgb[(200 * 256 + 220) * 3] ^= 1;
+        let (update, small) = s.frame(&mut b, 1.4, &dot).unwrap().unwrap();
+        assert!(update == Update { moved: None, squares: vec![6 * 8 + 6] } && small * 10 < whole, "{update:?}, {small} bytes against {whole}");
+        let mut there = screen(64, 62, 60);
+        there.rgb[(200 * 256 + 220) * 3] ^= 1;
+        let moved = s.frame(&mut b, 1.5, &there).unwrap().unwrap().0;
+        assert_eq!(moved.moved.as_ref().map(|m| (m.dx, m.dy)), Some((-24, -12)));
+        s.frame(&mut b, 1.6, &screen(70, 40, 61)).unwrap().unwrap();
+
+        let mut from = &b[..];
+        let f = frame(&mut r, &mut from);
+        assert!(f.at == 1.25 && *f.image == first);
+        assert!(matches!(r.event(&mut from).unwrap(), Event::Typed(s) if s == "hi\n\"there\""));
+        assert!(*frame(&mut r, &mut from).image == dot);
+        assert!(*frame(&mut r, &mut from).image == there);
+        assert!(*frame(&mut r, &mut from).image == screen(70, 40, 61));
+        assert!(r.event(&mut from).is_err() && receive::<ToEngine>(&mut &[255u8; 8][..]).is_err());
+    }
+
+    /// A screen of another size starts over, and what does not fit the screen is refused.
+    #[test]
+    fn frames_that_do_not_fit_are_refused() {
+        let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
+        let small = Image::new(64, 64, (0..64 * 64 * 3).map(|i| (i * 31 % 251) as u8).collect()).unwrap();
+        s.frame(&mut b, 0.0, &screen(40, 50, 60)).unwrap();
+        s.frame(&mut b, 0.1, &small).unwrap();
+        let mut from = &b[..];
+        frame(&mut r, &mut from);
+        assert!(*frame(&mut r, &mut from).image == small);
+
+        let bad = |message: ToEngine, pixels: &Image| {
+            let mut b = vec![];
+            send(&mut b, &message, &encode_png(pixels).unwrap()).unwrap();
+            let mut r = Receiver::default();
+            let mut start = vec![];
+            Sender::default().frame(&mut start, 0.0, &small).unwrap();
+            r.event(&mut &start[..]).unwrap();
+            assert!(r.event(&mut &b[..]).is_err(), "{message:?}");
+        };
+        let one = cut(&small, &[0], UNIT);
+        // A receiver that has no picture yet cannot make one from a part.
+        let mut part = vec![];
+        send(&mut part, &ToEngine::Frame { at: 0.0, width: 64, height: 64, moved: None, squares: vec![0] }, &encode_png(&one).unwrap()).unwrap();
+        assert!(Receiver::default().event(&mut &part[..]).is_err());
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![4] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![0, 1, 2] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: Some(Move { x: 0..64, y: 0..64, dx: 0, dy: 1 }), squares: vec![0] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 96, height: 64, moved: None, squares: vec![0] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 70, height: 64, moved: None, squares: vec![0] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 1 << 40, height: 64, moved: None, squares: vec![] }, &one);
+    }
+}

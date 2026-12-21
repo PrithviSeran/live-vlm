@@ -1,0 +1,280 @@
+//! One open conversation with the model. New input is added to the end; nothing is ever sent or read twice.
+
+use crate::model::{Model, Positions, State, Trace, text_positions};
+use crate::vision::{Patches, Vision, some_positions};
+use anyhow::{Context, Result, ensure};
+use candle_core::{D, DType, Device, Tensor};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// How the next token is picked.
+#[derive(Debug, Clone, Copy)]
+pub enum Pick {
+    /// Always the most likely one.
+    Best,
+    /// At random, weighted by likelihood.
+    Random { temperature: f32, top_p: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotId(u64);
+
+/// Everything that changes as the conversation goes on. A missing field here would corrupt the model's output after a
+/// rollback without any error, so all of it lives in one place and is saved together.
+#[derive(Clone)]
+struct Live {
+    state: State,
+    /// Where the next token sits. Not the token count: an image takes up fewer positions than tokens.
+    position: u32,
+    /// The final hidden values of the last token read, from which the next one is predicted.
+    last: Option<Tensor>,
+    /// A written token the model has not read back yet. It is read together with whatever comes next, which saves a
+    /// whole pass at the end of every action.
+    unread: Option<u32>,
+    random: u64,
+}
+
+/// An image after the vision encoder. `rows` and `cols` are the size of the whole image in tokens.
+#[derive(Clone)]
+pub struct Encoded {
+    pub tokens: Tensor,
+    pub rows: usize,
+    pub cols: usize,
+    /// If only some of the image was encoded: which of its tokens, counted row by row.
+    pub only: Option<Vec<usize>>,
+}
+
+/// A batch of pieces laid out for `Model::read`: embeddings, token ids, 3D positions, and the next position.
+pub struct Laid {
+    pub x: Tensor,
+    pub ids: Vec<u32>,
+    pub pos: Positions,
+    pub next: u32,
+}
+
+/// A piece of input.
+pub enum Piece<'a> {
+    Text(&'a [u32]),
+    Image(&'a Encoded),
+}
+
+pub struct Session {
+    model: Arc<Model>,
+    vision: Option<Arc<Vision>>,
+    image_token: u32,
+    live: Live,
+    snapshots: VecDeque<(SnapshotId, Live)>,
+    /// The state after the system prompt, kept for the whole session so a new task can start from it.
+    base: Option<Live>,
+    next_id: u64,
+    keep: usize,
+}
+
+impl Session {
+    pub fn new(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64) -> Result<Self> {
+        let live = Live { state: model.start()?, position: 0, last: None, unread: None, random: seed };
+        Ok(Self { model, vision, image_token, live, snapshots: VecDeque::new(), base: None, next_id: 0, keep: 8 })
+    }
+
+    pub fn encode(&self, p: &Patches) -> Result<Encoded> {
+        let vision = self.vision.as_ref().context("this session has no vision encoder")?;
+        Ok(Encoded { tokens: vision.encode(p)?, rows: p.rows / 2, cols: p.cols / 2, only: p.only.clone() })
+    }
+
+    /// What `add` would read: the values, token ids and positions of these pieces after what is already held, and
+    /// where the token after them would sit. Nothing, if there is nothing to read.
+    pub fn laid(&self, pieces: &[Piece]) -> Result<Option<Laid>> {
+        let (mut ids, mut pos, mut parts) = (vec![], Positions::default(), vec![]);
+        let mut at = self.live.position;
+        let unread = self.live.unread.map(|t| [t]);
+        for piece in unread.iter().map(|t| Piece::Text(t)).chain(pieces.iter().map(|p| match p {
+            Piece::Text(t) => Piece::Text(t),
+            Piece::Image(e) => Piece::Image(e),
+        })) {
+            let add = match piece {
+                Piece::Text([]) => continue,
+                Piece::Text(t) => {
+                    ids.extend(t);
+                    parts.push(self.model.embed(t)?);
+                    let p = text_positions(at, t.len());
+                    at += t.len() as u32;
+                    p
+                }
+                Piece::Image(e) => {
+                    let all: Vec<usize>;
+                    let tokens = match &e.only {
+                        Some(only) => only,
+                        None => {
+                            all = (0..e.rows * e.cols).collect();
+                            &all
+                        }
+                    };
+                    let n = tokens.len();
+                    ensure!(e.tokens.dim(0)? == n && tokens.iter().all(|t| *t < e.rows * e.cols), "image has the wrong number of tokens");
+                    ids.extend(std::iter::repeat_n(self.image_token, n));
+                    parts.push(e.tokens.clone());
+                    let (p, after) = some_positions(at, e.rows, e.cols, tokens);
+                    at = after;
+                    p
+                }
+            };
+            (0..3).for_each(|a| pos[a].extend(&add[a]));
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Laid { x: Tensor::cat(&parts, 0)?, ids, pos, next: at }))
+    }
+
+    /// Reads any mix of text and images in one pass.
+    pub fn add(&mut self, pieces: &[Piece]) -> Result<()> {
+        self.add_traced(pieces, None)
+    }
+
+    /// `add`, keeping in `trace` what every part of every layer made of these pieces.
+    pub fn add_traced(&mut self, pieces: &[Piece], trace: Option<&mut Trace>) -> Result<()> {
+        let Some(laid) = self.laid(pieces)? else { return Ok(()) };
+        let h = self.model.read(&laid.x, &laid.ids, &laid.pos, &mut self.live.state, trace)?;
+        self.live.last = Some(h.narrow(0, laid.ids.len() - 1, 1)?.copy()?);
+        self.live.position = laid.next;
+        self.live.unread = None;
+        Ok(())
+    }
+
+    pub fn add_text(&mut self, ids: &[u32]) -> Result<()> {
+        self.add(&[Piece::Text(ids)])
+    }
+
+    /// Scores for the next token.
+    pub fn logits(&mut self) -> Result<Tensor> {
+        self.add(&[])?;
+        let last = self.live.last.as_ref().context("nothing has been read yet")?;
+        Ok(self.model.logits(last)?.squeeze(0)?.to_dtype(DType::F32)?)
+    }
+
+    /// The model's chance, from 0 to 1, of this token coming next, before anything is picked.
+    pub fn chance(&mut self, token: u32) -> Result<f32> {
+        let scores = self.logits()?;
+        let weights = scores.broadcast_sub(&scores.max(D::Minus1)?)?.exp()?;
+        Ok(weights.narrow(0, token as usize, 1)?.sum_all()?.to_scalar::<f32>()? / weights.sum_all()?.to_scalar::<f32>()?)
+    }
+
+    /// Writes one token.
+    pub fn write(&mut self, pick: Pick) -> Result<u32> {
+        let logits = self.logits()?;
+        let token = match pick {
+            Pick::Best => logits.argmax(D::Minus1)?.to_scalar::<u32>()?,
+            Pick::Random { temperature, top_p } => {
+                let scores: Vec<f32> = logits.to_device(&Device::Cpu)?.to_vec1()?;
+                choose(&scores, temperature, top_p, random(&mut self.live.random))
+            }
+        };
+        self.live.unread = Some(token);
+        Ok(token)
+    }
+
+    /// Writes a given token, as if the model had picked it. For replays and scripted tests.
+    pub fn write_given(&mut self, token: u32) -> Result<()> {
+        self.add(&[])?;
+        self.live.unread = Some(token);
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self) -> SnapshotId {
+        let id = SnapshotId(self.next_id);
+        self.next_id += 1;
+        self.snapshots.push_back((id, self.live.clone()));
+        if self.snapshots.len() > self.keep {
+            self.snapshots.pop_front();
+        }
+        id
+    }
+
+    /// Goes back to a snapshot, which stays valid. Later snapshots are dropped, because the attention cache they point
+    /// to is about to be overwritten.
+    pub fn rollback(&mut self, id: SnapshotId) -> Result<()> {
+        let at = self.snapshots.iter().position(|(i, _)| *i == id).context("this snapshot is gone")?;
+        self.snapshots.truncate(at + 1);
+        self.live = self.snapshots[at].1.clone();
+        Ok(())
+    }
+
+    /// Marks the current state (the system prompt) as the starting point for new tasks.
+    pub fn set_base(&mut self) -> Result<()> {
+        self.add(&[])?;
+        self.base = Some(self.live.clone());
+        Ok(())
+    }
+
+    /// Forgets everything after the starting point.
+    pub fn restart(&mut self) -> Result<()> {
+        self.live = self.base.clone().context("no starting point was set")?;
+        self.snapshots.clear();
+        Ok(())
+    }
+
+    /// Tokens held, including one written but not read back yet.
+    pub fn tokens(&self) -> usize {
+        self.live.state.tokens + self.live.unread.is_some() as usize
+    }
+
+    /// Every value the model remembers, for exact comparison in tests.
+    pub fn values(&self) -> Result<Vec<Tensor>> {
+        let mut v = self.live.state.values()?;
+        v.extend(self.live.last.clone());
+        let (unread, r) = (self.live.unread.unwrap_or(u32::MAX), self.live.random);
+        v.push(Tensor::new(&[self.live.position, unread, r as u32, (r >> 32) as u32], &Device::Cpu)?);
+        Ok(v)
+    }
+
+    pub fn fixed_bytes(&self) -> usize {
+        self.live.state.fixed_bytes()
+    }
+}
+
+/// A number from 0 up to 1 (SplitMix64).
+fn random(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Picks from the smallest set of likeliest tokens whose chances add up to `top_p`.
+fn choose(scores: &[f32], temperature: f32, top_p: f32, r: f32) -> u32 {
+    let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut p: Vec<(u32, f32)> = scores.iter().enumerate().map(|(i, s)| (i as u32, ((s - best) / temperature).exp())).collect();
+    p.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let total: f32 = p.iter().map(|x| x.1).sum();
+    let (mut kept, mut n) = (0.0, 0);
+    while n < p.len() && (n == 0 || kept < top_p * total) {
+        kept += p[n].1;
+        n += 1;
+    }
+    let mut left = r * kept;
+    for &(id, w) in &p[..n] {
+        left -= w;
+        if left < 0.0 {
+            return id;
+        }
+    }
+    p[n - 1].0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_choice_follows_the_odds() {
+        let scores = [0f32, 3f32.ln(), f32::NEG_INFINITY, 0.0];
+        let (mut seed, mut seen) = (7, [0; 4]);
+        for _ in 0..20_000 {
+            seen[choose(&scores, 1.0, 1.0, random(&mut seed)) as usize] += 1;
+        }
+        assert!((seen[1] as f32 / 20_000.0 - 0.6).abs() < 0.02, "{seen:?}");
+        assert_eq!(seen[2], 0);
+        assert_eq!(choose(&scores, 1.0, 0.5, 0.99), 1);
+    }
+}

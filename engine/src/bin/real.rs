@@ -1,0 +1,821 @@
+//! The engine with a real model loaded: the checks to run before anything is believed about it.
+//!
+//!     real inputs --model DIR --screen PNG --out FILE
+//!     real match  --model DIR --inputs FILE --gold FILE [--device cuda] [--dtype bf16]
+//!     real speed  --model DIR [--device cuda] [--dtype bf16] [--tokens 64]
+//!     real behave --model DIR --cases FOLDER --out FOLDER [--device cuda] [--dtype bf16] [--only NAME] [--max-thought 2048]
+//!     real around --model DIR [--vision DIR] --frames FOLDER [--rings 0,1,2,4] [--device cpu] [--dtype f32]
+//!     real where  --model DIR --cases FOLDER --moments NAME.WAY.STEP,... --gold FOLDER [--device cuda] [--dtype bf16]
+//!
+//! `inputs` writes down exactly what the model is to be given: a prompt as token ids, and a screen cut into patches.
+//! `reference/make_real.py` gives the same to the official Qwen4 code and saves what that computes. `match` then
+//! compares the engine with it, and with how far the official code is from itself when it reads in pieces.
+//!
+//! `behave` runs the behaviour check: every case three times, with the whole screen each time, with only the squares
+//! that changed, and with those squares as the encoder sees them inside the whole screen. See `engine::behave`.
+//!
+//! `around` asks what the vision encoder loses when it is given only the squares that changed. `--frames` is a folder
+//! of pictures of one screen, in the order of their names. For each picture after the first, the squares that differ
+//! from the picture before are encoded three ways: alone, as the engine does it; with rings of unchanged neighbours
+//! round them; and inside the whole picture, which is what Qwen4 was trained on. It needs only the encoder, so it
+//! runs on the Mac: `--model assets/qwen4 --vision assets/vision`.
+//!
+//! `where` asks where the engine and the official code part on a moment of a case, when they are given the same and
+//! do not pick the same next token: in the pictures' values, in reading in pieces, or in a layer. The official code's
+//! side of it is written by `reference/where.py`.
+//!
+//! `speed` says where the time for one written token goes: part by part, and how much of it is paid for each call
+//! whatever the call holds. It is what the plan for making the engine fast starts from.
+//!
+//! `--model` is a folder with `config.json` and `model*.safetensors`: the real Qwen4, or `assets/tiny` to try the
+//! plumbing. The tiny model knows 1,000 tokens, so ids are folded into that range for it and its answers mean nothing.
+
+use anyhow::{Context, Result, bail, ensure};
+use candle_core::{D, DType, Device, IndexOp, Tensor};
+use engine::behave::{self, Item, Shown};
+use engine::config::Config;
+use engine::model::{Model, Positions, Trace, text_positions};
+use engine::ops::CandleOps;
+use engine::prompt;
+use engine::session::{Encoded, Pick, Piece, Session};
+use engine::standin::{Scripted, Speeds};
+use engine::stream::Settings;
+use engine::tokenizer::Tokenizer;
+use engine::vision::{Image, Patches, Vision, image_positions};
+use engine::weights::{Weights, place};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+struct Loaded {
+    config: Config,
+    model: Arc<Model>,
+    vision: Arc<Vision>,
+    tok: Arc<Tokenizer>,
+    device: Device,
+}
+
+/// Loads the checkpoint's tokenizer, falling back to `assets/qwen4` for the tiny test model.
+fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
+    let from = if dir.join("tiktoken.model").exists() { dir } else { Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/qwen4")) };
+    Tokenizer::load(from)
+}
+
+fn load(dir: &Path, device: &str, dtype: &str) -> Result<Loaded> {
+    let start = Instant::now();
+    let (device, dtype) = place(device, dtype)?;
+    let config = Config::load(dir)?;
+    let weights = Weights::open(dir, &device, dtype)?;
+    let model = Arc::new(Model::load(&config, &weights, Arc::new(CandleOps))?);
+    let vision = Arc::new(Vision::load(&config, &weights)?);
+    let tok = Arc::new(load_tokenizer(dir)?);
+    println!("loaded {} in {:.0} s: {} layers, {:?} on {:?}", dir.display(), start.elapsed().as_secs_f64(), config.text_config.num_hidden_layers, dtype, device);
+    Ok(Loaded { config, model, vision, tok, device })
+}
+
+/// A model with fewer tokens than the tokenizer cannot look up every id: fold them into its range. Only the tiny model
+/// needs this.
+fn fold(ids: Vec<u32>, config: &Config) -> Vec<u32> {
+    let vocab = config.text_config.vocab_size as u32;
+    ids.into_iter().map(|t| if t < vocab { t } else { 2 + t % (vocab - 100) }).collect()
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let what = args.next().context("say what to do: inputs, match, behave, export, judge, around, where or speed")?;
+    let mut o: HashMap<String, String> = HashMap::new();
+    while let Some(a) = args.next() {
+        let name = a.strip_prefix("--").with_context(|| format!("unknown option {a}"))?.to_string();
+        o.insert(name, args.next().with_context(|| format!("{a} needs a value"))?);
+    }
+    let get = |name: &str| o.get(name).cloned().with_context(|| format!("--{name} is needed"));
+    let or = |name: &str, other: &str| o.get(name).cloned().unwrap_or(other.into());
+    let model = PathBuf::from(get("model")?);
+    match what.as_str() {
+        "inputs" => inputs(&model, Path::new(&get("screen")?), Path::new(&get("out")?)),
+        "match" => matches(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("inputs")?), Path::new(&get("gold")?)),
+        "behave" => {
+            let set = Settings { max_thought: or("max-thought", "2048").parse()?, ..Settings::default() };
+            behaviour(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
+        }
+        "around" => around(&model, Path::new(&or("vision", &get("model")?)), Path::new(&get("frames")?), &or("rings", "0,1,2,4"), &or("device", "cpu"), &or("dtype", "f32")),
+        "export" => export(&model, Path::new(&get("cases")?), Path::new(&get("out")?), or("values", "0").parse()?, &or("device", "cpu"), &or("dtype", "f32")),
+        "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
+        "speed" => speed(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, or("tokens", "64").parse()?),
+        "where" => parted(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
+        other => bail!("unknown command {other}: inputs, match, behave, export, judge, around, where or speed"),
+    }
+}
+
+// ---------------------------------------------------------------- inputs
+
+/// What `match` and the official code are both given. Token ids and patches, so that only the model itself is compared:
+/// the tokenizer and the cutting of pictures were matched against the official code in Phase 1.
+fn inputs(dir: &Path, screen: &Path, out: &Path) -> Result<()> {
+    let config = Config::load(dir)?;
+    let tok = load_tokenizer(dir)?;
+    let task = "<|im_start|>user\nTurn on Dark Mode.<|im_end|>\n";
+    let opener = "<|im_start|>assistant\n<think></think>";
+    let system = prompt::tokens(&tok);
+    let text = fold([system.clone(), tok.scaffold(&format!("{task}{opener}"))].concat(), &config);
+
+    // The picture is cut into patches by the engine's own code. Only the vision encoder's weights are read for that.
+    let vision = Vision::load(&config, &Weights::open(dir, &Device::Cpu, DType::F32)?)?;
+    let img = engine::recorder::decode_png(&std::fs::read(screen)?)?;
+    ensure!(img.width.is_multiple_of(vision.unit()) && img.height.is_multiple_of(vision.unit()), "the screen has to be whole squares");
+    let patches = vision.prepare(&img)?;
+    let n = (patches.rows / 2) * (patches.cols / 2);
+    let mut image = fold([system, tok.scaffold(&format!("{task}<|im_start|>user\n"))].concat(), &config);
+    image.push(config.vision_start_token_id);
+    image.extend(std::iter::repeat_n(config.image_token_id, n));
+    image.push(config.vision_end_token_id);
+    image.extend(fold(tok.scaffold(&format!("<|im_end|>\n{opener}")), &config));
+
+    let cpu = Device::Cpu;
+    let ints = |v: &[u32]| Tensor::from_vec(v.iter().map(|&t| t as i64).collect::<Vec<_>>(), v.len(), &cpu);
+    let width = patches.values.len() / (patches.rows * patches.cols);
+    let save: HashMap<String, Tensor> = HashMap::from([
+        ("text_ids".to_string(), ints(&text)?),
+        ("image_ids".to_string(), ints(&image)?),
+        ("grid".to_string(), Tensor::from_vec(vec![1i64, patches.rows as i64, patches.cols as i64], (1, 3), &cpu)?),
+        ("patches".to_string(), Tensor::from_vec(patches.values, (patches.rows * patches.cols, width), &cpu)?),
+    ]);
+    candle_core::safetensors::save(&save, out)?;
+    println!("{}: a prompt of {} tokens, and one with a {} x {} screen as {n} image tokens, {} in all", out.display(), text.len(), img.width, img.height, image.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------- around
+
+/// For each picture after the first: the squares that changed, encoded alone, with rings of neighbours, and inside the
+/// whole picture. The last is the reference. A square's values encoded the other ways are compared with it.
+fn around(config: &Path, weights: &Path, frames: &Path, rings: &str, device: &str, dtype: &str) -> Result<()> {
+    let (device, dtype) = place(device, dtype)?;
+    let vision = Vision::load(&Config::load(config)?, &Weights::open(weights, &device, dtype)?)?;
+    let unit = vision.unit();
+    let rings: Vec<usize> = rings.split(',').map(|r| r.trim().parse()).collect::<Result<_, _>>().context("--rings is a list of whole numbers")?;
+    let mut names: Vec<PathBuf> = std::fs::read_dir(frames)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+    names.sort();
+    ensure!(names.len() >= 2, "{} needs at least two pictures", frames.display());
+    let read = |p: &Path| -> Result<engine::vision::Image> { engine::recorder::decode_png(&std::fs::read(p)?) };
+    // Rows of values on the processor in 32-bit, each divided by its own length.
+    let plain = |t: &Tensor| -> Result<Tensor> { Ok(t.to_dtype(DType::F32)?.to_device(&Device::Cpu)?) };
+    let length = |t: &Tensor| -> Result<Tensor> { Ok(t.sqr()?.sum_keepdim(1)?.sqrt()?) };
+    let list = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.flatten_all()?.to_vec1::<f32>()?) };
+    let spread = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        (v[(v.len() - 1) / 2], v[(v.len() - 1) * 9 / 10], v[v.len() - 1])
+    };
+
+    println!("how far a changed square's values are from what they are inside the whole picture, as a share of their size");
+    println!("'itself' is how many of them are still closer to their own square of the whole picture than to any other square of it\n");
+    let mut before = read(&names[0])?;
+    for name in &names[1..] {
+        let image = read(name)?;
+        ensure!((image.width, image.height) == (before.width, before.height), "{} is another size", name.display());
+        let (cols, rows) = (image.width / unit, image.height / unit);
+        let changed: Vec<usize> = engine::patches::distance(&before, &image, unit).iter().enumerate().filter(|(_, d)| **d > 0.0).map(|(i, _)| i).collect();
+        before = image.clone();
+        println!("{}: {} of {} squares changed", name.file_name().unwrap().to_string_lossy(), changed.len(), rows * cols);
+        if changed.is_empty() {
+            continue;
+        }
+        let start = Instant::now();
+        let all = plain(&vision.encode(&vision.prepare(&image)?)?)?;
+        let whole_s = start.elapsed().as_secs_f64();
+        let index = Tensor::from_vec(changed.iter().map(|&i| i as u32).collect::<Vec<_>>(), changed.len(), &Device::Cpu)?;
+        let within = all.index_select(&index, 0)?;
+        let directions = all.broadcast_div(&length(&all)?)?;
+        // For scale: how far apart two different changed squares are, inside the whole picture.
+        let other = within.index_select(&Tensor::from_vec((0..changed.len()).map(|i| ((i + changed.len() / 2) % changed.len()) as u32).collect::<Vec<_>>(), changed.len(), &Device::Cpu)?, 0)?;
+        let apart = spread(list(&length(&(&other - &within)?)?.broadcast_div(&length(&within)?)?)?);
+        println!("  {:<28} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8}", "the encoder is given", "squares", "median", "90%", "worst", "itself", "seconds");
+        let is_changed: std::collections::HashSet<usize> = changed.iter().copied().collect();
+        for &ring in &rings {
+            let mut extra = std::collections::BTreeSet::new();
+            if ring > 0 {
+                for &j in &changed {
+                    let (r0, c0) = (j / cols, j % cols);
+                    for r in r0.saturating_sub(ring)..=(r0 + ring).min(rows - 1) {
+                        for c in c0.saturating_sub(ring)..=(c0 + ring).min(cols - 1) {
+                            let idx = r * cols + c;
+                            if !is_changed.contains(&idx) {
+                                extra.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            let given: Vec<usize> = changed.iter().copied().chain(extra).collect();
+            let start = Instant::now();
+            let alone = plain(&vision.encode(&vision.prepare_only(&image, &given)?)?)?.narrow(0, 0, changed.len())?;
+            let took = start.elapsed().as_secs_f64();
+            let off = spread(list(&length(&(&alone - &within)?)?.broadcast_div(&length(&within)?)?)?);
+            let nearest = alone.broadcast_div(&length(&alone)?)?.matmul(&directions.t()?)?.argmax(1)?.to_vec1::<u32>()?;
+            let itself = nearest.iter().zip(&changed).filter(|(n, c)| **n as usize == **c).count();
+            let what = if ring == 0 { "the changed squares alone".to_string() } else { format!("and {ring} ring{} of neighbours", if ring == 1 { "" } else { "s" }) };
+            println!("  {:<28} {:>8} {:>8.3} {:>8.3} {:>8.3} {:>8.0}% {:>8.1}", what, given.len(), off.0, off.1, off.2, 100.0 * itself as f64 / changed.len() as f64, took);
+        }
+        println!("  {:<28} {:>8} {:>8.3} {:>8.3} {:>8.3} {:>9} {:>8.1}", "the whole picture", rows * cols, 0.0, 0.0, 0.0, "100%", whole_s);
+        println!("  for scale, two different changed squares inside the whole picture: median {:.3}, 90% {:.3}\n", apart.0, apart.1);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- speed
+
+/// Where the time for one written token goes.
+fn speed(l: &Loaded, tokens: usize) -> Result<()> {
+    let m = &l.model;
+    let ms = |seconds: f64| seconds * 1000.0 / tokens as f64;
+    // Work handed to a GPU is only known to be finished once something is read back from it.
+    let wait = |t: &Tensor| -> Result<()> { Ok(t.flatten_all()?.narrow(0, 0, 1)?.to_dtype(DType::F32)?.to_vec1::<f32>().map(|_| ())?) };
+    let pick = |scores: &Tensor| -> Result<u32> { Ok(scores.squeeze(0)?.argmax(D::Minus1)?.to_scalar::<u32>()?) };
+    let text = fold([prompt::tokens(&l.tok), l.tok.scaffold("<|im_start|>user\nTell me about the history of the bicycle.<|im_end|>\n<|im_start|>assistant\n<think>")].concat(), &l.config);
+
+    let (start, mut state) = (Instant::now(), m.start()?);
+    let h = m.read(&m.embed(&text)?, &text, &text_positions(0, text.len()), &mut state, None)?;
+    let mut next = pick(&m.logits(&h.narrow(0, text.len() - 1, 1)?)?)?;
+    let mut at = text.len() as u32;
+    println!("\nthe prompt, {} tokens, read in {:.2} s. That includes whatever the first use of the GPU costs.", text.len(), start.elapsed().as_secs_f64());
+    let one = |state: &mut _, next: &mut u32, at: &mut u32| -> Result<()> {
+        let h = m.read(&m.embed(&[*next])?, &[*next], &text_positions(*at, 1), state, None)?;
+        (*next, *at) = (pick(&m.logits(&h)?)?, *at + 1);
+        Ok(())
+    };
+    // The first few are slower than the rest on a GPU, and are not counted.
+    for _ in 0..4 {
+        one(&mut state, &mut next, &mut at)?;
+    }
+
+    // 1. As the model writes: one token at a time, and nothing waited for but the choice of the next one.
+    let start = Instant::now();
+    for _ in 0..tokens {
+        one(&mut state, &mut next, &mut at)?;
+    }
+    let plain = start.elapsed().as_secs_f64();
+    println!("writing, {tokens} tokens one at a time: {:.1} ms a token, {:.1} tokens a second", ms(plain), tokens as f64 / plain);
+
+    // 2. The same, waiting for each part before the next is started.
+    let (mut spent, mut embed, mut head, mut choose) = (BTreeMap::new(), 0.0, 0.0, 0.0);
+    let start = Instant::now();
+    for _ in 0..tokens {
+        let t = Instant::now();
+        let x = m.embed(&[next])?;
+        wait(&x)?;
+        embed += t.elapsed().as_secs_f64();
+        let h = m.read_timed(&x, &[next], &text_positions(at, 1), &mut state, &mut spent)?;
+        let t = Instant::now();
+        let scores = m.logits(&h)?;
+        wait(&scores)?;
+        head += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        (next, at) = (pick(&scores)?, at + 1);
+        choose += t.elapsed().as_secs_f64();
+    }
+    let timed = start.elapsed().as_secs_f64();
+    let [recurrent, attention, ngram] = m.kinds();
+    let layers = recurrent + attention;
+    println!("\nthe same, each part waited for, which itself costs: {:.1} ms a token. Part by part:", ms(timed));
+    println!("  {:<58} {:>9} {:>6} {:>12}", "", "ms", "share", "ms a layer");
+    let get = |name: &str| spent.get(name).copied().unwrap_or(0.0);
+    let rows = [
+        ("looking the token up", embed, 0),
+        ("setting up: positions, and the copies the layers mix", get("start"), 0),
+        ("the n-gram embedding", get("ple"), ngram),
+        ("mixing the copies, before the mixer", get("attn_mix"), layers),
+        ("the recurrent mixer", get("recurrent"), recurrent),
+        ("attention", get("attention"), attention),
+        ("the experts, with their mixing before", get("mlp"), layers),
+        ("adding back", get("layer"), layers),
+        ("the last mix", get("final"), 0),
+        ("scores for every token there is", head, 0),
+        ("choosing the next token", choose, 0),
+    ];
+    for (name, seconds, over) in rows {
+        let each = if over > 0 { format!("{:.3} x {over}", ms(seconds) / over as f64) } else { String::new() };
+        println!("  {name:<58} {:>9.2} {:>5.0}% {each:>12}", ms(seconds), 100.0 * seconds / timed);
+    }
+
+    // 3. Many tokens in one call. What a call costs however little it holds is what writing pays for every token.
+    println!("\nreading, many tokens in one call:");
+    println!("  {:>8} {:>12} {:>14} {:>16}", "tokens", "ms a call", "ms a token", "tokens a second");
+    for size in [1usize, 4, 16, 64, 256, 1024] {
+        let ids: Vec<u32> = text.iter().cycle().take(size).copied().collect();
+        let (calls, start) = ((64 / size).max(2), Instant::now());
+        for _ in 0..calls {
+            let h = m.read(&m.embed(&ids)?, &ids, &text_positions(at, size), &mut state, None)?;
+            wait(&h)?;
+            at += size as u32;
+        }
+        let call = start.elapsed().as_secs_f64() / calls as f64;
+        println!("  {size:>8} {:>12.1} {:>14.2} {:>16.0}", call * 1000.0, call * 1000.0 / size as f64, size as f64 / call);
+    }
+
+    // 4. As the loop writes: through a session, with a mark before every token.
+    let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
+    session.add_text(&text)?;
+    let start = Instant::now();
+    for _ in 0..tokens {
+        session.snapshot();
+        session.write(Pick::Best)?;
+    }
+    session.logits()?;
+    let looped = start.elapsed().as_secs_f64();
+    println!("\nwriting as the loop does, through a session with a mark before each token: {:.1} ms a token, {:.1} tokens a second", ms(looped), tokens as f64 / looped);
+    println!("the context was {} tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.", at);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- match
+
+fn ids(t: &Tensor) -> Result<Vec<u32>> {
+    Ok(t.to_dtype(DType::U32)?.to_vec1()?)
+}
+
+/// How far `got` is from `want`, as a share of the size of `want`.
+fn off(got: &Tensor, want: &Tensor) -> Result<f64> {
+    let (got, want) = (got.to_device(&Device::Cpu)?.to_dtype(DType::F64)?, want.to_device(&Device::Cpu)?.to_dtype(DType::F64)?);
+    ensure!(got.dims() == want.dims(), "sizes differ: {:?} and {:?}", got.dims(), want.dims());
+    let size = |t: &Tensor| -> Result<f64> { Ok(t.sqr()?.sum_all()?.to_scalar::<f64>()?.sqrt()) };
+    Ok(size(&(got - &want)?)? / size(&want)?.max(1e-30))
+}
+
+/// The most likely next token at each place, and how many of them agree with `want`. Where they do not, the smallest
+/// lead the official code's own choice had: a tiny lead is a coin toss that rounding can turn.
+fn agree(top: &[u32], want: &[u32], lead: &[f32]) -> String {
+    let wrong: Vec<usize> = (0..want.len()).filter(|&i| top[i] != want[i]).collect();
+    let widest = wrong.iter().map(|&i| lead[i]).fold(0.0, f32::max);
+    match wrong.len() {
+        0 => format!("{} of {}", want.len(), want.len()),
+        n => format!("{} of {} (the official choice led by at most {widest:.3} where they differ)", want.len() - n, want.len()),
+    }
+}
+
+/// Layer by layer, at the last places of what was read: where a difference first shows, if there is one. `got` is the
+/// engine's value or the official code's own in pieces, and what it is held against is the official code's all at
+/// once, under `part.` in `gold`. Gives the largest distance in each layer, and the largest of all with its name.
+fn by_layer(gold: &HashMap<String, Tensor>, got: &dyn Fn(&str) -> Option<Tensor>) -> Result<Option<(String, String)>> {
+    let mut parts: Vec<(usize, String, f64)> = vec![];
+    for (name, want) in gold.iter().filter_map(|(k, v)| Some((k.strip_prefix("part.")?, v))) {
+        let Some(got) = got(name) else { continue };
+        let rows = got.dim(0)?.min(want.dim(0)?);
+        let last = |t: &Tensor| -> Result<Tensor> { Ok(t.narrow(0, t.dim(0)? - rows, rows)?.reshape((rows, ()))?) };
+        let layer: usize = name.split('.').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+        parts.push((layer, name.to_string(), off(&last(&got)?, &last(want)?)?));
+    }
+    let Some(worst) = parts.iter().max_by(|a, b| a.2.total_cmp(&b.2)) else { return Ok(None) };
+    let layers = parts.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+    let each: Vec<String> = (0..layers).map(|i| format!("{:.0e}", parts.iter().filter(|p| p.0 == i).map(|p| p.2).fold(0.0, f64::max))).collect();
+    Ok(Some((each.join(" "), format!("{} at {:.1e}", worst.1, worst.2))))
+}
+
+fn show(what: &str, found: Option<(String, String)>) {
+    if let Some((each, worst)) = found {
+        println!("{what:<44} {each}\n{:<44} {worst}", "  the largest of all");
+    }
+}
+
+fn matches(l: &Loaded, inputs: &Path, gold: &Path) -> Result<()> {
+    let cpu = Device::Cpu;
+    let (inp, gold) = (candle_core::safetensors::load(inputs, &cpu)?, candle_core::safetensors::load(gold, &cpu)?);
+    let want = |name: &str| gold.get(name).with_context(|| format!("the answer key has no {name}"));
+    let floats = |name: &str| -> Result<Vec<f32>> { Ok(want(name)?.to_dtype(DType::F32)?.to_vec1()?) };
+    let tops = |logits: &Tensor| -> Result<Vec<u32>> { Ok(logits.argmax(D::Minus1)?.to_device(&cpu)?.to_vec1()?) };
+    let m = &l.model;
+    println!("\n{:<44} {:>14} {:>22}", "", "the engine", "official, in pieces");
+    let line = |name: &str, ours: String, theirs: String| println!("{name:<44} {ours:>14} {theirs:>22}");
+
+    // 1. Text, all at once.
+    let text = ids(&inp["text_ids"])?;
+    let (start, mut state, mut trace) = (Instant::now(), m.start()?, Trace::new());
+    let h = m.read(&m.embed(&text)?, &text, &text_positions(0, text.len()), &mut state, Some(&mut trace))?;
+    let logits = m.logits(&h)?;
+    let took = start.elapsed().as_secs_f64();
+    let last = logits.i(text.len() - 1)?;
+    line("text: final values, distance", format!("{:.1e}", off(&h, want("text.final")?)?), format!("{:.1e}", off(want("text.pieces_final")?, want("text.final")?)?));
+    line("text: scores for the next token, distance", format!("{:.1e}", off(&last, want("text.last")?)?), format!("{:.1e}", off(want("text.pieces_last")?, want("text.last")?)?));
+    let (top, lead) = (ids(want("text.top")?)?, floats("text.lead")?);
+    println!("{:<44} {}", "text: most likely token at each place", agree(&tops(&logits)?, &top, &lead));
+    println!("{:<44} {}", "  the official code, in pieces", agree(&ids(want("text.pieces_top")?)?, &top, &lead));
+    println!("{:<44} {:.0} tokens a second", "text: read", text.len() as f64 / took);
+    drop((logits, h));
+    let by_layer = |got: &dyn Fn(&str) -> Option<Tensor>| by_layer(&gold, got);
+    println!("\nThe largest distance in each layer, at the last places of the text:");
+    show("the engine", by_layer(&|name| trace.get(name).cloned())?);
+    show("the official code, in pieces", by_layer(&|name| gold.get(&format!("pieces.{name}")).cloned())?);
+    drop(trace);
+    // Each layer by itself: given what the official layer before it made, so that no difference is carried along.
+    let given: Trace = gold.iter().filter_map(|(k, v)| Some((k.strip_prefix("whole.")?.to_string(), v.clone()))).collect();
+    if !given.is_empty() {
+        let (mut state, mut alone) = (m.start()?, Trace::new());
+        m.read_alone(&m.embed(&text)?, &text, &text_positions(0, text.len()), &mut state, &given, &mut alone)?;
+        show("the engine, each layer on official inputs", by_layer(&|name| alone.get(name).cloned())?);
+        println!("A layer that is a mistake stands out in the last line. Rounding shows as the first line growing from layer to\nlayer while the last stays small, and as the official code in pieces being about as far off.");
+    }
+    println!();
+
+    // 2. Writing, one token at a time, always the most likely.
+    let (wrote, lead) = (ids(want("greedy.ids")?)?, floats("greedy.lead")?);
+    let (start, mut got, mut input, mut at) = (Instant::now(), vec![], vec![*text.last().unwrap()], text.len() as u32 - 1);
+    // The state already holds the whole prompt, so the first token comes from the scores above.
+    got.push(last.argmax(D::Minus1)?.to_scalar::<u32>()?);
+    while got.len() < wrote.len() {
+        input[0] = *got.last().unwrap();
+        at += 1;
+        let h = m.read(&m.embed(&input)?, &input, &text_positions(at, 1), &mut state, None)?;
+        got.push(m.logits(&h)?.squeeze(0)?.argmax(D::Minus1)?.to_scalar::<u32>()?);
+    }
+    let same = got.iter().zip(&wrote).take_while(|(a, b)| a == b).count();
+    let note = if same == wrote.len() { String::new() } else { format!(" (at the first difference the official choice led by {:.3})", lead[same]) };
+    println!("{:<44} the first {same} of {} are the same{note}", "writing: tokens", wrote.len());
+    println!("{:<44} {:.1} tokens a second", "writing", (wrote.len() - 1) as f64 / start.elapsed().as_secs_f64());
+    println!("{:<44} {:?}", "  the engine wrote", l.tok.decode(&got));
+    println!("{:<44} {:?}", "  the official code wrote", l.tok.decode(&wrote));
+
+    // 3. A screen inside text.
+    let seq = ids(&inp["image_ids"])?;
+    let grid: Vec<Vec<i64>> = inp["grid"].to_vec2()?;
+    let (rows, cols) = (grid[0][1] as usize, grid[0][2] as usize);
+    let values: Vec<f32> = inp["patches"].flatten_all()?.to_vec1()?;
+    let start = Instant::now();
+    let features = l.vision.encode(&Patches { values, rows, cols, only: None })?;
+    let encoded = start.elapsed().as_secs_f64();
+    println!("{:<44} {:.1e}", "screen: what the vision encoder makes, distance", off(&features, want("image.features")?)?);
+    let n = features.dim(0)?;
+    let first = seq.iter().position(|&t| t == l.config.image_token_id).context("no image in the prompt")?;
+    let (before, after) = (&seq[..first], &seq[first + n..]);
+    let (place, next) = image_positions(first as u32, rows / 2, cols / 2);
+    let mut pos: Positions = text_positions(0, first);
+    (0..3).for_each(|a| pos[a].extend(&place[a]));
+    let tail = text_positions(next, after.len());
+    (0..3).for_each(|a| pos[a].extend(&tail[a]));
+    let parts = Tensor::cat(&[m.embed(before)?, features.to_device(&l.device)?, m.embed(after)?], 0)?;
+    let (start, mut state) = (Instant::now(), m.start()?);
+    let h = m.read(&parts, &seq, &pos, &mut state, None)?;
+    let logits = m.logits(&h)?;
+    let took = start.elapsed().as_secs_f64();
+    println!("{:<44} {:.1e}", "screen: final values, distance", off(&h, want("image.final")?)?);
+    println!("{:<44} {:.1e}", "screen: scores for the next token, distance", off(&logits.i(seq.len() - 1)?, want("image.last")?)?);
+    println!("{:<44} {}", "screen: most likely token at each place", agree(&tops(&logits)?, &ids(want("image.top")?)?, &floats("image.lead")?));
+    println!("{:<44} {n} squares in {encoded:.2} s to encode, {:.2} s to read with {} tokens of text", "screen", took, seq.len() - n);
+    println!("\nThe pass mark: the engine is about as far from the official code as the official code is from itself in pieces,");
+    println!("and the tokens agree except where the official choice led by a hair.");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- behave
+
+fn behaviour(l: &Loaded, cases: &Path, out: &Path, only: Option<&str>, set: Settings) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    let (system, told) = (prompt::tokens(&l.tok), prompt::system().len());
+    ensure!(l.config.text_config.vocab_size > 200_000, "the behaviour check needs the real model: the tiny one cannot read the tokenizer's ids");
+    let (mut report, mut in_whole) = (vec![], vec![]);
+    for (case, screens) in behave::load(cases)?.into_iter().filter(|(c, _)| only.is_none_or(|o| c.name == o)) {
+        let start = Instant::now();
+        let go = |shown: Shown| behave::run(behave::real(&l.model, &l.vision, l.config.image_token_id)?, l.tok.clone(), &system, set.clone(), &case, &screens, shown);
+        let (whole, squares, placed) = (go(Shown::Whole)?, go(Shown::Squares)?, go(Shown::Placed)?);
+        for (name, o) in [("whole", &whole), ("squares", &squares), ("placed", &placed)] {
+            std::fs::write(out.join(format!("{}.{name}.txt", case.name)), &o.transcript[told.min(o.transcript.len())..])?;
+            if let Some(why) = &o.stopped {
+                println!("{} ({name}) stopped early: {why}", case.name);
+            }
+        }
+        let steps = behave::compare(&case, &screens, &whole, &squares);
+        println!("{} ({:.0} s)\n{}", case.name, start.elapsed().as_secs_f64(), behave::summary(&steps).lines().skip(1).take(steps.len()).collect::<Vec<_>>().join("\n"));
+        report.extend(steps);
+        in_whole.extend(behave::compare(&case, &screens, &whole, &placed));
+        std::fs::write(out.join("placed.json"), serde_json::to_string_pretty(&in_whole)?)?;
+        std::fs::write(out.join("three-ways.txt"), behave::three_ways(&report, &in_whole))?;
+        // Written after every case, so a run that is cut short still leaves what it found.
+        std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&report)?)?;
+        std::fs::write(out.join("summary.txt"), behave::summary(&report))?;
+    }
+    println!("\n{}", behave::summary(&report));
+    println!("\n{}", behave::three_ways(&report, &in_whole));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- pieces
+
+/// A case played through with a stand-in that answers as the case expects: what the engine gives the model at each
+/// moment is in the outcome's answers.
+fn played(tok: &Arc<Tokenizer>, system: &[u32], case: &behave::Case, screens: &[Arc<Image>], shown: Shown) -> Result<behave::Outcome> {
+    let mind = Scripted::new(tok.clone(), behave::knows(case, screens), Speeds::TARGET, Box::new(|_| {}))?;
+    let o = behave::run(mind, tok.clone(), system, Settings::default(), case, screens, shown)?;
+    ensure!(o.stopped.is_none(), "{} ({shown:?}) stopped early: {}", case.name, o.stopped.clone().unwrap_or_default());
+    Ok(o)
+}
+
+/// What the model is given, in the pieces the engine reads it in: a run of text, or a picture after the encoder.
+enum Own {
+    Text(Vec<u32>),
+    Image(Encoded),
+}
+
+impl Own {
+    fn piece(&self) -> Piece<'_> {
+        match self {
+            Own::Text(t) => Piece::Text(t),
+            Own::Image(e) => Piece::Image(e),
+        }
+    }
+}
+
+/// A moment's items as the engine's own pieces: each picture encoded as the loop encodes it, the text between as one
+/// run.
+fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image>]) -> Result<Vec<Own>> {
+    let (mut out, mut ids) = (vec![], vec![]);
+    for item in items {
+        match item {
+            Item::Token(t) => ids.push(*t),
+            Item::Picture { screen, squares } => {
+                if !ids.is_empty() {
+                    out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
+                }
+                out.push(Own::Image(session.encode(&l.vision.prepare_only(&screens[*screen], squares)?)?));
+            }
+        }
+    }
+    if !ids.is_empty() {
+        out.push(Own::Text(fold(ids, &l.config)));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- where
+
+/// The three most likely next tokens with their chances.
+fn likeliest(tok: &Tokenizer, scores: &Tensor) -> Result<String> {
+    let s: Vec<f32> = scores.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let best = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let total: f32 = s.iter().map(|v| (v - best).exp()).sum();
+    let mut order: Vec<usize> = (0..s.len()).collect();
+    order.sort_by(|a, b| s[*b].total_cmp(&s[*a]));
+    Ok(order[..3].iter().map(|&i| format!("{:?} {:.3}", tok.decode(&[i as u32]), (s[i] - best).exp() / total)).collect::<Vec<_>>().join(", "))
+}
+
+/// Only the last places of everything in a trace: what the layers are compared at, and a tenth of the memory.
+fn ends(trace: Trace, places: usize) -> Result<Trace> {
+    trace.into_iter().map(|(name, v)| { let n = v.dim(0)?.min(places); Ok((name, v.narrow(0, v.dim(0)? - n, n)?.copy()?)) }).collect()
+}
+
+/// For each named moment of the cases: the engine and the official code given the same, compared four ways, to find
+/// where they part.
+///
+/// 1. What they are given: the pictures' values are each code's own, from its own encoder.
+/// 2. The next token: the engine reading at once and in pieces, and reading the official code's values in place of
+///    its own, beside the official code at once, in pieces, and given the engine's pictures.
+/// 3. Layer by layer, at the last places.
+/// 4. Each of the engine's layers by itself, on what the official layer before it made.
+///
+/// `gold` is the folder `reference/where.py` wrote: one file for each moment.
+fn parted(l: &Loaded, cases: &Path, gold: &Path, moments: &str) -> Result<()> {
+    let (cpu, system, image_token) = (Device::Cpu, prompt::tokens(&l.tok), l.config.image_token_id);
+    let all = behave::load(cases)?;
+    let m = &l.model;
+    for name in moments.split(',').filter(|n| !n.is_empty()) {
+        let mut ends_of = name.rsplitn(3, '.');
+        let (step, way, case) = (ends_of.next().context("a moment is NAME.WAY.STEP")?, ends_of.next().context("a moment is NAME.WAY.STEP")?, ends_of.next().context("a moment is NAME.WAY.STEP")?);
+        let (case, screens) = all.iter().find(|(c, _)| c.name == case).with_context(|| format!("there is no case {case}"))?;
+        let shown = match way {
+            "whole" => Shown::Whole,
+            "squares" => Shown::Squares,
+            other => bail!("a moment is NAME.WAY.STEP, and the way is whole or squares, not {other}"),
+        };
+        let played = played(&l.tok, &system, case, screens, shown)?;
+        let before = &played.answers.get(step.parse::<usize>()?).with_context(|| format!("{name}: the case has no such moment"))?.before;
+        let gold = candle_core::safetensors::load(gold.join(format!("{name}.safetensors")), &cpu)?;
+        let want = |key: &str| gold.get(key).with_context(|| format!("the answer key has no {key}"));
+        let fresh = || Session::new(l.model.clone(), Some(l.vision.clone()), image_token, 0);
+        let own = pieces_of(l, &fresh()?, before, screens)?;
+        let pieces: Vec<Piece> = own.iter().map(Own::piece).collect();
+        let laid = fresh()?.laid(&pieces)?.context("the moment is empty")?;
+        let (x, ids, pos) = (laid.x, laid.ids, laid.pos);
+        let t = ids.len();
+        println!("\n=== {name}: {t} tokens in {} pieces", own.len());
+
+        // 1. What they are given.
+        let theirs = want("x")?.to_device(&l.device)?.to_dtype(x.dtype())?;
+        ensure!(theirs.dims() == x.dims(), "{name}: the official code was given {:?} and the engine {:?}", theirs.dims(), x.dims());
+        let rows = |t: &Tensor, which: &[u32]| -> Result<Tensor> { Ok(t.index_select(&Tensor::new(which, &l.device)?, 0)?) };
+        let text: Vec<u32> = (0..t as u32).filter(|&i| ids[i as usize] != image_token).collect();
+        println!("{:<44} {:.1e}", "given: the text's values, distance", off(&rows(&x, &text)?, &rows(&theirs, &text)?)?);
+        let (mut at, mut picture) = (0, 0);
+        while at < t {
+            let run = ids[at..].iter().take_while(|&&i| i == image_token).count();
+            if run > 0 {
+                println!("{:<44} {:.1e}", format!("given: picture {picture}, {run} squares, distance"), off(&x.narrow(0, at, run)?, &theirs.narrow(0, at, run)?)?);
+                picture += 1;
+            }
+            at += run.max(1);
+        }
+
+        // 2. The next token, and 3. the layers, for each way of reading.
+        let last = |h: &Tensor| -> Result<Tensor> { Ok(m.logits(&h.narrow(0, t - 1, 1)?)?.squeeze(0)?.to_dtype(DType::F32)?) };
+        let mut once = Trace::new();
+        let mut session = fresh()?;
+        session.add_traced(&pieces, Some(&mut once))?;
+        let (once, once_scores) = (ends(once, 8)?, session.logits()?);
+        let (mut session, mut in_pieces) = (fresh()?, Trace::new());
+        for (n, piece) in pieces.iter().enumerate() {
+            let piece = match piece {
+                Piece::Text(t) => Piece::Text(t),
+                Piece::Image(e) => Piece::Image(e),
+            };
+            session.add_traced(&[piece], if n + 1 == pieces.len() { Some(&mut in_pieces) } else { None })?;
+        }
+        let (in_pieces, pieces_scores) = (ends(in_pieces, 8)?, session.logits()?);
+        drop(session);
+        let mut given_x = Trace::new();
+        let given_scores = last(&m.read(&theirs, &ids, &pos, &mut m.start()?, Some(&mut given_x))?)?;
+        let given_x = ends(given_x, 8)?;
+        let whole: Trace = gold.iter().filter_map(|(k, v)| Some((k.strip_prefix("whole.")?.to_string(), v.clone()))).collect();
+        let mut alone = Trace::new();
+        m.read_alone(&theirs, &ids, &pos, &mut m.start()?, &whole, &mut alone)?;
+        let alone = ends(alone, 8)?;
+
+        let official = want("last")?;
+        println!("\n{:<44} {:<62} scores, distance from the official code at once", "the next token", "the three most likely, with their chances");
+        let line = |who: &str, scores: &Tensor| -> Result<()> {
+            println!("{who:<44} {:<62} {:.1e}", likeliest(&l.tok, scores)?, off(scores, official)?);
+            Ok(())
+        };
+        line("the official code, at once", official)?;
+        line("the official code, in pieces", want("pieces_last")?)?;
+        line("the official code, the engine's pictures", want("pictures_last")?)?;
+        line("the engine, at once", &once_scores)?;
+        line("the engine, in pieces", &pieces_scores)?;
+        line("the engine, at once, official values given", &given_scores)?;
+
+        println!("\nThe largest distance in each layer from the official code at once, at the last places:");
+        show("the engine, at once", by_layer(&gold, &|k| once.get(k).cloned())?);
+        show("the engine, in pieces", by_layer(&gold, &|k| in_pieces.get(k).cloned())?);
+        show("the engine, at once, official values given", by_layer(&gold, &|k| given_x.get(k).cloned())?);
+        show("the official code, in pieces", by_layer(&gold, &|k| gold.get(&format!("pieces.{k}")).cloned())?);
+        show("the engine, each layer on official inputs", by_layer(&gold, &|k| alone.get(k).cloned())?);
+    }
+    println!("\nHow to read it. One moment's next token is one draw: which reading agrees with which is decided over all the");
+    println!("moments, in the table `reference/where.py` printed. Here the layers count. A layer that is a mistake stands out in");
+    println!("the last line, each layer on official inputs. Rounding shows as the lines above it growing from layer to layer");
+    println!("while the last stays small and flat. The official code in pieces is how far that code is from itself, but it is");
+    println!("the same code twice, so another correct code may be a few times further off than that without a mistake.");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- export
+
+/// Writes what the model is given at every moment of every case, for training and scoring outside the engine: the
+/// stream exactly as the loop makes it, with the right answer standing at every earlier moment. Each moment is a list
+/// of pieces in order, each with the position it starts at:
+///
+///   {"t": [ids], "at": 12}                  text
+///   {"p": 1, "s": [40, 41], "at": 300}      squares of the case's screen 1, counted row by row; null for all of them
+///   {"thought": 0}                          where the model's own thought at moment 0 stood, and still stands
+///
+/// A thought is the model's own, so none is written here: whoever uses the file puts the thought in and moves
+/// everything after it along by its length. Nothing here needs the model. With `--values N` the model is loaded too,
+/// and for the first N cases the engine's own picture values and next-token scores at each moment are written beside
+/// the file, as the answer key for other code that reads the same pieces.
+fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, dtype: &str) -> Result<()> {
+    use serde_json::json;
+    let config = Config::load(model)?;
+    let tok = Arc::new(load_tokenizer(model)?);
+    let loaded = if values > 0 { Some(load(model, device, dtype)?) } else { None };
+    let (system, image_token) = (prompt::tokens(&tok), config.image_token_id);
+    let (mut all, mut key, mut moments) = (vec![], HashMap::new(), 0);
+    for (n, (case, screens)) in behave::load(cases)?.into_iter().enumerate() {
+        let (width, height) = (screens[0].width, screens[0].height);
+        let (rows, cols) = (height / engine::patches::UNIT, width / engine::patches::UNIT);
+        let mut one = json!({ "name": case.name, "task": case.task, "width": width, "height": height, "screens": case.steps.iter().map(|s| s.screen.clone()).collect::<Vec<_>>() });
+        let ways = [("whole", played(&tok, &system, &case, &screens, Shown::Whole)?), ("squares", played(&tok, &system, &case, &screens, Shown::Squares)?)];
+        // Whether the place to click is in the squares the engine gave last, where those were not a whole screen.
+        let inside: Vec<Option<bool>> = ways[1].1.answers.iter().zip(&case.steps).map(|(answer, step)| {
+            let newest = answer.before.iter().rev().find_map(|i| match i {
+                Item::Picture { squares, .. } => Some(squares),
+                _ => None,
+            });
+            match (&step.expect, newest) {
+                (behave::Expect::Click([x0, y0, x1, y1]), Some(squares)) if squares.len() < rows * cols => Some(squares.contains(&((y0 + y1) / 2 / engine::patches::UNIT * cols + (x0 + x1) / 2 / engine::patches::UNIT))),
+                _ => None,
+            }
+        }).collect();
+        for (way, o) in &ways {
+            let mut list = vec![];
+            for (k, (answer, step)) in o.answers.iter().zip(&case.steps).enumerate() {
+                let (before, laid) = (&answer.before, behave::lay(&answer.before, image_token, rows, cols));
+                // An earlier turn that is still there: what the model had then is how this begins.
+                let thoughts: Vec<(usize, usize)> = (0..k).filter(|&j| before.starts_with(&o.answers[j].before)).map(|j| (o.answers[j].before.len(), j)).collect();
+                let (mut pieces, mut text) = (vec![], (vec![], 0));
+                for (i, item) in before.iter().enumerate() {
+                    let thought = thoughts.iter().find(|t| t.0 == i);
+                    if (thought.is_some() || matches!(item, Item::Picture { .. })) && !text.0.is_empty() {
+                        pieces.push(json!({ "t": std::mem::take(&mut text.0), "at": text.1 }));
+                    }
+                    if let Some((_, j)) = thought {
+                        pieces.push(json!({ "thought": j }));
+                    }
+                    match item {
+                        Item::Token(t) => {
+                            if text.0.is_empty() {
+                                text.1 = laid.starts[i];
+                            }
+                            text.0.push(*t);
+                        }
+                        Item::Picture { screen, squares } => {
+                            let some = if squares.len() == rows * cols { json!(null) } else { json!(squares) };
+                            pieces.push(json!({ "p": screen, "s": some, "at": laid.starts[i] }));
+                        }
+                    }
+                }
+                pieces.push(json!({ "t": text.0, "at": text.1 }));
+                list.push(json!({ "step": k, "expect": step.expect, "kind": step.expect.kind(), "inside": inside[k], "right": step.expect.tokens(&tok, width, height), "pieces": pieces, "next": laid.next }));
+                moments += 1;
+                if let Some(l) = loaded.as_ref().filter(|_| n < values) {
+                    // The engine itself, through its session: pictures encoded as the loop encodes them, and every
+                    // run of text and every picture read by itself, as a stream arrives.
+                    let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), image_token, 0)?;
+                    let (own, mut pictures) = (pieces_of(l, &session, before, &screens)?, 0);
+                    for piece in &own {
+                        if let Own::Image(picture) = piece {
+                            key.insert(format!("{}.{way}.{k}.picture.{pictures}", case.name), picture.tokens.to_dtype(DType::F32)?.to_device(&Device::Cpu)?);
+                            pictures += 1;
+                        }
+                        session.add(&[piece.piece()])?;
+                    }
+                    key.insert(format!("{}.{way}.{k}.scores", case.name), session.logits()?.to_device(&Device::Cpu)?);
+                    // The same in one reading, which is how the official code is given it.
+                    let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), image_token, 0)?;
+                    session.add(&own.iter().map(Own::piece).collect::<Vec<_>>())?;
+                    key.insert(format!("{}.{way}.{k}.once", case.name), session.logits()?.to_device(&Device::Cpu)?);
+                }
+            }
+            one[*way] = json!(list);
+        }
+        all.push(one);
+    }
+    let marks = json!({ "image": image_token, "close": tok.control("</think>")?, "end": tok.control("<|im_end|>")?, "unit": engine::patches::UNIT, "longest": behave::LONGEST, "max_thought": Settings::default().max_thought });
+    std::fs::write(out, serde_json::to_string(&json!({ "marks": marks, "cases": all }))?)?;
+    println!("{} cases, {} moments each way -> {}", all.len(), moments / 2, out.display());
+    if !key.is_empty() {
+        let beside = out.with_extension("values.safetensors");
+        candle_core::safetensors::save(&key, &beside)?;
+        println!("the engine's values for the first {values} cases -> {}", beside.display());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- judge
+
+/// Says which answers written outside the engine are right, by the same rule as the behaviour check. The answers are
+/// token ids, one thought and one answer for a moment of the exported cases. With `--out`, the same answers are
+/// written again with what each says and whether it is right.
+fn judge(model: &Path, samples: &Path, answers: &Path, out: Option<&Path>) -> Result<()> {
+    let tok = load_tokenizer(model)?;
+    let read = |path: &Path| -> Result<serde_json::Value> { Ok(serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?)?) };
+    let (samples, mut answers) = (read(samples)?, read(answers)?);
+    let ids = |v: &serde_json::Value| -> Vec<u32> { v.as_array().map(|a| a.iter().filter_map(|t| t.as_u64()).map(|t| t as u32).collect()).unwrap_or_default() };
+    // What is right at each moment, by case and step.
+    let mut moments = HashMap::new();
+    for case in samples["cases"].as_array().context("the samples have no cases")? {
+        for m in case["squares"].as_array().context("a case has no moments")? {
+            let expect: behave::Expect = serde_json::from_value(m["expect"].clone())?;
+            moments.insert((case["name"].as_str().unwrap_or("").to_string(), m["step"].as_u64().unwrap_or(0)), (expect, m["inside"].as_bool(), case["width"].as_u64().unwrap_or(0) as usize, case["height"].as_u64().unwrap_or(0) as usize));
+        }
+    }
+    // Rows of the summary: right and asked, in the order first met.
+    let mut rows: Vec<(String, usize, usize)> = vec![];
+    let mut count = |row: &str, right: bool| match rows.iter_mut().find(|r| r.0 == row) {
+        Some(r) => (r.1, r.2) = (r.1 + right as usize, r.2 + 1),
+        None => rows.push((row.to_string(), right as usize, 1)),
+    };
+    let name = answers["name"].as_str().unwrap_or("answers").to_string();
+    for a in answers["answers"].as_array_mut().context("no answers")? {
+        if a["answer"].is_null() {
+            continue;
+        }
+        let key = (a["case"].as_str().unwrap_or("").to_string(), a["step"].as_u64().unwrap_or(0));
+        let (expect, inside, width, height) = moments.get(&key).with_context(|| format!("{} step {} is not in the samples", key.0, key.1))?;
+        let text = tok.decode(&ids(&a["answer"]));
+        let right = expect.met(&text, *width, *height);
+        count("every moment", right);
+        count(if key.1 == 0 { "the first screen" } else { "after the first screen" }, right);
+        match inside {
+            Some(true) => count("clicks in the squares given last", right),
+            Some(false) => count("clicks outside the squares given last", right),
+            None => {}
+        }
+        count(&format!("{}{}", expect.kind(), if key.1 == 0 { ", first screen" } else { "" }), right);
+        (a["right"], a["inside"], a["kind"]) = (right.into(), (*inside).into(), expect.kind().into());
+        (a["says"], a["thinks"], a["wanted"]) = (behave::brief(&text).into(), tok.decode(&ids(&a["thought"])).into(), expect.line(*width, *height).into());
+    }
+    println!("{name}");
+    for (row, right, asked) in &rows {
+        println!("  {row:<40} {right:>4} of {asked:<4} {:>3.0}%", 100.0 * *right as f64 / *asked as f64);
+    }
+    if let Some(out) = out {
+        std::fs::write(out, serde_json::to_string(&answers)?)?;
+    }
+    Ok(())
+}

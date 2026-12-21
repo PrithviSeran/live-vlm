@@ -1,0 +1,683 @@
+//! Qwen4's text model, and the state a session carries from one piece of input to the next.
+
+use crate::config::{Config, TextConfig};
+use crate::nn::*;
+use crate::ops::{DeltaInput, Experts, Ops};
+use crate::weights::Weights;
+use anyhow::{Result, ensure};
+use candle_core::{D, DType, Device, IndexOp, Tensor};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Outputs of individual layers, recorded only by the matching tests.
+pub type Trace = BTreeMap<String, Tensor>;
+
+/// Positions for time, height and width, one entry per token. Plain text uses the same number for all three.
+pub type Positions = [Vec<u32>; 3];
+
+// ---------------------------------------------------------------- state
+
+/// A list of rows that grows at the end and can be cut back. Storage is shared with snapshots: cutting back and
+/// writing again reuses rows, so going back to a snapshot invalidates every later one (the session enforces this).
+#[derive(Clone)]
+struct Rows {
+    data: Tensor,
+    len: usize,
+}
+
+impl Rows {
+    fn new(width: usize, dtype: DType, dev: &Device) -> Result<Self> {
+        Ok(Self { data: Tensor::zeros((256, width), dtype, dev)?, len: 0 })
+    }
+
+    fn push(&mut self, x: &Tensor) -> Result<()> {
+        let (add, width) = x.dims2()?;
+        if add == 0 {
+            return Ok(());
+        }
+        let room = self.data.dim(0)?;
+        if self.len + add > room {
+            let cap = (self.len + add).next_power_of_two().max(room * 2);
+            let bigger = Tensor::zeros((cap, width), self.data.dtype(), self.data.device())?;
+            if self.len > 0 {
+                bigger.slice_set(&self.all()?, 0, 0)?;
+            }
+            self.data = bigger;
+        }
+        self.data.slice_set(&x.contiguous()?, 0, self.len)?;
+        self.len += add;
+        Ok(())
+    }
+
+    fn all(&self) -> Result<Tensor> {
+        Ok(self.data.narrow(0, 0, self.len)?)
+    }
+}
+
+#[derive(Clone)]
+enum LayerState {
+    Recurrent {
+        /// `[heads, key_dim, value_dim]`
+        memory: Tensor,
+        /// The last few inputs of the layer's convolution.
+        conv: Tensor,
+    },
+    Attention {
+        keys: Rows,
+        values: Rows,
+        /// One search key per complete group of tokens.
+        index: Rows,
+        /// Raw search keys and rotations of the unfinished group (up to 3 tokens).
+        tail: Tensor,
+    },
+}
+
+/// Everything the model remembers. Cloning is cheap: it shares storage, see [`Rows`].
+#[derive(Clone)]
+pub struct State {
+    layers: Vec<LayerState>,
+    ngram_conv: Option<Tensor>,
+    /// The last two token ids, for the n-gram table.
+    last: [u32; 2],
+    /// Tokens read so far.
+    pub tokens: usize,
+}
+
+impl State {
+    /// Copies every remembered value out, to compare two states exactly in tests.
+    pub fn values(&self) -> Result<Vec<Tensor>> {
+        let mut out = vec![];
+        for l in &self.layers {
+            match l {
+                LayerState::Recurrent { memory, conv } => out.extend([memory.copy()?, conv.copy()?]),
+                LayerState::Attention { keys, values, index, tail } => {
+                    out.extend([keys.all()?.copy()?, values.all()?.copy()?, index.all()?.copy()?, tail.copy()?])
+                }
+            }
+        }
+        out.extend(self.ngram_conv.as_ref().map(|t| t.copy()).transpose()?);
+        out.push(Tensor::new(&[self.last[0], self.last[1], self.tokens as u32], &Device::Cpu)?);
+        Ok(out)
+    }
+
+    /// Bytes held by the parts that are copied, rather than cut back, on rollback.
+    pub fn fixed_bytes(&self) -> usize {
+        let size = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Recurrent { memory, conv } => size(memory) + size(conv),
+                LayerState::Attention { tail, .. } => size(tail),
+            })
+            .sum::<usize>()
+            + self.ngram_conv.as_ref().map_or(0, size)
+    }
+}
+
+// ---------------------------------------------------------------- layers
+
+/// Mixes the four residual streams into one input, and decides how strongly the layer's output goes back into each.
+struct StreamMix {
+    norm: RmsNorm,
+    down: Linear,
+    up: Linear,
+    back: Option<Linear>,
+    streams: usize,
+}
+
+impl StreamMix {
+    fn load(w: &Weights, name: &str, c: &TextConfig, back: bool) -> Result<Self> {
+        Ok(Self {
+            norm: RmsNorm::load(w, &format!("{name}.hc_norm"), c.hc_count, c.rms_norm_eps)?,
+            down: Linear::load(w, &format!("{name}.input_mix_weight_down"), false)?,
+            up: Linear::load(w, &format!("{name}.input_mix_weight_up"), false)?,
+            back: if back { Some(Linear::load(w, &format!("{name}.block_inject_weight"), false)?) } else { None },
+            streams: c.hc_count,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let (t, wide) = x.dims2()?;
+        let n = self.streams as f64;
+        let normed = self.norm.forward(x)?;
+        let weight = sigmoid(&self.up.forward(&(self.down.forward(&normed)? / n)?.silu()?)?)?;
+        let mixed = (weight * &normed)?.reshape((t, self.streams, wide / self.streams))?.mean(1)?;
+        let back = match &self.back {
+            Some(b) => Some((sigmoid(&(b.forward(&normed)? / n)?)? * 2.0)?),
+            None => None,
+        };
+        Ok((mixed, back))
+    }
+}
+
+/// Adds a layer's output back into every stream.
+fn add_back(streams: &Tensor, out: &Tensor, back: &Tensor) -> Result<Tensor> {
+    let spread = out.unsqueeze(1)?.broadcast_mul(&back.unsqueeze(2)?)?.flatten_from(1)?;
+    Ok((streams + spread)?)
+}
+
+struct Recurrent {
+    qkv: Linear,
+    z: Linear,
+    a: Linear,
+    b: Linear,
+    out: Linear,
+    conv: Tensor,
+    decay: Tensor,
+    dt_bias: Tensor,
+    norm: Tensor,
+    eps: f64,
+    key_heads: usize,
+    heads: usize,
+    kd: usize,
+    vd: usize,
+}
+
+impl Recurrent {
+    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
+        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
+        let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
+        Ok(Self {
+            qkv: lin("in_proj_qkv")?,
+            z: lin("in_proj_z")?,
+            a: lin("in_proj_a")?,
+            b: lin("in_proj_b")?,
+            out: lin("out_proj")?,
+            conv: conv_weight(w, &format!("{name}.conv1d"))?,
+            decay: f32_of("A_log")?.exp()?,
+            dt_bias: f32_of("dt_bias")?,
+            norm: f32_of("norm.weight")?,
+            eps: c.rms_norm_eps,
+            key_heads: c.linear_num_key_heads,
+            heads: c.linear_num_value_heads,
+            kd: c.linear_key_head_dim,
+            vd: c.linear_value_head_dim,
+        })
+    }
+
+    fn channels(&self) -> usize {
+        2 * self.key_heads * self.kd + self.heads * self.vd
+    }
+
+    fn forward(&self, x: &Tensor, memory: &mut Tensor, conv: &mut Tensor, ops: &dyn Ops) -> Result<Tensor> {
+        let t = x.dim(0)?;
+        let (mixed, past) = causal_conv(&self.qkv.forward(x)?, conv, &self.conv, 1)?;
+        *conv = past;
+        let mixed = mixed.silu()?.to_dtype(DType::F32)?;
+        let keys = self.key_heads * self.kd;
+        let share = self.heads / self.key_heads;
+        // `[tokens, channels]` to `[heads, tokens, dim]`, repeating each key head for the value heads it serves.
+        let split = |from: usize| -> Result<Tensor> {
+            let h = mixed.narrow(1, from, keys)?.reshape((t, self.key_heads, 1, self.kd))?;
+            let h = h.broadcast_as((t, self.key_heads, share, self.kd))?.reshape((t, self.heads, self.kd))?;
+            l2norm(&h.transpose(0, 1)?.contiguous()?)
+        };
+        let value = mixed.narrow(1, 2 * keys, self.heads * self.vd)?.reshape((t, self.heads, self.vd))?;
+        let rate = softplus(&self.a.forward(x)?.to_dtype(DType::F32)?.broadcast_add(&self.dt_bias)?)?;
+        let input = DeltaInput {
+            query: (split(0)? * (self.kd as f64).powf(-0.5))?,
+            key: split(keys)?,
+            value: value.transpose(0, 1)?.contiguous()?,
+            decay: rate.broadcast_mul(&self.decay)?.neg()?.t()?.contiguous()?,
+            beta: sigmoid(&self.b.forward(x)?)?.to_dtype(DType::F32)?.t()?.contiguous()?,
+        };
+        let (y, new) = ops.delta_rule(&input, memory)?;
+        *memory = new;
+        let y = rms(&y.transpose(0, 1)?.contiguous()?, self.eps)?.broadcast_mul(&self.norm)?;
+        let gate = sigmoid(&self.z.forward(x)?.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
+        self.out.forward(&(y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?)
+    }
+}
+
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
+    search: Linear,
+    search_q_norm: RmsNorm,
+    search_k_norm: RmsNorm,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    search_heads: usize,
+    search_dim: usize,
+    limit: usize,
+    group: usize,
+}
+
+impl Attention {
+    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
+        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
+        let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), 1, c.rms_norm_eps);
+        Ok(Self {
+            q: lin("q_proj")?,
+            k: lin("k_proj")?,
+            v: lin("v_proj")?,
+            out: lin("o_proj")?,
+            q_norm: norm("q_norm")?,
+            k_norm: norm("k_norm")?,
+            search: lin("indexer.index_qk_proj")?,
+            search_q_norm: norm("indexer.q_layernorm")?,
+            search_k_norm: norm("indexer.k_layernorm")?,
+            heads: c.num_attention_heads,
+            kv_heads: c.num_key_value_heads,
+            dim: c.head_dim,
+            search_heads: c.indexer_n_heads,
+            search_dim: c.indexer_head_dim,
+            limit: c.indexer_budget,
+            group: c.indexer_compress_ratio,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self, x: &Tensor, cos: &Tensor, sin: &Tensor, keys: &mut Rows, values: &mut Rows, index: &mut Rows,
+        tail: &mut Tensor, ops: &dyn Ops,
+    ) -> Result<Tensor> {
+        let t = x.dim(0)?;
+        let q_gate = self.q.forward(x)?.reshape((t, self.heads, 2 * self.dim))?;
+        let q = rotate(&self.q_norm.forward(&q_gate.narrow(2, 0, self.dim)?.contiguous()?)?, cos, sin)?;
+        let gate = q_gate.narrow(2, self.dim, self.dim)?.flatten_from(1)?;
+        let k = self.k_norm.forward(&self.k.forward(x)?.reshape((t, self.kv_heads, self.dim))?)?;
+        keys.push(&rotate(&k, cos, sin)?.flatten_from(1)?)?;
+        values.push(&self.v.forward(x)?)?;
+
+        // Search: every complete group of tokens gets one key, the average of its members.
+        let search = self.search.forward(x)?;
+        let wide = self.search_heads * self.search_dim;
+        let sq = search.narrow(1, 0, wide)?.reshape((t, self.search_heads, self.search_dim))?;
+        let sq = rotate(&self.search_q_norm.forward(&sq)?, cos, sin)?.to_dtype(DType::F32)?;
+        let new = Tensor::cat(&[&search.narrow(1, wide, self.search_dim)?, cos, sin], 1)?;
+        let waiting = Tensor::cat(&[&*tail, &new], 0)?;
+        let (have, width) = waiting.dims2()?;
+        let groups = have / self.group;
+        if groups > 0 {
+            let g = waiting.narrow(0, 0, groups * self.group)?.reshape((groups, self.group, width))?;
+            let mean = g.narrow(2, 0, self.search_dim)?.to_dtype(DType::F32)?.mean(1)?.to_dtype(x.dtype())?;
+            let first = g.narrow(1, 0, 1)?.squeeze(1)?;
+            let r = cos.dim(1)?;
+            let key = self.search_k_norm.forward(&mean)?.unsqueeze(1)?;
+            let key = rotate(&key, &first.narrow(1, self.search_dim, r)?, &first.narrow(1, self.search_dim + r, r)?)?;
+            index.push(&key.squeeze(1)?.to_dtype(DType::F32)?)?;
+        }
+        *tail = waiting.narrow(0, groups * self.group, have - groups * self.group)?.copy()?;
+
+        let scores = if index.len == 0 {
+            Tensor::zeros((t, 0), DType::F32, x.device())?
+        } else {
+            let keys = index.all()?.t()?.contiguous()?;
+            let s = sq.reshape((t * self.search_heads, self.search_dim))?.matmul(&keys)?.relu()?;
+            (s.reshape((t, self.search_heads, index.len))?.sum(1)? / (self.search_dim as f64).sqrt())?
+        };
+        let kv = |r: &Rows| -> Result<Tensor> { Ok(r.all()?.reshape((r.len, self.kv_heads, self.dim))?) };
+        let y = ops.sparse_attention(
+            &q.transpose(0, 1)?.contiguous()?, &kv(keys)?, &kv(values)?, &scores, self.limit, self.group,
+        )?;
+        let y = (y.transpose(0, 1)?.contiguous()?.flatten_from(1)? * sigmoid(&gate)?)?;
+        self.out.forward(&y)
+    }
+}
+
+struct Moe {
+    router: Linear,
+    experts: Experts,
+    top_k: usize,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    shared_gate: Linear,
+}
+
+impl Moe {
+    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
+        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
+        let stack = |n: &str| -> Result<Tensor> { Ok(w.get(&format!("{name}.experts.{n}"))?.transpose(1, 2)?.contiguous()?) };
+        let experts = Experts { gate_up: stack("gate_up_proj")?, down: stack("down_proj")? };
+        ensure!(experts.gate_up.dim(0)? == c.num_experts, "{name}: wrong number of experts");
+        Ok(Self {
+            router: lin("gate")?,
+            experts,
+            top_k: c.num_experts_per_tok,
+            gate: lin("shared_expert.gate_proj")?,
+            up: lin("shared_expert.up_proj")?,
+            down: lin("shared_expert.down_proj")?,
+            shared_gate: lin("shared_expert_gate")?,
+        })
+    }
+
+    fn forward(&self, x: &Tensor, ops: &dyn Ops) -> Result<Tensor> {
+        let probs = softmax_last(&self.router.forward(x)?.to_dtype(DType::F32)?)?;
+        let y = ops.experts(x, &probs, &self.experts, self.top_k)?;
+        let shared = self.down.forward(&(self.gate.forward(x)?.silu()? * self.up.forward(x)?)?)?;
+        Ok((y + shared.broadcast_mul(&sigmoid(&self.shared_gate.forward(x)?)?)?)?)
+    }
+}
+
+/// The n-gram table: looks up each token together with the one or two before it. The table is 41 GB in the real
+/// model, so it stays in ordinary memory (or on disk) and only the looked-up rows go to the GPU.
+struct Ngram {
+    parts: Vec<Tensor>,
+    part_rows: usize,
+    width: usize,
+    multipliers: Vec<i64>,
+    sizes: Vec<i64>,
+    offsets: Vec<i64>,
+    per_ngram: usize,
+    eos: u32,
+    key: Linear,
+    value: Linear,
+    key_norm: RmsNorm,
+    query_norm: RmsNorm,
+    conv_norm: RmsNorm,
+    conv: Tensor,
+    streams: usize,
+    dilation: usize,
+}
+
+impl Ngram {
+    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
+        let cpu = Device::Cpu;
+        let table = format!("{name}.ple_embedding");
+        let ints = |n: &str| -> Result<Vec<i64>> { Ok(w.raw(&format!("{table}.{n}"), &cpu)?.to_vec1()?) };
+        let parts: Vec<Tensor> =
+            (0..c.split_ngram_parts).map(|i| w.raw(&format!("{table}.ngram_embedding.shard_{i}.weight"), &cpu)).collect::<Result<_>>()?;
+        let (part_rows, width) = parts[0].dims2()?;
+        ensure!(parts.iter().all(|p| p.dims() == [part_rows, width]), "n-gram table parts differ in size");
+        let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), c.hc_count, c.rms_norm_eps);
+        Ok(Self {
+            parts,
+            part_rows,
+            width,
+            multipliers: ints("layer_multipliers")?,
+            sizes: ints("ngram_heads_vocab_sizes")?,
+            offsets: ints("ngram_heads_offsets")?,
+            per_ngram: c.heads_per_ngram,
+            eos: c.eos_token_id,
+            key: Linear::load(w, &format!("{name}.key_proj"), false)?,
+            value: Linear::load(w, &format!("{name}.value_proj"), false)?,
+            key_norm: norm("norm_key")?,
+            query_norm: norm("norm_query")?,
+            conv_norm: norm("norm_conv")?,
+            conv: conv_weight(w, &format!("{name}.conv1d"))?,
+            streams: c.hc_count,
+            dilation: c.ngram_size,
+        })
+    }
+
+    /// Table rows for each token. N-grams do not reach back past an end-of-turn token.
+    fn rows(&self, ids: &[u32], last: [u32; 2]) -> Vec<usize> {
+        let all: Vec<u32> = last.iter().chain(ids).copied().collect();
+        let mut out = Vec::with_capacity(ids.len() * self.sizes.len());
+        for at in 2..all.len() {
+            let one = all[at - 1];
+            let two = if one == self.eos { self.eos } else { all[at - 2] };
+            let mut mix = all[at] as i64 * self.multipliers[0];
+            for (n, back) in [one, two].into_iter().enumerate() {
+                mix ^= back as i64 * self.multipliers[n + 1];
+                for h in n * self.per_ngram..(n + 1) * self.per_ngram {
+                    out.push((mix.rem_euclid(self.sizes[h]) + self.offsets[h]) as usize);
+                }
+            }
+        }
+        out
+    }
+
+    fn lookup(&self, rows: &[usize], tokens: usize, like: &Tensor) -> Result<Tensor> {
+        // Single-token decode has disjoint per-head offsets, so skip dedup HashMap allocation.
+        let picked = if tokens == 1 {
+            let found: Vec<Tensor> = rows.iter().map(|r| Ok(self.parts[r / self.part_rows].i(r % self.part_rows)?)).collect::<Result<_>>()?;
+            Tensor::stack(&found, 0)?
+        } else {
+            // Image tokens share one id, so a frame asks for the same few rows hundreds of times.
+            let mut seen = std::collections::HashMap::new();
+            let mut order = vec![];
+            let at: Vec<u32> = rows.iter().map(|&r| *seen.entry(r).or_insert_with(|| { order.push(r); order.len() as u32 - 1 })).collect();
+            let found: Vec<Tensor> = order.iter().map(|r| Ok(self.parts[r / self.part_rows].i(r % self.part_rows)?)).collect::<Result<_>>()?;
+            Tensor::stack(&found, 0)?.index_select(&Tensor::new(at, &Device::Cpu)?, 0)?
+        };
+        Ok(picked.reshape((tokens, self.width * self.sizes.len()))?.to_device(like.device())?.to_dtype(like.dtype())?)
+    }
+
+    fn forward(&self, x: &Tensor, ids: &[u32], last: [u32; 2], past: &mut Tensor) -> Result<Tensor> {
+        let (t, wide) = x.dims2()?;
+        let hidden = wide / self.streams;
+        let shape = (t, self.streams, hidden);
+        let e = self.lookup(&self.rows(ids, last), t, x)?;
+        let key = self.key_norm.forward(&self.key.forward(&e)?)?.reshape(shape)?;
+        let query = self.query_norm.forward(x)?.reshape(shape)?;
+        let match_ = ((key * query)?.sum_keepdim(D::Minus1)? / (hidden as f64).sqrt())?;
+        let strength = (match_.abs()?.maximum(1e-6)?.sqrt()? * match_.sign()?)?;
+        let value = self.value.forward(&e)?.unsqueeze(1)?.broadcast_as(shape)?;
+        let gated = value.broadcast_mul(&sigmoid(&strength)?)?.flatten_from(1)?;
+        let (near, new) = causal_conv(&self.conv_norm.forward(&gated)?, past, &self.conv, self.dilation)?;
+        *past = new;
+        Ok((gated + near.silu()?)?)
+    }
+}
+
+enum Mixer {
+    Recurrent(Recurrent),
+    Attention(Attention),
+}
+
+struct Layer {
+    ngram: Option<Ngram>,
+    mix_in: StreamMix,
+    mixer: Mixer,
+    moe_in: StreamMix,
+    moe: Moe,
+}
+
+// ---------------------------------------------------------------- model
+
+pub struct Model {
+    pub config: TextConfig,
+    embed: Tensor,
+    layers: Vec<Layer>,
+    last_mix: StreamMix,
+    head: Linear,
+    ops: Arc<dyn Ops>,
+    device: Device,
+    dtype: DType,
+    inv_freq: Vec<(usize, f32)>,
+}
+
+impl Model {
+    pub fn load(config: &Config, w: &Weights, ops: Arc<dyn Ops>) -> Result<Self> {
+        let c = &config.text_config;
+        let root = "model.language_model";
+        let mut layers = Vec::with_capacity(c.num_hidden_layers);
+        for (i, kind) in c.layer_types.iter().enumerate() {
+            let name = format!("{root}.layers.{i}");
+            layers.push(Layer {
+                ngram: if c.ple_layer_ids.contains(&(i + 1)) { Some(Ngram::load(w, &format!("{name}.ple"), c)?) } else { None },
+                mix_in: StreamMix::load(w, &format!("{name}.attn_hyper_connection"), c, true)?,
+                mixer: match kind.as_str() {
+                    "linear_attention" => Mixer::Recurrent(Recurrent::load(w, &format!("{name}.linear_attn"), c)?),
+                    _ => Mixer::Attention(Attention::load(w, &format!("{name}.self_attn"), c)?),
+                },
+                moe_in: StreamMix::load(w, &format!("{name}.mlp_hyper_connection"), c, true)?,
+                moe: Moe::load(w, &format!("{name}.mlp"), c)?,
+            });
+        }
+        ensure!(layers.iter().filter(|l| l.ngram.is_some()).count() <= 1, "only one n-gram layer is implemented");
+        let rotary = (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as usize;
+        let (base, section) = (c.rope_parameters.rope_theta as f32, c.rope_parameters.mrope_section);
+        let inv_freq = (0..rotary / 2)
+            .map(|i| {
+                let axis = if i % 3 != 0 && i < section[i % 3] * 3 { i % 3 } else { 0 };
+                (axis, 1.0 / base.powf((2 * i) as f32 / rotary as f32))
+            })
+            .collect();
+        Ok(Self {
+            embed: w.get(&format!("{root}.embed_tokens.weight"))?,
+            layers,
+            last_mix: StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?,
+            head: Linear::load(w, "lm_head", false)?,
+            ops,
+            device: w.device.clone(),
+            dtype: w.dtype,
+            inv_freq,
+            config: c.clone(),
+        })
+    }
+
+    /// The state before anything has been read.
+    pub fn start(&self) -> Result<State> {
+        let c = &self.config;
+        let zeros = |a: usize, b: usize| Tensor::zeros((a, b), self.dtype, &self.device);
+        let mut layers = vec![];
+        for l in &self.layers {
+            layers.push(match &l.mixer {
+                Mixer::Recurrent(r) => LayerState::Recurrent {
+                    memory: Tensor::zeros((r.heads, r.kd, r.vd), DType::F32, &self.device)?,
+                    conv: zeros(c.linear_conv_kernel_dim - 1, r.channels())?,
+                },
+                Mixer::Attention(a) => LayerState::Attention {
+                    keys: Rows::new(a.kv_heads * a.dim, self.dtype, &self.device)?,
+                    values: Rows::new(a.kv_heads * a.dim, self.dtype, &self.device)?,
+                    index: Rows::new(a.search_dim, DType::F32, &self.device)?,
+                    tail: zeros(0, a.search_dim + 4 * self.inv_freq.len())?,
+                },
+            });
+        }
+        let ngram = self.layers.iter().any(|l| l.ngram.is_some());
+        let history = (c.ple_conv_kernel_size - 1) * c.ngram_size;
+        Ok(State {
+            layers,
+            ngram_conv: if ngram { Some(zeros(history, c.hc_count * c.hidden_size)?) } else { None },
+            last: [c.eos_token_id; 2],
+            tokens: 0,
+        })
+    }
+
+    pub fn embed(&self, ids: &[u32]) -> Result<Tensor> {
+        Ok(self.embed.index_select(&Tensor::new(ids, &self.device)?, 0)?)
+    }
+
+    /// Time, height and width take turns along the rotary dimensions.
+    fn rotation(&self, pos: &Positions) -> Result<(Tensor, Tensor)> {
+        let (half, t) = (self.inv_freq.len(), pos[0].len());
+        let (mut cos, mut sin) = (Vec::with_capacity(t * half * 2), Vec::with_capacity(t * half * 2));
+        for ((&pt, &ph), &pw) in pos[0].iter().zip(&pos[1]).zip(&pos[2]) {
+            let p = [pt as f32, ph as f32, pw as f32];
+            let base = cos.len();
+            for &(axis, freq) in &self.inv_freq {
+                let (s, c) = (p[axis] * freq).sin_cos();
+                cos.push(c);
+                sin.push(s);
+            }
+            cos.extend_from_within(base..);
+            sin.extend_from_within(base..);
+        }
+        let make = |v: Vec<f32>| -> Result<Tensor> { Ok(Tensor::from_vec(v, (t, 2 * half), &self.device)?.to_dtype(self.dtype)?) };
+        Ok((make(cos)?, make(sin)?))
+    }
+
+    /// Reads more input into `state` and returns the final hidden values, `[tokens, hidden]`. `x` is the input
+    /// embeddings; `ids` are the matching token ids (the placeholder id for image tokens).
+    pub fn read(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, trace: Option<&mut Trace>) -> Result<Tensor> {
+        self.run(x, ids, pos, state, trace, None, None)
+    }
+
+    /// `read`, with every layer after the first given `given["layers.N"]` in place of what the layer before it made.
+    /// Given the official code's own values there, each layer is tried by itself, and a difference in one layer does
+    /// not travel into the next.
+    pub fn read_alone(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, given: &Trace, trace: &mut Trace) -> Result<Tensor> {
+        self.run(x, ids, pos, state, Some(trace), Some(given), None)
+    }
+
+    /// `read`, adding to `spent` the seconds each kind of part took. A GPU is handed work and carries on; only reading
+    /// a value back waits for it. So one value is read back after every part, which costs a little each time.
+    pub fn read_timed(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, spent: &mut BTreeMap<&'static str, f64>) -> Result<Tensor> {
+        self.run(x, ids, pos, state, None, None, Some(spent))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        x: &Tensor,
+        ids: &[u32],
+        pos: &Positions,
+        state: &mut State,
+        mut trace: Option<&mut Trace>,
+        given: Option<&Trace>,
+        mut spent: Option<&mut BTreeMap<&'static str, f64>>,
+    ) -> Result<Tensor> {
+        let t = ids.len();
+        ensure!(t > 0 && x.dim(0)? == t && pos.iter().all(|p| p.len() == t), "ids, positions and embeddings must line up");
+        let (timed, mut since) = (spent.is_some(), std::time::Instant::now());
+        let mut note = |name: &'static str, layer: Option<usize>, v: &Tensor| -> Result<()> {
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.insert(layer.map_or(name.to_string(), |i| format!("layers.{i}.{name}")), v.clone());
+            }
+            if let Some(sp) = spent.as_deref_mut() {
+                v.flatten_all()?.narrow(0, 0, 1)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                *sp.entry(name).or_default() += since.elapsed().as_secs_f64();
+                since = std::time::Instant::now();
+            }
+            Ok(())
+        };
+        let ops = self.ops.as_ref();
+        let (cos, sin) = self.rotation(pos)?;
+        let mut h = x.repeat((1, self.config.hc_count))?;
+        if timed {
+            note("start", None, &h)?;
+        }
+        for (i, (layer, mem)) in self.layers.iter().zip(&mut state.layers).enumerate() {
+            if let Some(before) = given.filter(|_| i > 0).and_then(|g| g.get(&format!("layers.{}", i - 1))) {
+                h = before.to_device(&self.device)?.to_dtype(self.dtype)?.reshape(h.dims())?;
+            }
+            if let (Some(n), Some(past)) = (&layer.ngram, &mut state.ngram_conv) {
+                let y = n.forward(&h, ids, state.last, past)?;
+                note("ple", Some(i), &y)?;
+                h = (h + y)?;
+            }
+            let (input, back) = layer.mix_in.forward(&h)?;
+            note("attn_mix", Some(i), &input)?;
+            let (y, kind) = match (&layer.mixer, mem) {
+                (Mixer::Recurrent(r), LayerState::Recurrent { memory, conv }) => (r.forward(&input, memory, conv, ops)?, "recurrent"),
+                (Mixer::Attention(a), LayerState::Attention { keys, values, index, tail }) => {
+                    (a.forward(&input, &cos, &sin, keys, values, index, tail, ops)?, "attention")
+                }
+                _ => unreachable!("state built for a different model"),
+            };
+            // Under its one name for comparing with the official code, and by its kind for the time it took.
+            note(if timed { kind } else { "mixer" }, Some(i), &y)?;
+            h = add_back(&h, &y, &back.expect("layers feed back"))?;
+            let (input, back) = layer.moe_in.forward(&h)?;
+            let y = layer.moe.forward(&input, ops)?;
+            note("mlp", Some(i), &y)?;
+            h = add_back(&h, &y, &back.expect("layers feed back"))?;
+            note("layer", Some(i), &h)?;
+        }
+        state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
+        state.tokens += t;
+        let out = self.last_mix.forward(&h)?.0;
+        note("final", None, &out)?;
+        Ok(out)
+    }
+
+    /// How many layers there are of each kind: with a recurrent mixer, with attention, and with an n-gram embedding.
+    pub fn kinds(&self) -> [usize; 3] {
+        [
+            self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Recurrent(_))).count(),
+            self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attention(_))).count(),
+            self.layers.iter().filter(|l| l.ngram.is_some()).count(),
+        ]
+    }
+
+    /// Scores for the next token, `[tokens, vocab]`.
+    pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.head.forward(hidden)
+    }
+}
+
+/// Positions for plain text starting at `from`.
+pub fn text_positions(from: u32, n: usize) -> Positions {
+    let p: Vec<u32> = (from..from + n as u32).collect();
+    [p.clone(), p.clone(), p]
+}
