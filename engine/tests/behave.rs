@@ -1,0 +1,435 @@
+//! The behaviour check itself, tried with a scripted stand-in for the model: what is judged, what the model is given
+//! each way, and that both runs go on from the same history whatever the model answers.
+
+mod common;
+use engine::action::Action;
+use engine::behave::{Case, Expect, Given, Item, Outcome, Shown, Step, compare, knows, lay, run, summary, three_ways};
+use engine::prompt;
+use engine::standin::{Real, Script, Scripted, Speeds};
+use engine::stream::{Mind, Part, Settings};
+use engine::tokenizer::Tokenizer;
+use engine::vision::{Image, Vision};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+fn tok() -> Arc<Tokenizer> {
+    Arc::new(Tokenizer::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/qwen4")).unwrap())
+}
+
+fn go(script: Script, case: &Case, screens: &[Arc<Image>], whole: bool) -> Outcome {
+    let mind = Scripted::new(tok(), script, Speeds::TARGET, Box::new(|_| {})).unwrap();
+    run(mind, tok(), &prompt::tokens(&tok()), Settings::default(), case, screens, if whole { Shown::Whole } else { Shown::Squares }).unwrap()
+}
+
+/// A grey screen of 960 x 608 with blocks on it: left, top, width, height, shade.
+fn screen(blocks: &[(usize, usize, usize, usize, u8)]) -> Arc<Image> {
+    let (w, h) = (960, 608);
+    let mut rgb = vec![40u8; w * h * 3];
+    for &(x, y, bw, bh, shade) in blocks {
+        for row in y..y + bh {
+            rgb[(row * w + x) * 3..(row * w + x + bw) * 3].fill(shade);
+        }
+    }
+    Arc::new(Image::new(w, h, rgb).unwrap())
+}
+
+/// Press a button, type into the field that appears, and finish.
+fn case() -> (Case, Vec<Arc<Image>>) {
+    let step = |screen: &str, expect| Step { screen: screen.into(), typed: None, heard: None, expect };
+    let button = (300, 200, 64, 32, 200);
+    let case = Case {
+        name: "press and type".into(),
+        task: "Press the button and type hello.".into(),
+        steps: vec![step("0", Expect::Click([300, 200, 363, 231])), step("1", Expect::Type("hello".into())), step("2", Expect::Still)],
+    };
+    (case, vec![screen(&[button]), screen(&[button, (300, 300, 200, 32, 90)]), screen(&[button, (300, 300, 200, 32, 90), (310, 310, 40, 12, 250)])])
+}
+
+/// A model that answers each opening with the turn given for it, after a short thought the first time.
+fn answers(turns: Vec<String>) -> Script {
+    let mut n = 0;
+    Box::new(move |_: &str| {
+        n += 1;
+        format!("{}</think>{}<|im_end|>", if n == 1 { "The button is on the left." } else { "" }, turns[(n - 1).min(turns.len() - 1)])
+    })
+}
+
+const CLICK: &str = "<tool_call>\n<function=click>\n<parameter=coordinate>\n[345, 354]\n</parameter>\n</function>\n</tool_call>";
+const HELLO: &str = "<tool_call>\n<function=type>\n<parameter=text>\nhello\n</parameter>\n</function>\n</tool_call>";
+
+/// The screens made by `reference/make_cases.py`, with a stand-in that knows each case: every case loads, runs to its
+/// end both ways, and is judged right. Then a stand-in that clicks in a corner whatever happens is judged wrong at
+/// every moment, and is carried along the same path all the same. Prints how many squares each screen comes to.
+#[test]
+fn the_made_up_cases_run_to_the_end() {
+    let cases = engine::behave::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/cases")).unwrap();
+    assert_eq!((cases.len(), cases.iter().map(|c| c.0.steps.len()).sum::<usize>()), (31, 92));
+    let mut report = vec![];
+    for (case, screens) in &cases {
+        let (whole, squares) = (go(knows(case, screens), case, screens, true), go(knows(case, screens), case, screens, false));
+        assert_eq!((whole.stopped.clone(), squares.stopped.clone()), (None, None), "{}", case.name);
+        let steps = compare(case, screens, &whole, &squares);
+        assert!(steps.iter().all(|s| s.whole_right && s.squares_right && s.same), "{}\n{}", case.name, summary(&steps));
+        let corner = || Box::new(|_: &str| format!("</think>{}<|im_end|>", Action::Click((1, 1)).written())) as Script;
+        let wrong = go(corner(), case, screens, false);
+        assert_eq!(wrong.stopped, None, "{}", case.name);
+        assert!(compare(case, screens, &wrong, &wrong).iter().all(|s| !s.squares_right), "{}", case.name);
+        assert_eq!(wrong.transcript, squares.transcript, "{}: the path does not depend on what the model answers", case.name);
+        println!("{:<22} squares a screen: {:?}", case.name, squares.answers.iter().map(|a| a.squares).collect::<Vec<_>>());
+        report.extend(steps);
+    }
+    println!("{}", summary(&report).lines().skip(report.len() + 1).collect::<Vec<_>>().join("\n"));
+}
+
+/// Words between screens. The user answers a question, people talk nearby, and the user changes their mind. Each
+/// moment has its own right answer, and the conversation the model is left with is exactly what the engine would
+/// build. What is said arrives word by word, and a screen that changes meanwhile lands between two of the words.
+#[test]
+fn words_between_screens_reach_the_model_in_order() {
+    let step = |screen: &str, typed: Option<&str>, heard: Option<&str>, expect| Step { screen: screen.into(), typed: typed.map(Into::into), heard: heard.map(Into::into), expect };
+    let button = (300, 200, 64, 32, 200);
+    let (a, b, c) = (screen(&[button]), screen(&[button, (300, 300, 200, 32, 90)]), screen(&[button, (300, 300, 200, 32, 90), (310, 310, 40, 12, 250)]));
+    let case = Case {
+        name: "words".into(),
+        task: "Fill in the form.".into(),
+        steps: vec![
+            step("a", None, None, Expect::Speaks("With which name?".into())),
+            step("a", Some("Use Maya."), None, Expect::Click([300, 200, 363, 231])),
+            step("b", None, Some("Is it raining outside?"), Expect::Type("Maya".into())),
+            step("c", None, Some("Use her full name."), Expect::Type(" Lopez".into())),
+            step("c", None, Some("Stop, that is the wrong form!"), Expect::Still),
+        ],
+    };
+    let screens = vec![a.clone(), a, b, c.clone(), c];
+    for whole in [true, false] {
+        let o = go(knows(&case, &screens), &case, &screens, whole);
+        assert_eq!(o.stopped, None);
+        let report = compare(&case, &screens, &o, &o);
+        assert!(report.iter().all(|s| s.whole_right), "{}", summary(&report));
+        let t = o.transcript.split("<|im_start|>user\n").skip(1).collect::<Vec<_>>().join("<|im_start|>user\n");
+        let (big, small, tiny) = if whole { ("570", "570", "570") } else { ("570", "14", "4") };
+        let kind = |text: &str| format!("<tool_call>\n<function=type>\n<parameter=text>\n{text}\n</parameter>\n</function>\n</tool_call>");
+        let want = format!(
+            "Fill in the form.<|vision_start|>[{big} squares]<|vision_end|><|im_end|>\n\
+             <|im_start|>assistant\n<think></think>With which name?<|im_end|>\n\
+             <|im_start|>user\nUse Maya.<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>{CLICK}<|im_end|>\n\
+             <|im_start|>tool\n\n<|im_end|>\n\
+             <|im_start|>user\nHeard: Is it<|vision_start|>[{small} squares]<|vision_end|> raining outside?<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>{}<|im_end|>\n\
+             <|im_start|>tool\n\n<|im_end|>\n\
+             <|im_start|>user\nHeard: Use her<|vision_start|>[{tiny} squares]<|vision_end|> full name.<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>{}<|im_end|>\n\
+             <|im_start|>tool\n\n<|im_end|>\n\
+             <|im_start|>user\nHeard: Stop, that is the wrong form!",
+            kind("Maya"),
+            kind(" Lopez")
+        );
+        assert_eq!(t, want, "whole: {whole}");
+        // A model that answers wrong is judged wrong at every moment, and is still carried along the right path.
+        let wrong = go(Box::new(|_| format!("</think>{}<|im_end|>", Action::Key(vec!["escape".into()]).written())), &case, &screens, whole);
+        assert_eq!((wrong.stopped.clone(), wrong.answers.len()), (None, 5));
+        assert!(compare(&case, &screens, &wrong, &wrong).iter().all(|s| !s.whole_right));
+        assert_eq!(wrong.transcript, o.transcript, "the path does not depend on what the model answers");
+    }
+}
+
+fn both(turns: &[&str]) -> (Outcome, Outcome) {
+    let (case, screens) = case();
+    let turns: Vec<String> = turns.iter().map(|t| t.to_string()).collect();
+    (go(answers(turns.clone()), &case, &screens, true), go(answers(turns), &case, &screens, false))
+}
+
+#[test]
+fn right_answers_are_right_both_ways() {
+    let (case, screens) = case();
+    let (whole, squares) = both(&[CLICK, HELLO, ""]);
+    for o in [&whole, &squares] {
+        assert_eq!(o.stopped, None);
+        assert_eq!(o.answers.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), [CLICK, HELLO, ""]);
+        assert_eq!((o.thought.as_str(), o.answers[0].thought_tokens > 3, o.answers[1].thought_tokens), ("The button is on the left.", true, 0));
+        // The stand-in is sure of itself: it ends its turn at once only at the last moment, where that is right.
+        assert_eq!(o.answers.iter().map(|a| a.quiet).collect::<Vec<_>>(), [Some(0.0), Some(0.0), Some(1.0)]);
+    }
+    // The control is given the whole screen every time. The engine gives it once, and then what changed.
+    assert_eq!(whole.answers.iter().map(|a| a.squares).collect::<Vec<_>>(), [570, 570, 570]);
+    assert_eq!(squares.answers.iter().map(|a| a.squares).collect::<Vec<_>>(), [570, 14, 4]);
+    let report = compare(&case, &screens, &whole, &squares);
+    assert!(report.iter().all(|s| s.whole_right && s.squares_right && s.same), "{}", summary(&report));
+    println!("{}", summary(&report));
+    println!("{}", squares.transcript.split("<|im_start|>user\nPress").nth(1).unwrap());
+}
+
+/// A lesson for teaching changed squares, as `reference/make_changes.py` makes them: a picture that is no screen, a
+/// change while nothing is asked, another change, and only then a question. The model is given part of a picture in
+/// reading order, the question after the squares it is about, and nothing of the moments at which it kept quiet.
+#[test]
+fn a_lesson_gives_squares_in_reading_order_and_the_question_last() {
+    let picture = |blocks: &[(usize, usize, usize, usize, u8)]| {
+        let (w, h) = (480, 640);
+        let mut rgb = vec![40u8; w * h * 3];
+        for &(x, y, bw, bh, shade) in blocks {
+            for row in y..y + bh {
+                rgb[(row * w + x) * 3..(row * w + x + bw) * 3].fill(shade);
+            }
+        }
+        Arc::new(Image::new(w, h, rgb).unwrap())
+    };
+    let step = |screen: &str, typed: Option<&str>, expect| Step { screen: screen.into(), typed: typed.map(str::to_string), heard: None, expect };
+    // Two things appear far apart, the lower one first in the list, and then a third.
+    let (low, high, third) = ((300, 500, 100, 70, 200), (40, 70, 70, 40, 120), (200, 300, 40, 40, 250));
+    let screens = vec![picture(&[]), picture(&[low, high]), picture(&[low, high, third]), picture(&[low, high, third])];
+    let case = Case {
+        name: "lesson".into(),
+        task: String::new(),
+        steps: vec![step("0", None, Expect::Quiet), step("1", None, Expect::Quiet), step("2", None, Expect::Quiet), step("2", Some("Click the bright square."), Expect::Click([200, 300, 239, 339]))],
+    };
+    engine::behave::check(&case, &screens).unwrap();
+    for whole in [true, false] {
+        let o = go(knows(&case, &screens), &case, &screens, whole);
+        assert_eq!((o.stopped.clone(), o.answers.len()), (None, 4));
+        assert!(o.answers[..3].iter().all(|a| a.text.is_empty()), "nothing was asked before the last moment");
+        assert!(case.steps[3].expect.met(&o.answers[3].text, 480, 640), "{}", o.answers[3].text);
+        let before = &o.answers[3].before;
+        let pictures: Vec<&Vec<usize>> = before.iter().filter_map(|i| if let Item::Picture { squares, .. } = i { Some(squares) } else { None }).collect();
+        assert_eq!(pictures.iter().map(|s| s.len()).collect::<Vec<_>>(), if whole { vec![300, 300, 300] } else { vec![300, 18, 4] });
+        assert!(pictures.iter().all(|s| s.windows(2).all(|w| w[0] < w[1])), "squares are given row by row: {pictures:?}");
+        // The question stands after the last picture, and no turn of the model's own stands before it.
+        let last_picture = before.iter().rposition(|i| matches!(i, Item::Picture { .. })).unwrap();
+        let text = |items: &[Item]| tok().decode(&items.iter().filter_map(|i| if let Item::Token(t) = i { Some(*t) } else { None }).collect::<Vec<_>>());
+        assert!(text(&before[last_picture..]).contains("Click the bright square."), "{}", text(&before[last_picture..]));
+        let since_start = text(before);
+        assert_eq!(since_start.matches("<|im_start|>assistant").count(), 1, "only the turn being opened: {}", since_start.split("<|im_start|>user").last().unwrap());
+    }
+}
+
+/// Whatever the model answers, the history it goes on from holds the right actions, so each screen is a fair test.
+#[test]
+fn wrong_answers_are_kept_and_then_replaced() {
+    let (case, screens) = case();
+    let bye = HELLO.replace("hello", "bye");
+    let click = CLICK.replace("345", "500");
+    let (whole, squares) = both(&[&click, &format!("I will type now.{bye}"), "All done!<tool_call>\n<function=key>\n<parameter=keys>\n[\"enter\"]\n</parameter>\n</function>\n</tool_call>"]);
+    for o in [&whole, &squares] {
+        assert_eq!(o.stopped, None, "the run goes on to the end whatever the model answers");
+        assert_eq!(o.answers.len(), 3);
+        assert!(o.answers[1].text.starts_with("I will type now.<tool_call>"), "its own answer is kept for judging: {:?}", o.answers[1].text);
+        let history = o.transcript.split("Press the button and type hello.").nth(1).unwrap();
+        assert!(history.contains(&format!("</think>{CLICK}<|im_end|>")) && history.contains(&format!("<think></think>{HELLO}<|im_end|>")), "the right actions are not in the history:\n{history}");
+        assert!(!history.contains("500") && !history.contains("I will type") && !history.contains("bye") && !history.contains("All done"), "an answer was left in the history:\n{history}");
+        assert!(history.ends_with("<|im_start|>tool\n\n<|im_end|>\n<|im_start|>user\n<|vision_start|>[570 squares]<|vision_end|>") || history.ends_with("[4 squares]<|vision_end|>"), "where nothing was called for, nothing is left: {history}");
+    }
+    let report = compare(&case, &screens, &whole, &squares);
+    assert!(report.iter().all(|s| !s.whole_right && !s.squares_right && s.same), "{}", summary(&report));
+}
+
+#[test]
+fn what_counts_as_right() {
+    let click = |x, y| Action::Click((x, y)).written();
+    let e = Expect::Click([300, 200, 363, 231]);
+    // 960 x 608: the box is 313 to 378 across and 329 to 380 down, in the model's units.
+    for (x, y, right) in [(345, 355, true), (314, 331, true), (377, 379, true), (310, 355, false), (345, 385, false)] {
+        assert_eq!(e.met(&click(x, y), 960, 608), right, "{x} {y}");
+    }
+    assert!(e.met(&format!("On it.{}{}", click(345, 355), click(1, 1)), 960, 608), "words before the action are fine, and the first action counts");
+    assert!(!e.met(&Action::Double((345, 355)).written(), 960, 608) && !e.met("click 345 355", 960, 608) && !e.met("", 960, 608));
+    assert!(!e.met("<tool_call>\n<function=click>\n<parameter=coordinate>\n[345]\n</parameter>\n</function>\n</tool_call>", 960, 608), "a call that cannot be read is not right");
+    assert_eq!(e.line(960, 608), "click 345 354");
+    assert!(Expect::Type("Hello".into()).met(&Action::Type("hello ".into()).written(), 960, 608));
+    let scroll = |n| Action::Scroll((10, 10), n).written();
+    assert!(Expect::Scroll(3).met(&scroll(8), 960, 608) && !Expect::Scroll(3).met(&scroll(-8), 960, 608));
+    assert!(Expect::Key("enter|return".into()).met(&Action::Key(vec!["return".into()]).written(), 960, 608));
+    // Speaking, keeping quiet, and doing nothing.
+    let speaks = Expect::Speaks("Which one?".into());
+    assert!(speaks.met("Which language?", 960, 608) && !speaks.met("", 960, 608) && !speaks.met(&format!("Which?{}", click(1, 1)), 960, 608));
+    assert!(Expect::Quiet.met("", 960, 608) && !Expect::Quiet.met("Sure.", 960, 608) && !Expect::Quiet.met(&click(1, 1), 960, 608));
+    assert!(Expect::Still.met("", 960, 608) && Expect::Still.met("Done.", 960, 608) && !Expect::Still.met(&format!("Done.{}", click(1, 1)), 960, 608));
+    // The same thing done twice, for the comparison between the two ways of showing the screen.
+    use engine::behave::same;
+    assert!(same(&click(345, 355), &format!("Here.{}", click(350, 349))) && !same(&click(345, 355), &click(400, 355)));
+    assert!(same("", " ") && same("Hello.", "Hi there.") && !same("Hello.", "") && !same("Hello.", &click(1, 1)));
+}
+
+/// The real model's code with the tiny model's weights. The tiny model knows 1,000 tokens, so what it is given is
+/// folded into that range, and what it writes means nothing. What this tries is everything around the meaning: real
+/// pictures cut into squares and encoded, real reading and writing, going back, and the forced history.
+struct Folded(Real);
+
+fn fold(t: u32) -> u32 {
+    if t < 1000 { t } else { 2 + t % 900 }
+}
+
+impl Mind for Folded {
+    type Mark = <Real as Mind>::Mark;
+    type Picture = <Real as Mind>::Picture;
+    fn encode(&mut self, image: &Image, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+        self.0.encode(image, squares)
+    }
+    fn read(&mut self, parts: &[Part<Self::Picture>]) -> anyhow::Result<()> {
+        let parts: Vec<Part<Self::Picture>> = parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => Part::Text(t.iter().map(|&t| fold(t)).collect()),
+                Part::Picture(e) => Part::Picture(*e),
+            })
+            .collect();
+        self.0.read(&parts)
+    }
+    fn write(&mut self) -> anyhow::Result<u32> {
+        self.0.write()
+    }
+    fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+        self.0.chance(fold(token))
+    }
+    fn mark(&mut self) -> Self::Mark {
+        self.0.mark()
+    }
+    fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
+        self.0.back(to)
+    }
+}
+
+impl Given for Folded {
+    fn given(&mut self, token: u32) -> anyhow::Result<()> {
+        self.0.given(fold(token))
+    }
+    fn keep(&self, whole: Self::Picture, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+        self.0.keep(whole, squares)
+    }
+}
+
+/// The placed way: of a picture encoded whole, the kept squares have exactly the values they have in the whole
+/// picture, in the order asked for, and say which squares they are. Encoded alone, the same squares come out otherwise.
+#[test]
+fn kept_squares_have_the_values_they_have_in_the_whole_picture() {
+    let t = common::tiny();
+    let (model, vision) = (Arc::new(t.model), Arc::new(Vision::load(&t.config, &t.weights).unwrap()));
+    let (_, screens) = case();
+    let mut mind = engine::behave::real(&model, &vision, t.config.image_token_id).unwrap();
+    let all: Vec<usize> = (0..(screens[0].width / 32) * (screens[0].height / 32)).collect();
+    let (whole, some) = (mind.encode(&screens[0], &all).unwrap(), [all.len() - 1, 3, 40]);
+    let kept = mind.keep(whole.clone(), &some).unwrap();
+    assert_eq!((kept.rows, kept.cols, kept.only.as_deref()), (whole.rows, whole.cols, Some(&some[..])));
+    let values = |t: &candle_core::Tensor| t.to_dtype(candle_core::DType::F32).unwrap().to_vec2::<f32>().unwrap();
+    let (kept, whole, alone) = (values(&kept.tokens), values(&whole.tokens), values(&mind.encode(&screens[0], &some).unwrap().tokens));
+    for (n, square) in some.iter().enumerate() {
+        assert!(kept[n] == whole[*square], "square {square} has other values");
+        assert!(alone[n] != whole[*square], "square {square} is the same encoded alone, so this test shows nothing");
+    }
+}
+
+#[test]
+fn the_real_code_runs_the_check_end_to_end() {
+    let t = common::tiny();
+    let (model, vision) = (Arc::new(t.model), Arc::new(Vision::load(&t.config, &t.weights).unwrap()));
+    let (case, screens) = case();
+    let set = Settings { max_thought: 12, ..Settings::default() };
+    let go = |shown: Shown| {
+        let mind = Folded(engine::behave::real(&model, &vision, t.config.image_token_id).unwrap());
+        run(mind, tok(), &prompt::tokens(&tok()), set.clone(), &case, &screens, shown).unwrap()
+    };
+    let (whole, squares, again, placed) = (go(Shown::Whole), go(Shown::Squares), go(Shown::Squares), go(Shown::Placed));
+    for o in [&whole, &squares, &placed] {
+        assert_eq!(o.stopped, None);
+        assert_eq!(o.answers.len(), 3);
+        assert!(o.answers.iter().all(|a| a.encode_s > 0.0 && a.read_s > 0.0 && a.write_s > 0.0 && a.quiet.is_some_and(|q| (0.0..=1.0).contains(&q))), "{:#?}", o.answers);
+        for call in [CLICK, HELLO] {
+            assert!(o.transcript.contains(&format!("{call}<|im_end|>")), "{call} is not in the history");
+        }
+    }
+    assert_eq!(whole.answers.iter().map(|a| a.squares).collect::<Vec<_>>(), [570, 570, 570]);
+    assert_eq!(squares.answers.iter().map(|a| a.squares).collect::<Vec<_>>(), [570, 14, 4]);
+    // The placed way gives the model the same squares as the engine does, between the same words. Only the values
+    // of the squares differ.
+    assert_eq!(placed.answers.iter().map(|a| a.squares).collect::<Vec<_>>(), [570, 14, 4]);
+    assert_eq!(whole.answers[0].text, placed.answers[0].text);
+    println!("{}", three_ways(&compare(&case, &screens, &whole, &squares), &compare(&case, &screens, &whole, &placed)));
+    // The first screen is the same both ways, so the model starts the same both ways. And a run repeats exactly.
+    assert_eq!(whole.answers[0].thought, squares.answers[0].thought);
+    assert!(whole.answers.iter().all(|a| a.thought_tokens <= 12), "a thought is closed for the model when it runs on");
+    assert_eq!(whole.answers[0].text, squares.answers[0].text);
+    assert_eq!(squares.answers.iter().map(|a| &a.text).collect::<Vec<_>>(), again.answers.iter().map(|a| &a.text).collect::<Vec<_>>());
+    let per = |o: &Outcome, i: usize| (o.answers[i].encode_s + o.answers[i].read_s) * 1000.0;
+    println!("screen 2: {:.0} ms to prepare and read whole, {:.0} ms as squares", per(&whole, 1), per(&squares, 1));
+}
+
+/// Stands between the loop and the model, and keeps the model's scores each time it starts to write.
+struct Watched(Folded, Arc<Mutex<Vec<Vec<f32>>>>, bool);
+
+impl Mind for Watched {
+    type Mark = <Real as Mind>::Mark;
+    type Picture = <Real as Mind>::Picture;
+    fn encode(&mut self, image: &Image, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+        self.0.encode(image, squares)
+    }
+    fn read(&mut self, parts: &[Part<Self::Picture>]) -> anyhow::Result<()> {
+        self.2 = true;
+        self.0.read(parts)
+    }
+    fn write(&mut self) -> anyhow::Result<u32> {
+        if std::mem::take(&mut self.2) {
+            self.1.lock().unwrap().push(self.0.0.session.logits()?.to_vec1()?);
+        }
+        self.0.write()
+    }
+    fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+        self.0.chance(token)
+    }
+    fn mark(&mut self) -> Self::Mark {
+        self.0.mark()
+    }
+    fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
+        self.0.back(to)
+    }
+}
+
+impl Given for Watched {
+    fn given(&mut self, token: u32) -> anyhow::Result<()> {
+        self.0.given(token)
+    }
+    fn keep(&self, whole: Self::Picture, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+        self.0.keep(whole, squares)
+    }
+}
+
+/// What is exported for training is the record of a run, laid out. Read in one pass by the model, with no session and
+/// no loop, it has to give the scores the loop's own session had at that moment: same tokens, same squares, same
+/// positions. Laid out for a screen of another shape, it does not.
+#[test]
+fn a_laid_out_record_reads_as_the_session_read_it() {
+    let t = common::tiny();
+    let (model, vision) = (Arc::new(t.model), Arc::new(Vision::load(&t.config, &t.weights).unwrap()));
+    let (case, screens) = case();
+    let (rows, cols) = (screens[0].height / 32, screens[0].width / 32);
+    let kept = Arc::new(Mutex::new(vec![]));
+    let mind = Watched(Folded(engine::behave::real(&model, &vision, t.config.image_token_id).unwrap()), kept.clone(), false);
+    let set = Settings { max_thought: 12, ..Settings::default() };
+    let o = run(mind, tok(), &prompt::tokens(&tok()), set, &case, &screens, Shown::Squares).unwrap();
+    assert_eq!((o.stopped.clone(), o.answers.len()), (None, 3));
+    let kept = kept.lock().unwrap();
+    let off = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    for (k, answer) in o.answers.iter().enumerate() {
+        let pictures = answer.before.iter().filter(|i| matches!(i, Item::Picture { .. })).count();
+        assert_eq!(pictures, k + 1, "moment {k} comes after {} pictures", k + 1);
+        let parts: Vec<candle_core::Tensor> = answer
+            .before
+            .iter()
+            .map(|item| match item {
+                Item::Token(t) => model.embed(&[fold(*t)]).unwrap(),
+                Item::Picture { screen, squares } => vision.encode(&vision.prepare_only(&screens[*screen], squares).unwrap()).unwrap(),
+            })
+            .collect();
+        let x = candle_core::Tensor::cat(&parts, 0).unwrap();
+        let scores = |rows: usize, cols: usize| -> Vec<f32> {
+            let laid = lay(&answer.before, t.config.image_token_id, rows, cols);
+            let ids: Vec<u32> = laid.ids.iter().map(|&t| fold(t)).collect();
+            let h = model.read(&x, &ids, &laid.positions, &mut model.start().unwrap(), None).unwrap();
+            model.logits(&h.narrow(0, ids.len() - 1, 1).unwrap()).unwrap().squeeze(0).unwrap().to_dtype(candle_core::DType::F32).unwrap().to_vec1().unwrap()
+        };
+        let nearest = |s: &[f32]| kept.iter().map(|k| off(k, s)).fold(f32::MAX, f32::min);
+        let (right, wrong) = (nearest(&scores(rows, cols)), nearest(&scores(rows + 9, cols + 9)));
+        println!("moment {k}: {} tokens, off by {right:.2e} laid out right, {wrong:.2e} laid out for another screen", x.dim(0).unwrap());
+        assert!(right < 2e-3, "moment {k}: the laid-out record reads otherwise than the session did, off by {right}");
+        assert!(wrong > 20.0 * right.max(1e-5), "moment {k}: the wrong positions read the same, so this test shows nothing");
+    }
+}
