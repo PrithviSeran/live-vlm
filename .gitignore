@@ -1,0 +1,40 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Secrets & local environment
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Rust build artifacts (subcrates also ignore target/)
+target/
+
+# Pod transfer archives & large binaries
+*.tar
+*.tgz
+*.tar.gz
+*.safetensors
+*.gguf
+*.bin
+
+# Local visual inspection screen captures
+samples/
+
+# LaTeX build artifacts
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+!engine/results/**/log.txt
+!engine/results/**/*.log
