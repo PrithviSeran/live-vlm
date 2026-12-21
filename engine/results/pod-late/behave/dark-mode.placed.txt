@@ -1,0 +1,17 @@
+<|im_start|>user
+Turn on Dark Mode.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The System Settings app is open on the Appearance page. I need to click the "Dark" option.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[623, 278]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[712 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The screenshot looks like it's in the middle of a transition (the window is animating to dark mode). Dark mode has been applied — the interface is dark. Done.</think><|im_end|>

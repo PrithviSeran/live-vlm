@@ -1,0 +1,34 @@
+<|im_start|>user
+Heard: Open<|vision_start|>[2040 squares]<|vision_end|> the Wi-Fi settings.<|im_end|>
+<|im_start|>assistant
+<think>The user wants to open Wi-Fi settings. Click Wi-Fi in the sidebar.</think><tool_call>
+<function=click>
+<parameter=x>
+330
+</parameter>
+<parameter=y>
+265
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: Now turn<|vision_start|>[271 squares]<|vision_end|> it off.<|im_end|>
+<|im_start|>assistant
+<think>The user wants to turn off Wi-Fi. Click the toggle switch at (931, 222).</think><tool_call>
+<function=click>
+<parameter=x>
+697
+</parameter>
+<parameter=y>
+247
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[158 squares]<|vision_end|>

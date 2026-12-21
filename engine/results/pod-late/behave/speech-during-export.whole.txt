@@ -1,0 +1,41 @@
+<|im_start|>user
+Export this document as a PDF.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The task: export as PDF in Pages. Use File > Export As > PDF. Let's open File menu.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[60, 12]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: I think the meeting<|vision_start|>[2040 squares]<|vision_end|> moved to three o'clock.<|im_end|>
+<|im_start|>assistant
+<think>The user's heard speech is irrelevant. Continue: click Export as PDF.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[114, 237]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[584, 387]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|>

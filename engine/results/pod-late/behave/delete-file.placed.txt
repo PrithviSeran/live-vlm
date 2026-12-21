@@ -1,0 +1,43 @@
+<|im_start|>user
+Delete the file budget.xlsx.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>I'll select the file and move it to the trash.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[549, 278]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[26 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[724, 216]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[520 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Two dialogs? Confirm deletion. Click "Delete".</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[636, 511]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[520 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The file has been deleted. The list no longer shows budget.xlsx.</think><|im_end|>

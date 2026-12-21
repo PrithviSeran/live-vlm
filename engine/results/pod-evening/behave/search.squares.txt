@@ -1,0 +1,46 @@
+<|im_start|>user
+Search this shop for wireless headphones.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Simple: click search box, type query, press enter.</think><tool_call>
+<function=click>
+<parameter=x>
+353
+</parameter>
+<parameter=y>
+200
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[36 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=type>
+<parameter=text>
+wireless headphones
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[10 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=key>
+<parameter=keys>
+enter
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[705 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Search results are displayed. The page rendering is a bit messed up, but the results are showing. I'll report to the user.</think><|im_end|>

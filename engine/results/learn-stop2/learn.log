@@ -1,0 +1,117 @@
+name, memory.total [MiB]
+NVIDIA H200, 143771 MiB
+W: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/InRelease: Key is stored in legacy trusted.gpg keyring (/etc/apt/trusted.gpg), see the DEPRECATION section in apt-key(8) for details.
+   Compiling engine v0.1.0 (/workspace/engine)
+    Finished `release` profile [optimized + debuginfo] target(s) in 11.78s
+Fetching 2 files:   0%|          | 0/2 [00:00<?, ?it/s]Fetching 2 files: 100%|██████████| 2/2 [00:00<00:00, 137.25it/s]
+[32m✓ Downloaded[0m
+  path: /workspace/engine/assets/stt
+Ready. Next: bash pod/run.sh tiny
+loaded /workspace/qwen4 in 161 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+170 cases, 538 moments each way -> results/learn/test.json
+the engine's values for the first 6 cases -> results/learn/test.values.safetensors
+400 cases, 1226 moments each way -> results/learn/train.json
+31 cases, 92 moments each way -> results/learn/cases.json
+85 cases, 170 moments each way -> results/learn/pages.json
+--- job 1 of 45: check, 0 min in
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 1356.67it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2312.00it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files:  78%|███████▊  | 262/335 [00:00<00:00, 2604.27it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 2627.72it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2152.61it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files:  75%|███████▌  | 252/335 [00:00<00:00, 2519.23it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 2608.28it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 1935.41it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files: 100%|██████████| 43/43 [00:00<00:00, 1786.42it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2175.36it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files: 100%|██████████| 43/43 [00:00<00:00, 1941.81it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2514.86it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files:  81%|████████▏ | 273/335 [00:00<00:00, 2717.31it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 2798.27it/s]
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 1850.67it/s]
+/workspace/engine/reference/.venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+test-0076-photo-newest.whole.0: 2836 tokens, 1 pictures, scores off by 3.14e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0076-photo-newest.whole.1: 4870 tokens, 2 pictures, scores off by 2.32e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0076-photo-newest.whole.2: 6852 tokens, 3 pictures, scores off by 3.44e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0076-photo-newest.whole.3: 6857 tokens, 3 pictures, scores off by 3.26e+00 of their spread, most likely token ANOTHER; this file in pieces: ANOTHER
+test-0076-photo-newest.squares.0: 2836 tokens, 1 pictures, scores off by 3.14e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0076-photo-newest.squares.1: 2923 tokens, 2 pictures, scores off by 3.39e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0076-photo-newest.squares.2: 3074 tokens, 3 pictures, scores off by 2.99e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0076-photo-newest.squares.3: 3079 tokens, 3 pictures, scores off by 3.49e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0051-photo-newest.whole.0: 1736 tokens, 1 pictures, scores off by 2.55e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0051-photo-newest.whole.1: 2670 tokens, 2 pictures, scores off by 2.56e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0051-photo-newest.whole.2: 2675 tokens, 2 pictures, scores off by 5.80e+00 of their spread, most likely token ANOTHER; this file in pieces: ANOTHER
+test-0051-photo-newest.squares.0: 1736 tokens, 1 pictures, scores off by 2.55e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0051-photo-newest.squares.1: 1906 tokens, 2 pictures, scores off by 3.53e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0051-photo-newest.squares.2: 1911 tokens, 2 pictures, scores off by 4.38e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0155-film-open.whole.0: 2828 tokens, 1 pictures, scores off by 3.40e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.whole.1: 4810 tokens, 2 pictures, scores off by 2.67e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.whole.2: 6792 tokens, 3 pictures, scores off by 3.90e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.whole.3: 6802 tokens, 3 pictures, scores off by 2.80e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.squares.0: 2828 tokens, 1 pictures, scores off by 3.40e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.squares.1: 3194 tokens, 2 pictures, scores off by 2.84e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0155-film-open.squares.2: 3503 tokens, 3 pictures, scores off by 2.65e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0155-film-open.squares.3: 3513 tokens, 3 pictures, scores off by 2.36e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0071-photo-newest.whole.0: 2048 tokens, 1 pictures, scores off by 2.62e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0071-photo-newest.whole.1: 3250 tokens, 2 pictures, scores off by 3.45e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0071-photo-newest.whole.2: 3255 tokens, 2 pictures, scores off by 3.04e+00 of their spread, most likely token ANOTHER; this file in pieces: ANOTHER
+test-0071-photo-newest.squares.0: 2048 tokens, 1 pictures, scores off by 2.62e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0071-photo-newest.squares.1: 2231 tokens, 2 pictures, scores off by 2.39e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0071-photo-newest.squares.2: 2236 tokens, 2 pictures, scores off by 2.91e+00 of their spread, most likely token the same; this file in pieces: ANOTHER
+test-0024-photo-newest.whole.0: 2837 tokens, 1 pictures, scores off by 2.70e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0024-photo-newest.whole.1: 4848 tokens, 2 pictures, scores off by 4.13e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0024-photo-newest.squares.0: 2837 tokens, 1 pictures, scores off by 2.70e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0024-photo-newest.squares.1: 3145 tokens, 2 pictures, scores off by 4.56e+00 of their spread, most likely token ANOTHER; this file in pieces: ANOTHER
+test-0167-film-open.whole.0: 2348 tokens, 1 pictures, scores off by 3.04e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0167-film-open.whole.1: 3850 tokens, 2 pictures, scores off by 3.00e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0167-film-open.whole.2: 5352 tokens, 3 pictures, scores off by 3.12e+00 of their spread, most likely token ANOTHER; this file in pieces: ANOTHER
+test-0167-film-open.whole.3: 5362 tokens, 3 pictures, scores off by 2.00e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0167-film-open.squares.0: 2348 tokens, 1 pictures, scores off by 3.04e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0167-film-open.squares.1: 2690 tokens, 2 pictures, scores off by 2.84e+00 of their spread, most likely token the same; this file in pieces: the same
+test-0167-film-open.squares.2: 3127 tokens, 3 pictures, scores off by 4.54e+00 of their spread, most likely token ANOTHER; this file in pieces: the same
+test-0167-film-open.squares.3: 3137 tokens, 3 pictures, scores off by 2.54e+00 of their spread, most likely token the same; this file in pieces: the same
+
+40 moments. Picture values off by at most 1.17e-01 of their size, scores by at most 5.80e+00 of their spread.
+The most likely next token is the same as this file's at once: the engine at 29 of 40, this file in pieces at 28 of 40.
+--- job 2 of 45: right, 5 min in
+--- job 3 of 45: judge, 5 min in
+the right answers
+  every moment                              499 of 1226  41%
+  the first screen                           99 of 400   25%
+  keep quiet, first screen                    0 of 301    0%
+  after the first screen                    400 of 826   48%
+  keep quiet                                  0 of 426    0%
+  clicks in the squares given last          160 of 160  100%
+  click or scroll                           220 of 220  100%
+  clicks outside the squares given last      60 of 60   100%
+  click or scroll, first screen              30 of 30   100%
+  speak to the user                         180 of 180  100%
+  speak to the user, first screen            69 of 69   100%
+
+--- job 4 of 45: train, 5 min in
+400 lessons the teacher got right; 2 left out as longer than 600 tokens
+5 lessons, 60.1 million values to train, rate 0.0003
+lesson 1: loss 1.087 over the last 1, states 0.0560 apart, 86.8 s a lesson, 114 GB at most
+lesson 2: loss 1.173 over the last 1, states 0.0551 apart, 45.5 s a lesson, 115 GB at most
+lesson 3: loss 1.113 over the last 1, states 0.0465 apart, 31.5 s a lesson, 115 GB at most
+lesson 4: loss 1.163 over the last 1, states 0.0575 apart, 24.6 s a lesson, 115 GB at most
+the states are weighed 31.4: over 5 lessons the teacher's words pulled that many times harder
+lesson 5: loss 0.998 over the last 1, states 0.0443 apart, 20.1 s a lesson, 115 GB at most
+saved results/learn/speed.safetensors: 5 lessons in 101 s, 0 left out for memory; the slowest took 4.2 s
+--- job 5 of 45: score how long an answer takes with strips on, 6 min in
+how long an answer takes with strips on: 1 of 3 cases, 61 s
+how long an answer takes with strips on: 2 of 3 cases, 96 s
+how long an answer takes with strips on: 3 of 3 cases, 106 s
+--- job 6 of 45: score teacher, held out, 8 min in
+teacher, held out: 20 of 20 cases, 375 s
+--- job 7 of 45: judge, 14 min in
+teacher, held out
+  every moment                               10 of 20    50%
+  after the first screen                     10 of 20    50%
+  clicks in the squares given last           10 of 20    50%
+  click or scroll                            10 of 20    50%
+
+--- job 8 of 45: gate, 14 min in
+gate: 10 of 20 right in results/learn/teacher-test.judged.json, where 12 are needed
+STOP: only 10 of 20 were right
+the work ended 12 minutes ago: stopping the pod
+Runpod config file not found, please run `runpodctl config` to create it
+pod "zc0rcog2d90bk7" stopped

@@ -1,0 +1,11 @@
+1.png: 132 of 2040 squares changed
+  the encoder is given          squares   median      90%    worst    itself  seconds
+  the changed squares alone         132    0.721    1.380    3.510       57%      0.5
+  and 1 ring of neighbours          324    0.543    0.933    3.304       73%      1.7
+  and 2 rings of neighbours         498    0.485    0.944    2.734       75%      3.6
+  and 4 rings of neighbours         792    0.369    0.832    2.446       81%      7.7
+  and 8 rings of neighbours        1337    0.314    0.725    2.295       86%     19.4
+  and 100 rings of neighbours      2040    0.000    0.000    0.000      100%     45.4
+  the whole picture                2040    0.000    0.000    0.000      100%     45.5
+  for scale, two different changed squares inside the whole picture: median 1.140, 90% 3.033
+

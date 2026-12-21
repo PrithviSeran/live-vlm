@@ -1,0 +1,30 @@
+<|im_start|>user
+Set the quantity to 3.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The quantity field shows 1. I can click the field and type 3, or click + twice. Let me click the quantity input field and set it to 3.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[521, 513]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Actually 2 is enough. Add it to the basket.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The quantity is already 2. Just click "Add to basket".</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[582, 513]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Done. Basket (2), button shows "Added ✓".</think><|im_end|>

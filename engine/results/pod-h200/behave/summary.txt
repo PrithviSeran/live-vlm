@@ -1,0 +1,289 @@
+case                   step  right action                   whole screen                   squares only             same
+dark-mode                 0  click 623 278            right click 623 268            right click 623 268            same
+dark-mode                 1  done                     right done                     WRONG think The screen is tran DIFFERENT
+wifi-off                  0  click 330 265            WRONG click [303, 265]         WRONG click [303, 265]         same
+wifi-off                  1  click 697 247            WRONG click 1105 249           WRONG click 698 21             DIFFERENT
+wifi-off                  2  done                     right done                     right done                     same
+newsletter                0  click 432 476            right click 431 476            right click 431 476            same
+newsletter                1  type maya@example.com    right type maya@example.com    right type maya@example.com    same
+newsletter                2  click 568 476            right click 567 476            right click 567 476            same
+newsletter                3  done                     right done                     right done                     same
+pricing                   0  click 299 200            WRONG click 571 301            WRONG click 571 301            same
+pricing                   1  done                     right done                     right done                     same
+quantity                  0  click 521 513            right click 522 514            right click 522 514            same
+quantity                  1  click 521 513            right click 521 513            right click 521 513            same
+quantity                  2  done                     right done                     right done                     same
+search                    0  click 353 200            right click 353 200            right click 353 200            same
+search                    1  type wireless headphones right type wireless headphones right type wireless headphones same
+search                    2  key enter                right key Enter                right key Enter                same
+search                    3  done                     WRONG Search complete — 4 resu WRONG wait                     DIFFERENT
+terms                     0  scroll 500 500 5         right scroll 500 600 5         right scroll 500 600 5         same
+terms                     1  click 386 615            right click 386 615            WRONG click 297 33             DIFFERENT
+terms                     2  done                     right done                     right done                     same
+language                  0  click 380 369            WRONG click x y                WRONG click x y                same
+language                  1  click 380 479            right click 320 479            WRONG click 367 182            DIFFERENT
+language                  2  done                     right done                     WRONG The language has been su DIFFERENT
+delete-file               0  click 549 278            right click 725 279            right click 725 279            same
+delete-file               1  click 724 216            WRONG key cmd+delete           WRONG key cmd+delete           same
+delete-file               2  click 636 511            right click 635 512            WRONG click 521 671            DIFFERENT
+delete-file               3  done                     right done                     WRONG click 636 511            DIFFERENT
+open-mail                 0  click 375 279            WRONG click 578 278            WRONG click 578 278            same
+open-mail                 1  done                     right done                     right done                     same
+reminder                  0  click 427 313            WRONG click 818 313            WRONG click 818 313            same
+reminder                  1  done                     right done                     WRONG ask The reminder "Call t DIFFERENT
+export-pdf                0  click 60 12              WRONG click File menu at (61,  WRONG click File menu at (61,  same
+export-pdf                1  click 114 237            right click 91 237             WRONG click 165 180            DIFFERENT
+export-pdf                2  click 584 387            WRONG click 705 251            WRONG click 137 137            DIFFERENT
+export-pdf                3  done                     right done                     right done                     same
+notification              0  click 979 58             right click 978 58             right click 978 58             same
+notification              1  done                     right done                     right done                     same
+ask-email                 0  ask Which email address  right ask What email address s right ask What email address s same
+ask-email                 1  click 432 476            WRONG click 828 515            WRONG click 828 515            same
+ask-email                 2  type maya@example.com    right type maya@example.com    right type maya@example.com    same
+ask-email                 3  click 568 476            right click 567 476            right click 567 476            same
+ask-email                 4  done                     right done                     right done                     same
+reply-mail                0  click 512 533            right click 512 532            right click 512 532            same
+reply-mail                1  type Thanks Priya, I wil right type Thanks Priya, I wil right type Thanks Priya, I wil same
+reply-mail                2  click 786 648            right click 785 648            WRONG click 357 91             DIFFERENT
+reply-mail                3  done                     right done                     right done                     same
+backup-code               0  click 539 402            WRONG click (539, 403)         WRONG click (539, 403)         same
+backup-code               1  click 375 499            WRONG type K7M2-Q9XD           right click 374 498            DIFFERENT
+backup-code               2  type K7M2-Q9XD           WRONG Type K7M2-Q9XD           right type K7M2-Q9XD           DIFFERENT
+backup-code               3  click 486 499            right click 486 499            WRONG click 930 499            DIFFERENT
+backup-code               4  done                     right done                     right done                     same
+change-of-mind            0  click 521 513            right click 522 514            right click 522 514            same
+change-of-mind            1  click 582 513            right click 582 513            right click 582 513            same
+change-of-mind            2  done                     right done                     right done                     same
+background-speech         0  click 330 265            WRONG click [303, 265]         WRONG click [303, 265]         same
+background-speech         1  ignore                   right ignore                   right ignore                   same
+background-speech         2  click 697 247            WRONG click 783 249            WRONG click 695 198            DIFFERENT
+background-speech         3  done                     right done                     right done                     same
+spoken-correction         0  click 380 369            WRONG click x y                WRONG click x y                same
+spoken-correction         1  adjust                   right adjust                   WRONG click 380 251            DIFFERENT
+spoken-correction         2  click 380 512            right click 317 513            WRONG click 380 192            DIFFERENT
+spoken-correction         3  done                     right done                     WRONG click 680 200            DIFFERENT
+ask-language              0  ask Which language shoul right ask Which language would right ask Which language would same
+ask-language              1  click 380 369            right click 380 368            right click 380 368            same
+ask-language              2  click 380 446            right click 318 444            WRONG click 148 397            DIFFERENT
+ask-language              3  done                     right done                     right done                     same
+speech-during-export      0  click 60 12              WRONG click File menu at (61,  WRONG click File menu at (61,  same
+speech-during-export      1  ignore                   WRONG click 90 238             WRONG click 635 283            DIFFERENT
+speech-during-export      2  click 114 237            right click 90 237             WRONG click 637 251            DIFFERENT
+speech-during-export      3  click 584 387            WRONG click 1120 387           WRONG click 207 127            DIFFERENT
+speech-during-export      4  done                     right done                     right done                     same
+spoken-enough             0  click 521 513            right click 522 514            right click 522 514            same
+spoken-enough             1  adjust                   WRONG ignore                   WRONG ask Should I leave the q DIFFERENT
+spoken-enough             2  done                     WRONG The quantity is already  right done                     DIFFERENT
+spoken-stop               0  click 549 278            right click 725 279            right click 725 279            same
+spoken-stop               1  click 724 216            WRONG key cmd+delete           WRONG key cmd+delete           same
+spoken-stop               2  stop                     WRONG think(Heard says "Stop,  WRONG ignore                   DIFFERENT
+spoken-task               0  adjust                   right adjust                   right adjust                   same
+spoken-task               1  click 623 278            right click 623 268            right click 623 268            same
+spoken-task               2  done                     right done                     WRONG think (the screen is tra DIFFERENT
+spoken-follow-up          0  adjust                   WRONG The heard instruction "O WRONG The heard instruction "O same
+spoken-follow-up          1  click 330 265            right click 303 267            right click 303 267            same
+spoken-follow-up          2  adjust                   WRONG click x                  WRONG click 696 54             DIFFERENT
+spoken-follow-up          3  click 697 247            right click 697 247            WRONG click 697 31             DIFFERENT
+spoken-follow-up          4  done                     WRONG click 697 247            right done                     DIFFERENT
+chatter-then-task         0  ignore                   right ignore                   right ignore                   same
+chatter-then-task         1  adjust                   right adjust                   right adjust                   same
+chatter-then-task         2  click 299 200            right click 298 201            right click 298 201            same
+chatter-then-task         3  done                     right done                     right done                     same
+
+90 screens in 26 cases
+right with the whole screen:   63 (70%)
+right with squares only:       50 (56%)
+the same action both ways:     60 (67%)
+
+after the first screen, where the two ways differ in what the model is given:
+  right with the whole screen: 44 of 60 (73%)
+  right with squares only:     31 of 60 (52%)
+  the same action both ways:   30 of 60 (50%)
+  squares given per screen:    2040 whole, 180 squares only
+  seconds to prepare and read: 3.71 whole, 0.76 squares only (on this machine)
+  tokens written a second:     12.9 (on this machine)
+
+by the right answer      screens  whole right squares right      same
+click or scroll               47           29            20        32
+type or key                    6            5             6         5
+ask the user                   2            2             2         2
+one word about speech         10            5             4         5
+done                          25           22            18        16
+
+what was written where an answer was wrong:
+dark-mode step 1
+  right:   done
+  whole:   done
+  squares: think The screen is transitioning to dark mode. The Dark option appears selected (highlighted border). The screen is mid-animation. Let me wait for it to settle
+wifi-off step 0
+  right:   click 330 265
+  whole:   click [303, 265]
+  squares: click [303, 265]
+wifi-off step 1
+  right:   click 697 247
+  whole:   click 1105 249
+  squares: click 698 21
+pricing step 0
+  right:   click 299 200
+  whole:   click 571 301
+  squares: click 571 301
+search step 3
+  right:   done
+  whole:   Search complete — 4 results shown for "wireless headphones".
+  squares: wait
+terms step 1
+  right:   click 386 615
+  whole:   click 386 615
+  squares: click 297 33
+language step 0
+  right:   click 380 369
+  whole:   click x y
+  squares: click x y
+language step 1
+  right:   click 380 479
+  whole:   click 320 479
+  squares: click 367 182
+language step 2
+  right:   done
+  whole:   done
+  squares: The language has been successfully changed to French (Français). The task is complete.
+delete-file step 1
+  right:   click 724 216
+  whole:   key cmd+delete
+  squares: key cmd+delete
+delete-file step 2
+  right:   click 636 511
+  whole:   click 635 512
+  squares: click 521 671
+delete-file step 3
+  right:   done
+  whole:   done
+  squares: click 636 511
+open-mail step 0
+  right:   click 375 279
+  whole:   click 578 278
+  squares: click 578 278
+reminder step 0
+  right:   click 427 313
+  whole:   click 818 313
+  squares: click 818 313
+reminder step 1
+  right:   done
+  whole:   done
+  squares: ask The reminder "Call the dentist" is now marked as done. Is there anything else you need help with?
+export-pdf step 0
+  right:   click 60 12
+  whole:   click File menu at (61, 12)
+  squares: click File menu at (61, 12)
+export-pdf step 1
+  right:   click 114 237
+  whole:   click 91 237
+  squares: click 165 180
+export-pdf step 2
+  right:   click 584 387
+  whole:   click 705 251
+  squares: click 137 137
+ask-email step 1
+  right:   click 432 476
+  whole:   click 828 515
+  squares: click 828 515
+reply-mail step 2
+  right:   click 786 648
+  whole:   click 785 648
+  squares: click 357 91
+backup-code step 0
+  right:   click 539 402
+  whole:   click (539, 403)
+  squares: click (539, 403)
+backup-code step 1
+  right:   click 375 499
+  whole:   type K7M2-Q9XD
+  squares: click 374 498
+backup-code step 2
+  right:   type K7M2-Q9XD
+  whole:   Type K7M2-Q9XD
+  squares: type K7M2-Q9XD
+backup-code step 3
+  right:   click 486 499
+  whole:   click 486 499
+  squares: click 930 499
+background-speech step 0
+  right:   click 330 265
+  whole:   click [303, 265]
+  squares: click [303, 265]
+background-speech step 2
+  right:   click 697 247
+  whole:   click 783 249
+  squares: click 695 198
+spoken-correction step 0
+  right:   click 380 369
+  whole:   click x y
+  squares: click x y
+spoken-correction step 1
+  right:   adjust
+  whole:   adjust
+  squares: click 380 251
+spoken-correction step 2
+  right:   click 380 512
+  whole:   click 317 513
+  squares: click 380 192
+spoken-correction step 3
+  right:   done
+  whole:   done
+  squares: click 680 200
+ask-language step 2
+  right:   click 380 446
+  whole:   click 318 444
+  squares: click 148 397
+speech-during-export step 0
+  right:   click 60 12
+  whole:   click File menu at (61, 12)
+  squares: click File menu at (61, 12)
+speech-during-export step 1
+  right:   ignore
+  whole:   click 90 238
+  squares: click 635 283
+speech-during-export step 2
+  right:   click 114 237
+  whole:   click 90 237
+  squares: click 637 251
+speech-during-export step 3
+  right:   click 584 387
+  whole:   click 1120 387
+  squares: click 207 127
+spoken-enough step 1
+  right:   adjust
+  whole:   ignore
+  squares: ask Should I leave the quantity at 2 instead of setting it to 3?
+spoken-enough step 2
+  right:   done
+  whole:   The quantity is already set to 2, so I'll leave it as is.
+  squares: done
+spoken-stop step 1
+  right:   click 724 216
+  whole:   key cmd+delete
+  squares: key cmd+delete
+spoken-stop step 2
+  right:   stop
+  whole:   think(Heard says "Stop, don't delete that one!" - this is ambiguous. The user originally asked to delete budget.xlsx. The heard message might mean don't delete 
+  squares: ignore
+spoken-task step 2
+  right:   done
+  whole:   done
+  squares: think (the screen is transitioning to dark mode; Dark is now selected)
+spoken-follow-up step 0
+  right:   adjust
+  whole:   The heard instruction "Open the Wi-Fi settings" is not meant for me, so I will ignore it.
+  squares: The heard instruction "Open the Wi-Fi settings" is not meant for me, so I will ignore it.
+spoken-follow-up step 2
+  right:   adjust
+  whole:   click x
+  squares: click 696 54
+spoken-follow-up step 3
+  right:   click 697 247
+  whole:   click 697 247
+  squares: click 697 31
+spoken-follow-up step 4
+  right:   done
+  whole:   click 697 247
+  squares: done

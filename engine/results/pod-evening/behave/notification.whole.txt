@@ -1,0 +1,18 @@
+<|im_start|>user
+Close the notification.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The notification has a close button (×) at top-right of the notification, around x=979, y=60.</think><tool_call>
+<function=click>
+<parameter=x>
+979
+</parameter>
+<parameter=y>
+58
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|>

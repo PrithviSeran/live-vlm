@@ -1,0 +1,20 @@
+<|im_start|>user
+Mark the reminder "Call the dentist" as done.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The circle next to "Call the dentist" is at approximately (818, 337) in screen coordinates. The screenshot is 1920x1080, and the coordinates are 0–1000. The circle is at x≈818/1920*1000≈426, y≈337/1080*1000≈312.</think><tool_call>
+<function=click>
+<parameter=x>
+427
+</parameter>
+<parameter=y>
+313
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[7 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>"Call the dentist" is displayed with strikethrough — done.</think><|im_end|>

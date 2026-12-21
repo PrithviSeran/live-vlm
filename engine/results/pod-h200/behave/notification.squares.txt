@@ -1,0 +1,10 @@
+<|im_start|>user
+Close the notification.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The notification has a close button (X) at top right of the notification, around (978, 58).</think>click 979 58<|im_end|>
+<|im_start|>user
+<|vision_start|>[78 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

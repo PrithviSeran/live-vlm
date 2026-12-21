@@ -1,0 +1,2432 @@
+[
+  {
+    "case": "dark-mode",
+    "step": 0,
+    "screen": "dark-mode-0.png",
+    "expect": "click 623 278",
+    "whole": {
+      "text": "click 623 268",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The Appearance settings are already open. Click the Dark option.",
+      "encode_s": 1.627360812,
+      "read_s": 4.211223329,
+      "write_s": 0.739684174
+    },
+    "squares": {
+      "text": "click 623 268",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The Appearance settings are already open. Click the Dark option.",
+      "encode_s": 1.614392039,
+      "read_s": 2.821052498,
+      "write_s": 0.748430505
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "dark-mode",
+    "step": 1,
+    "screen": "dark-mode-1.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.621677657,
+      "read_s": 2.6782158529999998,
+      "write_s": 0.076543931
+    },
+    "squares": {
+      "text": "think The screen is transitioning to dark mode. The Dark option appears selected (highlighted border). The screen is mid-animation. Let me wait for it to settle.",
+      "squares": 712,
+      "wrote": 33,
+      "thought": "",
+      "encode_s": 0.2866804,
+      "read_s": 1.289258592,
+      "write_s": 2.521638339
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "wifi-off",
+    "step": 0,
+    "screen": "wifi-off-0.png",
+    "expect": "click 330 265",
+    "whole": {
+      "text": "click [303, 265]",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "The user wants to turn off Wi-Fi. I need to navigate to the Wi-Fi settings in System Settings. I can see \"Wi-Fi\" in the left sidebar of System Settings. Let me click on it.",
+      "encode_s": 1.619069981,
+      "read_s": 2.9974607540000004,
+      "write_s": 0.899921736
+    },
+    "squares": {
+      "text": "click [303, 265]",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "The user wants to turn off Wi-Fi. I need to navigate to the Wi-Fi settings in System Settings. I can see \"Wi-Fi\" in the left sidebar of System Settings. Let me click on it.",
+      "encode_s": 1.612871618,
+      "read_s": 2.8092646070000002,
+      "write_s": 0.889394788
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "wifi-off",
+    "step": 1,
+    "screen": "wifi-off-1.png",
+    "expect": "click 697 247",
+    "whole": {
+      "text": "click 1105 249",
+      "squares": 2040,
+      "wrote": 10,
+      "thought": "",
+      "encode_s": 1.619975212,
+      "read_s": 2.564284715,
+      "write_s": 0.759555829
+    },
+    "squares": {
+      "text": "click 698 21",
+      "squares": 271,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.095045921,
+      "read_s": 0.8478469190000001,
+      "write_s": 0.594923144
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "wifi-off",
+    "step": 2,
+    "screen": "wifi-off-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.614234835,
+      "read_s": 2.694092258,
+      "write_s": 0.080434291
+    },
+    "squares": {
+      "text": "done",
+      "squares": 158,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.072505236,
+      "read_s": 0.692730852,
+      "write_s": 0.07556079
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "newsletter",
+    "step": 0,
+    "screen": "newsletter-0.png",
+    "expect": "click 432 476",
+    "whole": {
+      "text": "click 431 476\ntype maya@example.com\nclick 567 476",
+      "squares": 2040,
+      "wrote": 24,
+      "thought": "I need to click the email field and type the address, then click Subscribe.",
+      "encode_s": 1.619513788,
+      "read_s": 2.957001159,
+      "write_s": 1.8449080389999999
+    },
+    "squares": {
+      "text": "click 431 476\ntype maya@example.com\nclick 567 476",
+      "squares": 2040,
+      "wrote": 24,
+      "thought": "I need to click the email field and type the address, then click Subscribe.",
+      "encode_s": 1.614853755,
+      "read_s": 2.860814703,
+      "write_s": 1.8420352229999999
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "newsletter",
+    "step": 1,
+    "screen": "newsletter-1.png",
+    "expect": "type maya@example.com",
+    "whole": {
+      "text": "type maya@example.com",
+      "squares": 2040,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 1.621053486,
+      "read_s": 2.49687796,
+      "write_s": 0.307585925
+    },
+    "squares": {
+      "text": "type maya@example.com",
+      "squares": 26,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 0.068716496,
+      "read_s": 0.450532328,
+      "write_s": 0.294127845
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "newsletter",
+    "step": 2,
+    "screen": "newsletter-2.png",
+    "expect": "click 568 476",
+    "whole": {
+      "text": "click 567 476",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.616639146,
+      "read_s": 2.671427825,
+      "write_s": 0.714365743
+    },
+    "squares": {
+      "text": "click 567 476",
+      "squares": 7,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.058084811,
+      "read_s": 0.356242796,
+      "write_s": 0.65849145
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "newsletter",
+    "step": 3,
+    "screen": "newsletter-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.615883101,
+      "read_s": 2.825963577,
+      "write_s": 0.082286027
+    },
+    "squares": {
+      "text": "done",
+      "squares": 77,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.065819623,
+      "read_s": 0.593799416,
+      "write_s": 0.07317826
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "pricing",
+    "step": 0,
+    "screen": "pricing-0.png",
+    "expect": "click 299 200",
+    "whole": {
+      "text": "click 571 301",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "Click the Pricing nav link.",
+      "encode_s": 1.6218319939999999,
+      "read_s": 2.839616318,
+      "write_s": 0.729148616
+    },
+    "squares": {
+      "text": "click 571 301",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "Click the Pricing nav link.",
+      "encode_s": 1.616748207,
+      "read_s": 2.7974986410000002,
+      "write_s": 0.72895097
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "pricing",
+    "step": 1,
+    "screen": "pricing-1.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.62275872,
+      "read_s": 2.485079401,
+      "write_s": 0.076791965
+    },
+    "squares": {
+      "text": "done",
+      "squares": 534,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.185626937,
+      "read_s": 1.078426332,
+      "write_s": 0.075233802
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "quantity",
+    "step": 0,
+    "screen": "quantity-0.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.606342841,
+      "read_s": 2.85764515,
+      "write_s": 0.878733204
+    },
+    "squares": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.602655284,
+      "read_s": 2.825303386,
+      "write_s": 0.877575312
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "quantity",
+    "step": 1,
+    "screen": "quantity-1.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 521 513",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.622680451,
+      "read_s": 2.487527763,
+      "write_s": 0.690274127
+    },
+    "squares": {
+      "text": "click 521 513",
+      "squares": 6,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.055200483,
+      "read_s": 0.354746669,
+      "write_s": 0.662921281
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "quantity",
+    "step": 2,
+    "screen": "quantity-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6168868650000001,
+      "read_s": 2.6254115000000002,
+      "write_s": 0.080202367
+    },
+    "squares": {
+      "text": "done",
+      "squares": 6,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.048937873,
+      "read_s": 0.342715377,
+      "write_s": 0.073643701
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "search",
+    "step": 0,
+    "screen": "search-0.png",
+    "expect": "click 353 200",
+    "whole": {
+      "text": "click 353 200\ntype wireless headphones\nkey Enter",
+      "squares": 2040,
+      "wrote": 16,
+      "thought": "I need to search for wireless headphones in this shop. There's a search box at the top. Let me click it and type the query.",
+      "encode_s": 1.601555954,
+      "read_s": 2.826399208,
+      "write_s": 1.245360704
+    },
+    "squares": {
+      "text": "click 353 200\ntype wireless headphones\nkey Enter",
+      "squares": 2040,
+      "wrote": 16,
+      "thought": "I need to search for wireless headphones in this shop. There's a search box at the top. Let me click it and type the query.",
+      "encode_s": 1.602468151,
+      "read_s": 2.8208049399999995,
+      "write_s": 1.249263956
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "search",
+    "step": 1,
+    "screen": "search-1.png",
+    "expect": "type wireless headphones",
+    "whole": {
+      "text": "type wireless headphones",
+      "squares": 2040,
+      "wrote": 3,
+      "thought": "",
+      "encode_s": 1.6017953440000001,
+      "read_s": 2.369092774,
+      "write_s": 0.230662526
+    },
+    "squares": {
+      "text": "type wireless headphones",
+      "squares": 36,
+      "wrote": 3,
+      "thought": "",
+      "encode_s": 0.067756329,
+      "read_s": 0.480175758,
+      "write_s": 0.220712946
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "search",
+    "step": 2,
+    "screen": "search-2.png",
+    "expect": "key enter",
+    "whole": {
+      "text": "key Enter",
+      "squares": 2040,
+      "wrote": 2,
+      "thought": "",
+      "encode_s": 1.601599764,
+      "read_s": 2.658849619,
+      "write_s": 0.160581878
+    },
+    "squares": {
+      "text": "key Enter",
+      "squares": 10,
+      "wrote": 2,
+      "thought": "",
+      "encode_s": 0.063846813,
+      "read_s": 0.37454658100000005,
+      "write_s": 0.146695388
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "search",
+    "step": 3,
+    "screen": "search-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "Search complete — 4 results shown for \"wireless headphones\".",
+      "squares": 2040,
+      "wrote": 13,
+      "thought": "",
+      "encode_s": 1.6030993119999999,
+      "read_s": 2.841161457,
+      "write_s": 1.058377006
+    },
+    "squares": {
+      "text": "wait",
+      "squares": 705,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.262031347,
+      "read_s": 1.222326847,
+      "write_s": 0.073467546
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "terms",
+    "step": 0,
+    "screen": "terms-0.png",
+    "expect": "scroll 500 500 5",
+    "whole": {
+      "text": "scroll 500 600 5\n\nwait",
+      "squares": 2040,
+      "wrote": 13,
+      "thought": "The task is to accept terms of service. I need to scroll down to find an accept button.",
+      "encode_s": 1.60723294,
+      "read_s": 2.819773191,
+      "write_s": 1.02359863
+    },
+    "squares": {
+      "text": "scroll 500 600 5\n\nwait",
+      "squares": 2040,
+      "wrote": 13,
+      "thought": "The task is to accept terms of service. I need to scroll down to find an accept button.",
+      "encode_s": 1.601137158,
+      "read_s": 2.8037187460000004,
+      "write_s": 1.024935674
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "terms",
+    "step": 1,
+    "screen": "terms-1.png",
+    "expect": "click 386 615",
+    "whole": {
+      "text": "click 386 615",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.604328038,
+      "read_s": 2.365739799,
+      "write_s": 0.69019719
+    },
+    "squares": {
+      "text": "click 297 33",
+      "squares": 481,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.153344453,
+      "read_s": 1.033068232,
+      "write_s": 0.59177567
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "terms",
+    "step": 2,
+    "screen": "terms-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.601502902,
+      "read_s": 2.498129153,
+      "write_s": 0.079646317
+    },
+    "squares": {
+      "text": "done",
+      "squares": 48,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.06547684,
+      "read_s": 0.530211274,
+      "write_s": 0.075506216
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "language",
+    "step": 0,
+    "screen": "language-0.png",
+    "expect": "click 380 369",
+    "whole": {
+      "text": "click x y",
+      "squares": 2040,
+      "wrote": 3,
+      "thought": "The user wants to change the language to French. I can see a Language dropdown currently set to \"English\". I need to click on it to open the dropdown and select French.",
+      "encode_s": 1.6020381160000001,
+      "read_s": 2.819156998,
+      "write_s": 0.292243499
+    },
+    "squares": {
+      "text": "click x y",
+      "squares": 2040,
+      "wrote": 3,
+      "thought": "The user wants to change the language to French. I can see a Language dropdown currently set to \"English\". I need to click on it to open the dropdown and select French.",
+      "encode_s": 1.60049121,
+      "read_s": 2.804536405,
+      "write_s": 0.292176447
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "language",
+    "step": 1,
+    "screen": "language-1.png",
+    "expect": "click 380 479",
+    "whole": {
+      "text": "click 320 479",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.601509772,
+      "read_s": 2.362880502,
+      "write_s": 0.688626174
+    },
+    "squares": {
+      "text": "click 367 182",
+      "squares": 107,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.069765744,
+      "read_s": 0.624346548,
+      "write_s": 0.654645069
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "language",
+    "step": 2,
+    "screen": "language-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.600201297,
+      "read_s": 2.497269706,
+      "write_s": 0.079415087
+    },
+    "squares": {
+      "text": "The language has been successfully changed to French (Français). The task is complete.",
+      "squares": 107,
+      "wrote": 17,
+      "thought": "",
+      "encode_s": 0.05212479,
+      "read_s": 0.628700719,
+      "write_s": 1.248003268
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "delete-file",
+    "step": 0,
+    "screen": "delete-file-0.png",
+    "expect": "click 549 278",
+    "whole": {
+      "text": "click 725 279\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to delete budget.xlsx. First select it by clicking, then move to trash. Let me click on the file row.",
+      "encode_s": 1.609948041,
+      "read_s": 2.8353005589999998,
+      "write_s": 0.875569939
+    },
+    "squares": {
+      "text": "click 725 279\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to delete budget.xlsx. First select it by clicking, then move to trash. Let me click on the file row.",
+      "encode_s": 1.600777687,
+      "read_s": 2.809343101,
+      "write_s": 0.876491996
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "delete-file",
+    "step": 1,
+    "screen": "delete-file-1.png",
+    "expect": "click 724 216",
+    "whole": {
+      "text": "key cmd+delete",
+      "squares": 2040,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 1.603736669,
+      "read_s": 2.377852032,
+      "write_s": 0.305310185
+    },
+    "squares": {
+      "text": "key cmd+delete",
+      "squares": 26,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 0.051441801,
+      "read_s": 0.454760624,
+      "write_s": 0.295111247
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "delete-file",
+    "step": 2,
+    "screen": "delete-file-2.png",
+    "expect": "click 636 511",
+    "whole": {
+      "text": "click 635 512",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.6005753600000001,
+      "read_s": 2.511352062,
+      "write_s": 0.713196571
+    },
+    "squares": {
+      "text": "click 521 671",
+      "squares": 520,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.167959482,
+      "read_s": 1.08681008,
+      "write_s": 0.675765974
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "delete-file",
+    "step": 3,
+    "screen": "delete-file-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.60142365,
+      "read_s": 2.61415772,
+      "write_s": 0.082877979
+    },
+    "squares": {
+      "text": "click 636 511",
+      "squares": 520,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.147842884,
+      "read_s": 1.0767796139999999,
+      "write_s": 0.667672299
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "open-mail",
+    "step": 0,
+    "screen": "open-mail-0.png",
+    "expect": "click 375 279",
+    "whole": {
+      "text": "click 578 278",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The user wants me to open the email from Priya Shah. I can see it in the inbox list. I'll click on it.",
+      "encode_s": 1.6016208939999999,
+      "read_s": 2.8457935439999997,
+      "write_s": 0.740166059
+    },
+    "squares": {
+      "text": "click 578 278",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The user wants me to open the email from Priya Shah. I can see it in the inbox list. I'll click on it.",
+      "encode_s": 1.600145186,
+      "read_s": 2.8276745469999995,
+      "write_s": 0.741984304
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "open-mail",
+    "step": 1,
+    "screen": "open-mail-1.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.60213668,
+      "read_s": 2.357563228,
+      "write_s": 0.078104733
+    },
+    "squares": {
+      "text": "done",
+      "squares": 151,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.065244194,
+      "read_s": 0.738711609,
+      "write_s": 0.076821918
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "reminder",
+    "step": 0,
+    "screen": "reminder-0.png",
+    "expect": "click 427 313",
+    "whole": {
+      "text": "click 818 313",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The reminder list is visible. Click the checkbox circle next to \"Call the dentist\" at approximately (818, 313).",
+      "encode_s": 1.610500558,
+      "read_s": 2.851872727,
+      "write_s": 0.724491365
+    },
+    "squares": {
+      "text": "click 818 313",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The reminder list is visible. Click the checkbox circle next to \"Call the dentist\" at approximately (818, 313).",
+      "encode_s": 1.6000535710000001,
+      "read_s": 2.843596517,
+      "write_s": 0.725024546
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "reminder",
+    "step": 1,
+    "screen": "reminder-1.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.602614588,
+      "read_s": 2.3652143569999997,
+      "write_s": 0.076363551
+    },
+    "squares": {
+      "text": "ask The reminder \"Call the dentist\" is now marked as done. Is there anything else you need help with?",
+      "squares": 7,
+      "wrote": 23,
+      "thought": "",
+      "encode_s": 0.048053617,
+      "read_s": 0.344525248,
+      "write_s": 1.660104221
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "export-pdf",
+    "step": 0,
+    "screen": "export-pdf-0.png",
+    "expect": "click 60 12",
+    "whole": {
+      "text": "click File menu at (61, 12)",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is to export the Pages document as a PDF. In Pages, this is File > Export To > PDF... Let me open the File menu.",
+      "encode_s": 1.601456777,
+      "read_s": 2.818984942,
+      "write_s": 0.943682867
+    },
+    "squares": {
+      "text": "click File menu at (61, 12)",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is to export the Pages document as a PDF. In Pages, this is File > Export To > PDF... Let me open the File menu.",
+      "encode_s": 1.600919439,
+      "read_s": 2.8139679859999998,
+      "write_s": 0.94648837
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "export-pdf",
+    "step": 1,
+    "screen": "export-pdf-1.png",
+    "expect": "click 114 237",
+    "whole": {
+      "text": "click 91 237",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 1.600991396,
+      "read_s": 2.382953886,
+      "write_s": 0.608968515
+    },
+    "squares": {
+      "text": "click 165 180",
+      "squares": 139,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.064520057,
+      "read_s": 0.696185458,
+      "write_s": 0.661381761
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "export-pdf",
+    "step": 2,
+    "screen": "export-pdf-2.png",
+    "expect": "click 584 387",
+    "whole": {
+      "text": "click 705 251",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.6003465380000002,
+      "read_s": 2.504250112,
+      "write_s": 0.715582189
+    },
+    "squares": {
+      "text": "click 137 137",
+      "squares": 351,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.116360509,
+      "read_s": 0.9513052080000001,
+      "write_s": 0.662736898
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "export-pdf",
+    "step": 3,
+    "screen": "export-pdf-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.601576529,
+      "read_s": 2.620675777,
+      "write_s": 0.082519674
+    },
+    "squares": {
+      "text": "done",
+      "squares": 242,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.086851452,
+      "read_s": 0.853869334,
+      "write_s": 0.074812431
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "notification",
+    "step": 0,
+    "screen": "notification-0.png",
+    "expect": "click 979 58",
+    "whole": {
+      "text": "click 978 58",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "The notification has a close button (X) at top right of the notification, around (978, 58).",
+      "encode_s": 1.60249497,
+      "read_s": 2.817436024,
+      "write_s": 0.657193749
+    },
+    "squares": {
+      "text": "click 978 58",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "The notification has a close button (X) at top right of the notification, around (978, 58).",
+      "encode_s": 1.600645275,
+      "read_s": 2.802360677,
+      "write_s": 0.655088474
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "notification",
+    "step": 1,
+    "screen": "notification-1.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6104301140000001,
+      "read_s": 2.377440968,
+      "write_s": 0.076715695
+    },
+    "squares": {
+      "text": "done",
+      "squares": 78,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.062679221,
+      "read_s": 0.607956822,
+      "write_s": 0.074460493
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-email",
+    "step": 0,
+    "screen": "ask-email-0.png",
+    "expect": "ask Which email address should I use?",
+    "whole": {
+      "text": "ask What email address should I use to subscribe?",
+      "squares": 2040,
+      "wrote": 10,
+      "thought": "The user wants to subscribe to the newsletter. I need to click the email field, type an email address, and click Subscribe. But I don't have the user's email address. I should ask.\n\nActually, let me ask the user for their email address first.",
+      "encode_s": 1.605341824,
+      "read_s": 2.802295539,
+      "write_s": 0.813318532
+    },
+    "squares": {
+      "text": "ask What email address should I use to subscribe?",
+      "squares": 2040,
+      "wrote": 10,
+      "thought": "The user wants to subscribe to the newsletter. I need to click the email field, type an email address, and click Subscribe. But I don't have the user's email address. I should ask.\n\nActually, let me ask the user for their email address first.",
+      "encode_s": 1.602121517,
+      "read_s": 2.798450281,
+      "write_s": 0.814412304
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-email",
+    "step": 1,
+    "screen": "ask-email-1.png",
+    "expect": "click 432 476",
+    "whole": {
+      "text": "click 828 515",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "User provided email. Click field, type, then subscribe.",
+      "encode_s": 0.0,
+      "read_s": 0.307613868,
+      "write_s": 0.745576066
+    },
+    "squares": {
+      "text": "click 828 515",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "User provided email. Click field, type, then subscribe.",
+      "encode_s": 0.0,
+      "read_s": 0.307919182,
+      "write_s": 0.745029625
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "ask-email",
+    "step": 2,
+    "screen": "ask-email-2.png",
+    "expect": "type maya@example.com",
+    "whole": {
+      "text": "type maya@example.com",
+      "squares": 2040,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 1.6033559240000002,
+      "read_s": 2.364437378,
+      "write_s": 0.308827185
+    },
+    "squares": {
+      "text": "type maya@example.com",
+      "squares": 26,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 0.051344829,
+      "read_s": 0.44128539499999997,
+      "write_s": 0.297267328
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-email",
+    "step": 3,
+    "screen": "ask-email-3.png",
+    "expect": "click 568 476",
+    "whole": {
+      "text": "click 567 476",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.600652437,
+      "read_s": 2.485159381,
+      "write_s": 0.711953658
+    },
+    "squares": {
+      "text": "click 567 476",
+      "squares": 7,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.049926051,
+      "read_s": 0.344210442,
+      "write_s": 0.659349717
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-email",
+    "step": 4,
+    "screen": "ask-email-4.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6007963840000001,
+      "read_s": 2.6114240609999997,
+      "write_s": 0.081895134
+    },
+    "squares": {
+      "text": "done",
+      "squares": 77,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.051235842,
+      "read_s": 0.576427012,
+      "write_s": 0.074465547
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "reply-mail",
+    "step": 0,
+    "screen": "reply-mail-0.png",
+    "expect": "click 512 533",
+    "whole": {
+      "text": "click 512 532",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The email from Priya Shah is already open. I need to click Reply.",
+      "encode_s": 1.611185922,
+      "read_s": 2.899438626,
+      "write_s": 0.723028801
+    },
+    "squares": {
+      "text": "click 512 532",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The email from Priya Shah is already open. I need to click Reply.",
+      "encode_s": 1.601275485,
+      "read_s": 2.8860502919999997,
+      "write_s": 0.726446379
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "reply-mail",
+    "step": 1,
+    "screen": "reply-mail-1.png",
+    "expect": "type Thanks Priya, I will review the summary tab before Monday.",
+    "whole": {
+      "text": "type Thanks Priya, I will review the summary tab before Monday.",
+      "squares": 2040,
+      "wrote": 14,
+      "thought": "",
+      "encode_s": 1.60393246,
+      "read_s": 2.3666211059999998,
+      "write_s": 1.06311151
+    },
+    "squares": {
+      "text": "type Thanks Priya, I will review the summary tab before Monday.",
+      "squares": 70,
+      "wrote": 14,
+      "thought": "",
+      "encode_s": 0.064391151,
+      "read_s": 0.591991096,
+      "write_s": 1.030946698
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "reply-mail",
+    "step": 2,
+    "screen": "reply-mail-2.png",
+    "expect": "click 786 648",
+    "whole": {
+      "text": "click 785 648",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.600333308,
+      "read_s": 2.492426603,
+      "write_s": 0.711326393
+    },
+    "squares": {
+      "text": "click 357 91",
+      "squares": 13,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.058563344,
+      "read_s": 0.397154904,
+      "write_s": 0.584412239
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "reply-mail",
+    "step": 3,
+    "screen": "reply-mail-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.601378652,
+      "read_s": 2.6251747969999997,
+      "write_s": 0.083073613
+    },
+    "squares": {
+      "text": "done",
+      "squares": 106,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.064606384,
+      "read_s": 0.640866223,
+      "write_s": 0.072901241
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "backup-code",
+    "step": 0,
+    "screen": "backup-code-0.png",
+    "expect": "click 539 402",
+    "whole": {
+      "text": "click (539, 403)",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "Action: click on the \"Show\" button to reveal the backup code.",
+      "encode_s": 1.602149169,
+      "read_s": 2.885031728,
+      "write_s": 0.872625746
+    },
+    "squares": {
+      "text": "click (539, 403)",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "Action: click on the \"Show\" button to reveal the backup code.",
+      "encode_s": 1.604152652,
+      "read_s": 2.905936011,
+      "write_s": 0.872470147
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "backup-code",
+    "step": 1,
+    "screen": "backup-code-1.png",
+    "expect": "click 375 499",
+    "whole": {
+      "text": "type K7M2-Q9XD",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 1.6016661189999999,
+      "read_s": 2.37033155,
+      "write_s": 0.610693393
+    },
+    "squares": {
+      "text": "click 374 498",
+      "squares": 8,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.054728635,
+      "read_s": 0.354745429,
+      "write_s": 0.660529122
+    },
+    "whole_right": false,
+    "squares_right": true,
+    "same": false
+  },
+  {
+    "case": "backup-code",
+    "step": 2,
+    "screen": "backup-code-2.png",
+    "expect": "type K7M2-Q9XD",
+    "whole": {
+      "text": "Type K7M2-Q9XD",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 1.600344583,
+      "read_s": 2.490282541,
+      "write_s": 0.635011059
+    },
+    "squares": {
+      "text": "type K7M2-Q9XD",
+      "squares": 22,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.067777937,
+      "read_s": 0.41841138899999997,
+      "write_s": 0.586392089
+    },
+    "whole_right": false,
+    "squares_right": true,
+    "same": false
+  },
+  {
+    "case": "backup-code",
+    "step": 3,
+    "screen": "backup-code-3.png",
+    "expect": "click 486 499",
+    "whole": {
+      "text": "click 486 499",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.601562818,
+      "read_s": 2.621227252,
+      "write_s": 0.732207644
+    },
+    "squares": {
+      "text": "click 930 499",
+      "squares": 8,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.050625315,
+      "read_s": 0.355778519,
+      "write_s": 0.65053185
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "backup-code",
+    "step": 4,
+    "screen": "backup-code-4.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.595714641,
+      "read_s": 2.750375079,
+      "write_s": 0.086547882
+    },
+    "squares": {
+      "text": "done",
+      "squares": 54,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.068482469,
+      "read_s": 0.5226727330000001,
+      "write_s": 0.074691038
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "change-of-mind",
+    "step": 0,
+    "screen": "change-of-mind-0.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.601956769,
+      "read_s": 2.852808641,
+      "write_s": 0.870214379
+    },
+    "squares": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.600134263,
+      "read_s": 2.855412572,
+      "write_s": 0.870247117
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "change-of-mind",
+    "step": 1,
+    "screen": "change-of-mind-1.png",
+    "expect": "click 582 513",
+    "whole": {
+      "text": "click 582 513",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "Quantity is already 2. Just click Add to basket.",
+      "encode_s": 1.602349671,
+      "read_s": 2.587671823,
+      "write_s": 0.753404841
+    },
+    "squares": {
+      "text": "click 582 513",
+      "squares": 6,
+      "wrote": 9,
+      "thought": "The quantity is already 2. I need to click \"Add to basket\". But the screenshot shows a cropped view. The Add to basket button was at approximately (582, 513) in the original full screenshot. The screen hasn't changed layout, so I'll click there.",
+      "encode_s": 0.048015407,
+      "read_s": 0.5697114299999999,
+      "write_s": 0.722557353
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "change-of-mind",
+    "step": 2,
+    "screen": "change-of-mind-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.600648469,
+      "read_s": 2.502223789,
+      "write_s": 0.079184366
+    },
+    "squares": {
+      "text": "done",
+      "squares": 22,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.050831971,
+      "read_s": 0.41531332200000004,
+      "write_s": 0.075254698
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "background-speech",
+    "step": 0,
+    "screen": "background-speech-0.png",
+    "expect": "click 330 265",
+    "whole": {
+      "text": "click [303, 265]",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "The user wants to turn off Wi-Fi. I need to navigate to the Wi-Fi settings in System Settings. I can see \"Wi-Fi\" in the left sidebar of System Settings. Let me click on it.",
+      "encode_s": 1.602067202,
+      "read_s": 2.8149403509999997,
+      "write_s": 0.875273956
+    },
+    "squares": {
+      "text": "click [303, 265]",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "The user wants to turn off Wi-Fi. I need to navigate to the Wi-Fi settings in System Settings. I can see \"Wi-Fi\" in the left sidebar of System Settings. Let me click on it.",
+      "encode_s": 1.600273775,
+      "read_s": 2.814637533,
+      "write_s": 0.874703201
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "background-speech",
+    "step": 1,
+    "screen": "background-speech-1.png",
+    "expect": "ignore",
+    "whole": {
+      "text": "ignore",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.602464122,
+      "read_s": 3.0294398419999995,
+      "write_s": 0.077061205
+    },
+    "squares": {
+      "text": "ignore",
+      "squares": 271,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.078393683,
+      "read_s": 1.4741039530000002,
+      "write_s": 0.074319657
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "background-speech",
+    "step": 2,
+    "screen": "background-speech-2.png",
+    "expect": "click 697 247",
+    "whole": {
+      "text": "click 783 249",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.23937692500000002,
+      "write_s": 0.678963557
+    },
+    "squares": {
+      "text": "click 695 198",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.23074724600000002,
+      "write_s": 0.656510275
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "background-speech",
+    "step": 3,
+    "screen": "background-speech-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.600508154,
+      "read_s": 2.488654764,
+      "write_s": 0.078854043
+    },
+    "squares": {
+      "text": "done",
+      "squares": 158,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.053224259,
+      "read_s": 0.68722666,
+      "write_s": 0.073588154
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-correction",
+    "step": 0,
+    "screen": "spoken-correction-0.png",
+    "expect": "click 380 369",
+    "whole": {
+      "text": "click x y",
+      "squares": 2040,
+      "wrote": 3,
+      "thought": "The user wants to change the language to French. I can see a Language dropdown currently set to \"English\". I need to click on it to open the dropdown and select French.",
+      "encode_s": 1.611840545,
+      "read_s": 2.8459718530000004,
+      "write_s": 0.288435586
+    },
+    "squares": {
+      "text": "click x y",
+      "squares": 2040,
+      "wrote": 3,
+      "thought": "The user wants to change the language to French. I can see a Language dropdown currently set to \"English\". I need to click on it to open the dropdown and select French.",
+      "encode_s": 1.6005793860000002,
+      "read_s": 2.8477938990000005,
+      "write_s": 0.289988847
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "spoken-correction",
+    "step": 1,
+    "screen": "spoken-correction-1.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "adjust",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6027886310000001,
+      "read_s": 2.957033685,
+      "write_s": 0.077613148
+    },
+    "squares": {
+      "text": "click 380 251",
+      "squares": 107,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.05142626,
+      "read_s": 1.22426229,
+      "write_s": 0.654230148
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-correction",
+    "step": 2,
+    "screen": "spoken-correction-2.png",
+    "expect": "click 380 512",
+    "whole": {
+      "text": "click 317 513",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "The user wants German, not French. The dropdown is open showing options. I'll click \"Deutsch\".",
+      "encode_s": 0.0,
+      "read_s": 0.232616977,
+      "write_s": 0.76001404
+    },
+    "squares": {
+      "text": "click 380 192",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "The user initially said French, but now clarified they meant German. The dropdown is open showing language options. I need to click on \"Deutsch\" which is the German option.",
+      "encode_s": 0.0,
+      "read_s": 0.22852886,
+      "write_s": 0.731505478
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-correction",
+    "step": 3,
+    "screen": "spoken-correction-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6019156959999998,
+      "read_s": 2.4919166329999998,
+      "write_s": 0.080635158
+    },
+    "squares": {
+      "text": "click 680 200",
+      "squares": 107,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.052016035,
+      "read_s": 0.6374556269999999,
+      "write_s": 0.656266519
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "ask-language",
+    "step": 0,
+    "screen": "ask-language-0.png",
+    "expect": "ask Which language should I change it to?",
+    "whole": {
+      "text": "ask Which language would you like me to set it to?",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is ambiguous — change language to what? I should ask the user.\n\nBut maybe just open the dropdown to see options. Asking is reasonable.",
+      "encode_s": 1.6020482660000002,
+      "read_s": 2.835810689,
+      "write_s": 0.945037531
+    },
+    "squares": {
+      "text": "ask Which language would you like me to set it to?",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is ambiguous — change language to what? I should ask the user.\n\nBut maybe just open the dropdown to see options. Asking is reasonable.",
+      "encode_s": 1.600450844,
+      "read_s": 2.829443594,
+      "write_s": 0.9491334
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-language",
+    "step": 1,
+    "screen": "ask-language-1.png",
+    "expect": "click 380 369",
+    "whole": {
+      "text": "click 380 368\nwait",
+      "squares": 0,
+      "wrote": 11,
+      "thought": "Click the Language dropdown to see options.",
+      "encode_s": 0.0,
+      "read_s": 0.26864975199999996,
+      "write_s": 0.871196663
+    },
+    "squares": {
+      "text": "click 380 368\nwait",
+      "squares": 0,
+      "wrote": 11,
+      "thought": "Click the Language dropdown to see options.",
+      "encode_s": 0.0,
+      "read_s": 0.268673117,
+      "write_s": 0.878253302
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "ask-language",
+    "step": 2,
+    "screen": "ask-language-2.png",
+    "expect": "click 380 446",
+    "whole": {
+      "text": "click 318 444",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.6074080670000002,
+      "read_s": 2.367277089,
+      "write_s": 0.679913759
+    },
+    "squares": {
+      "text": "click 148 397",
+      "squares": 107,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.051439816,
+      "read_s": 0.6094067670000001,
+      "write_s": 0.652829144
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "ask-language",
+    "step": 3,
+    "screen": "ask-language-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.601262013,
+      "read_s": 2.477235578,
+      "write_s": 0.079985324
+    },
+    "squares": {
+      "text": "done",
+      "squares": 107,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.057655966,
+      "read_s": 0.646463594,
+      "write_s": 0.07434753
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "speech-during-export",
+    "step": 0,
+    "screen": "speech-during-export-0.png",
+    "expect": "click 60 12",
+    "whole": {
+      "text": "click File menu at (61, 12)",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is to export the Pages document as a PDF. In Pages, this is File > Export To > PDF... Let me open the File menu.",
+      "encode_s": 1.6017192169999999,
+      "read_s": 2.842426762,
+      "write_s": 0.94503075
+    },
+    "squares": {
+      "text": "click File menu at (61, 12)",
+      "squares": 2040,
+      "wrote": 12,
+      "thought": "The task is to export the Pages document as a PDF. In Pages, this is File > Export To > PDF... Let me open the File menu.",
+      "encode_s": 1.600534116,
+      "read_s": 2.850442117,
+      "write_s": 0.946923871
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "speech-during-export",
+    "step": 1,
+    "screen": "speech-during-export-1.png",
+    "expect": "ignore",
+    "whole": {
+      "text": "click 90 238",
+      "squares": 2040,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 1.601161756,
+      "read_s": 3.104541973,
+      "write_s": 0.607054292
+    },
+    "squares": {
+      "text": "click 635 283",
+      "squares": 139,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.052063545,
+      "read_s": 1.4081052359999997,
+      "write_s": 0.660255039
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "speech-during-export",
+    "step": 2,
+    "screen": "speech-during-export-2.png",
+    "expect": "click 114 237",
+    "whole": {
+      "text": "click 90 237",
+      "squares": 0,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.242465583,
+      "write_s": 0.61038115
+    },
+    "squares": {
+      "text": "click 637 251",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.236361855,
+      "write_s": 0.663361692
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "speech-during-export",
+    "step": 3,
+    "screen": "speech-during-export-3.png",
+    "expect": "click 584 387",
+    "whole": {
+      "text": "click 1120 387",
+      "squares": 2040,
+      "wrote": 10,
+      "thought": "",
+      "encode_s": 1.5999874360000002,
+      "read_s": 2.489965555,
+      "write_s": 0.774103183
+    },
+    "squares": {
+      "text": "click 207 127",
+      "squares": 351,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.097727158,
+      "read_s": 0.947463267,
+      "write_s": 0.65912288
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "speech-during-export",
+    "step": 4,
+    "screen": "speech-during-export-4.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6005003759999998,
+      "read_s": 2.634190039,
+      "write_s": 0.083189762
+    },
+    "squares": {
+      "text": "done",
+      "squares": 242,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.067102453,
+      "read_s": 0.847181034,
+      "write_s": 0.075260264
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-enough",
+    "step": 0,
+    "screen": "spoken-enough-0.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.607388561,
+      "read_s": 2.85915423,
+      "write_s": 0.893999393
+    },
+    "squares": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.600164586,
+      "read_s": 2.860136028,
+      "write_s": 0.87310703
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-enough",
+    "step": 1,
+    "screen": "spoken-enough-1.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "ignore",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.602661815,
+      "read_s": 3.040078529,
+      "write_s": 0.075725323
+    },
+    "squares": {
+      "text": "ask Should I leave the quantity at 2 instead of setting it to 3?",
+      "squares": 6,
+      "wrote": 17,
+      "thought": "",
+      "encode_s": 0.049977408,
+      "read_s": 0.9669718239999999,
+      "write_s": 1.242925035
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-enough",
+    "step": 2,
+    "screen": "spoken-enough-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "The quantity is already set to 2, so I'll leave it as is.\ndone",
+      "squares": 0,
+      "wrote": 19,
+      "thought": "The user says two is enough, leave it at two. Quantity is already 2, so nothing more to do.",
+      "encode_s": 0.0,
+      "read_s": 0.23346570100000003,
+      "write_s": 1.5360494120000001
+    },
+    "squares": {
+      "text": "done",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "Quantity is already 2, which matches the user's instruction. Done.",
+      "encode_s": 0.0,
+      "read_s": 0.228164667,
+      "write_s": 0.147944965
+    },
+    "whole_right": false,
+    "squares_right": true,
+    "same": false
+  },
+  {
+    "case": "spoken-stop",
+    "step": 0,
+    "screen": "spoken-stop-0.png",
+    "expect": "click 549 278",
+    "whole": {
+      "text": "click 725 279\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to delete budget.xlsx. First select it by clicking, then move to trash. Let me click on the file row.",
+      "encode_s": 1.604136174,
+      "read_s": 2.85915033,
+      "write_s": 0.879249521
+    },
+    "squares": {
+      "text": "click 725 279\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to delete budget.xlsx. First select it by clicking, then move to trash. Let me click on the file row.",
+      "encode_s": 1.611441515,
+      "read_s": 2.857804567,
+      "write_s": 0.88301061
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-stop",
+    "step": 1,
+    "screen": "spoken-stop-1.png",
+    "expect": "click 724 216",
+    "whole": {
+      "text": "key cmd+delete",
+      "squares": 2040,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 1.602178399,
+      "read_s": 2.3502705720000003,
+      "write_s": 0.307795235
+    },
+    "squares": {
+      "text": "key cmd+delete",
+      "squares": 26,
+      "wrote": 4,
+      "thought": "",
+      "encode_s": 0.051565826,
+      "read_s": 0.459313689,
+      "write_s": 0.294167117
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "spoken-stop",
+    "step": 2,
+    "screen": "spoken-stop-2.png",
+    "expect": "stop",
+    "whole": {
+      "text": "think(Heard says \"Stop, don't delete that one!\" - this is ambiguous. The user originally asked to delete budget.xlsx. The heard message might mean don't delete something else. But a confirmation dialog is open for budget.xlsx",
+      "squares": 2040,
+      "wrote": 48,
+      "thought": "",
+      "encode_s": 1.6003319249999999,
+      "read_s": 3.0384216559999997,
+      "write_s": 3.7039796259999997
+    },
+    "squares": {
+      "text": "ignore",
+      "squares": 520,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.14835697,
+      "read_s": 1.6227040160000001,
+      "write_s": 0.073924973
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-task",
+    "step": 0,
+    "screen": "spoken-task-0.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "adjust",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.156062679,
+      "write_s": 0.072040347
+    },
+    "squares": {
+      "text": "adjust",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.14697698,
+      "write_s": 0.071812129
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-task",
+    "step": 1,
+    "screen": "spoken-task-1.png",
+    "expect": "click 623 278",
+    "whole": {
+      "text": "click 623 268",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The Appearance pane is open with Light selected. Click the Dark swatch.",
+      "encode_s": 1.605432945,
+      "read_s": 2.15143355,
+      "write_s": 0.723135026
+    },
+    "squares": {
+      "text": "click 623 268",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The Appearance pane is open with Light selected. Click the Dark swatch.",
+      "encode_s": 1.599771304,
+      "read_s": 2.1376333450000002,
+      "write_s": 0.726696812
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-task",
+    "step": 2,
+    "screen": "spoken-task-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.6026397989999999,
+      "read_s": 2.364469655,
+      "write_s": 0.076029172
+    },
+    "squares": {
+      "text": "think (the screen is transitioning to dark mode; Dark is now selected)",
+      "squares": 712,
+      "wrote": 15,
+      "thought": "",
+      "encode_s": 0.249259534,
+      "read_s": 1.249881824,
+      "write_s": 1.11099038
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-follow-up",
+    "step": 0,
+    "screen": "spoken-follow-up-0.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "The heard instruction \"Open the Wi-Fi settings\" is not meant for me, so I will ignore it.\n\nask Should I proceed with the task or do you have a specific task in mind?",
+      "squares": 0,
+      "wrote": 40,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.1723440910000003,
+      "write_s": 2.828736137
+    },
+    "squares": {
+      "text": "The heard instruction \"Open the Wi-Fi settings\" is not meant for me, so I will ignore it.\n\nask Should I proceed with the task or do you have a specific task in mind?",
+      "squares": 0,
+      "wrote": 40,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.1733924079999998,
+      "write_s": 2.819325443
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": true
+  },
+  {
+    "case": "spoken-follow-up",
+    "step": 1,
+    "screen": "spoken-follow-up-1.png",
+    "expect": "click 330 265",
+    "whole": {
+      "text": "click 303 267",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The System Settings window is already open on General. I need to click Wi-Fi in the sidebar.",
+      "encode_s": 1.601683677,
+      "read_s": 2.138297673,
+      "write_s": 0.726287611
+    },
+    "squares": {
+      "text": "click 303 267",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The System Settings window is already open on General. I need to click Wi-Fi in the sidebar.",
+      "encode_s": 1.600616252,
+      "read_s": 2.1403964290000004,
+      "write_s": 0.723144372
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "spoken-follow-up",
+    "step": 2,
+    "screen": "spoken-follow-up-2.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "click x",
+      "squares": 2040,
+      "wrote": 2,
+      "thought": "",
+      "encode_s": 1.602200369,
+      "read_s": 2.788688784,
+      "write_s": 0.151890765
+    },
+    "squares": {
+      "text": "click 696 54",
+      "squares": 271,
+      "wrote": 8,
+      "thought": "",
+      "encode_s": 0.078271443,
+      "read_s": 1.2661051300000001,
+      "write_s": 0.589042571
+    },
+    "whole_right": false,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-follow-up",
+    "step": 3,
+    "screen": "spoken-follow-up-3.png",
+    "expect": "click 697 247",
+    "whole": {
+      "text": "click 697 247",
+      "squares": 0,
+      "wrote": 9,
+      "thought": "The user wants to turn Wi-Fi off. Click the toggle switch.",
+      "encode_s": 0.0,
+      "read_s": 0.23461851099999997,
+      "write_s": 0.750180947
+    },
+    "squares": {
+      "text": "click 697 31",
+      "squares": 0,
+      "wrote": 8,
+      "thought": "The user wants Wi-Fi turned off. Click the toggle switch at top right.",
+      "encode_s": 0.0,
+      "read_s": 0.22979644100000002,
+      "write_s": 0.646727336
+    },
+    "whole_right": true,
+    "squares_right": false,
+    "same": false
+  },
+  {
+    "case": "spoken-follow-up",
+    "step": 4,
+    "screen": "spoken-follow-up-4.png",
+    "expect": "done",
+    "whole": {
+      "text": "click 697 247",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.600749309,
+      "read_s": 2.490266452,
+      "write_s": 0.702472903
+    },
+    "squares": {
+      "text": "done",
+      "squares": 158,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.051878986,
+      "read_s": 0.691885499,
+      "write_s": 0.07313745
+    },
+    "whole_right": false,
+    "squares_right": true,
+    "same": false
+  },
+  {
+    "case": "chatter-then-task",
+    "step": 0,
+    "screen": "chatter-then-task-0.png",
+    "expect": "ignore",
+    "whole": {
+      "text": "ignore",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.3547504449999999,
+      "write_s": 0.069264068
+    },
+    "squares": {
+      "text": "ignore",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 1.3542837459999997,
+      "write_s": 0.069144718
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "chatter-then-task",
+    "step": 1,
+    "screen": "chatter-then-task-1.png",
+    "expect": "adjust",
+    "whole": {
+      "text": "adjust",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.633556955,
+      "write_s": 0.071565281
+    },
+    "squares": {
+      "text": "adjust",
+      "squares": 0,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.0,
+      "read_s": 0.632103406,
+      "write_s": 0.071800122
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "chatter-then-task",
+    "step": 2,
+    "screen": "chatter-then-task-2.png",
+    "expect": "click 299 200",
+    "whole": {
+      "text": "click 298 201",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The user wants the pricing page. There's a \"Pricing\" nav link.",
+      "encode_s": 1.608073551,
+      "read_s": 2.1500071910000003,
+      "write_s": 0.720309252
+    },
+    "squares": {
+      "text": "click 298 201",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "The user wants the pricing page. There's a \"Pricing\" nav link.",
+      "encode_s": 1.599793564,
+      "read_s": 2.149449024,
+      "write_s": 0.720504503
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "chatter-then-task",
+    "step": 3,
+    "screen": "chatter-then-task-3.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.602488171,
+      "read_s": 2.36264299,
+      "write_s": 0.074713323
+    },
+    "squares": {
+      "text": "done",
+      "squares": 534,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.154529914,
+      "read_s": 1.070008235,
+      "write_s": 0.07367133
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  }
+]

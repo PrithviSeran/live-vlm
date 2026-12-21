@@ -1,0 +1,30 @@
+<|im_start|>user
+Delete the file budget.xlsx.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>I'll select the file and move it to the trash.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[549, 278]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[26 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The file is selected. Press cmd+delete to move it to the trash.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[724, 216]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: Stop, don't<|vision_start|>[520 squares]<|vision_end|> delete that one!<|im_end|>
+<|im_start|>assistant
+<think>The user said "Stop, don't delete that one!" — they want me to cancel. There are two dialogs. Cancel both.</think><|im_end|>

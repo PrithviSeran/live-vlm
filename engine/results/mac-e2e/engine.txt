@@ -1,0 +1,1037 @@
+ears from assets/stt loaded in 5 s on metal; words come out 0.5 s after they are said
+stand-in model at 1 x the target speed, waiting on port 7979
+
+ran 2 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 746 ms, 90% 746, 99% 746, longest 746 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 832 ms, 90% 832, 99% 832, longest 832 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 206 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 712, 90% 712, most 712; 471 tokens a second over 1 frames
+  from capture to arriving at the engine: median 21 ms, 90% 21 ms, longest 21 ms
+  waiting for the engine, encoding and reading: median 128 ms, 90% 128 ms, longest 128 ms
+  from capture to having been read, when not held on purpose: median 150 ms, 90% 150 ms, longest 150 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 748 ms, 90% 748, 99% 748, longest 748 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 465 ms, 90% 465, 99% 465, longest 831 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 150, longest 209 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 228 tokens a second over 2 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 19 ms
+  waiting for the engine, encoding and reading: median 35 ms, 90% 35 ms, longest 56 ms
+  from capture to having been read, when not held on purpose: median 42 ms, 90% 42 ms, longest 75 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 747 ms, 90% 747, 99% 747, longest 747 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 390 ms, 90% 390, 99% 390, longest 831 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 209 (128 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 77; 53 tokens a second over 3 frames
+  from capture to arriving at the engine: median 5 ms, 90% 5 ms, longest 7 ms
+  waiting for the engine, encoding and reading: median 8 ms, 90% 8 ms, longest 19 ms
+  from capture to having been read, when not held on purpose: median 13 ms, 90% 13 ms, longest 25 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 744 ms, 90% 744, 99% 744, longest 744 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 827 ms, 90% 827, 99% 827, longest 827 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 209 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 534, 90% 534, most 534; 362 tokens a second over 1 frames
+  from capture to arriving at the engine: median 10 ms, 90% 10 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 100 ms, 90% 100 ms, longest 100 ms
+  from capture to having been read, when not held on purpose: median 110 ms, 90% 110 ms, longest 110 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 1
+from the end of what the user said to the first word or action: median 752 ms, 90% 752, 99% 752, longest 752 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 390 ms, 90% 390, 99% 390, longest 836 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 206 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 6; 7 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 3 ms, 90% 3 ms, longest 3 ms
+  from capture to having been read, when not held on purpose: median 5 ms, 90% 5 ms, longest 6 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 760 ms, 90% 760, 99% 760, longest 760 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 274 ms, 90% 274, 99% 274, longest 841 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 71, longest 209 (113 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 36, 90% 36, most 705; 362 tokens a second over 3 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 9 ms, 90% 9 ms, longest 127 ms
+  from capture to having been read, when not held on purpose: median 12 ms, 90% 12 ms, longest 136 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 868 ms, 90% 868, 99% 868, longest 868 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 475 ms, 90% 475, 99% 475, longest 952 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 52, longest 209 (108 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 48, 90% 48, most 481; 265 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 9 ms
+  waiting for the engine, encoding and reading: median 12 ms, 90% 12 ms, longest 92 ms
+  from capture to having been read, when not held on purpose: median 15 ms, 90% 15 ms, longest 101 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 738 ms, 90% 738, 99% 738, longest 738 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 411 ms, 90% 411, 99% 411, longest 822 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 152, longest 205 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 118 tokens a second over 2 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 5 ms
+  waiting for the engine, encoding and reading: median 24 ms, 90% 24 ms, longest 25 ms
+  from capture to having been read, when not held on purpose: median 29 ms, 90% 29 ms, longest 29 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 746 ms, 90% 746, 99% 746, longest 746 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 498 ms, 90% 498, 99% 498, longest 824 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 57, longest 205 (141 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 520, 90% 520, most 520; 445 tokens a second over 3 frames
+  from capture to arriving at the engine: median 9 ms, 90% 9 ms, longest 9 ms
+  waiting for the engine, encoding and reading: median 100 ms, 90% 100 ms, longest 101 ms
+  from capture to having been read, when not held on purpose: median 108 ms, 90% 108 ms, longest 109 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 749 ms, 90% 749, 99% 749, longest 749 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 833 ms, 90% 833, 99% 833, longest 833 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 149, longest 207 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 151, 90% 151, most 151; 107 tokens a second over 1 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 33 ms, 90% 33 ms, longest 33 ms
+  from capture to having been read, when not held on purpose: median 39 ms, 90% 39 ms, longest 39 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 741 ms, 90% 741, 99% 741, longest 741 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 816 ms, 90% 816, 99% 816, longest 816 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 152, longest 208 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 7, 90% 7, most 7; 5 tokens a second over 1 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 4 ms, 90% 4 ms, longest 4 ms
+  from capture to having been read, when not held on purpose: median 6 ms, 90% 6 ms, longest 6 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 722 ms, 90% 722, 99% 722, longest 722 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 457 ms, 90% 457, 99% 457, longest 807 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 38, longest 205 (139 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 242, 90% 242, most 351; 314 tokens a second over 3 frames
+  from capture to arriving at the engine: median 11 ms, 90% 11 ms, longest 11 ms
+  waiting for the engine, encoding and reading: median 53 ms, 90% 53 ms, longest 66 ms
+  from capture to having been read, when not held on purpose: median 64 ms, 90% 64 ms, longest 76 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 729 ms, 90% 729, 99% 729, longest 729 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 810 ms, 90% 810, 99% 810, longest 810 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 209 (50 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 78, 90% 78, most 78; 57 tokens a second over 1 frames
+  from capture to arriving at the engine: median 5 ms, 90% 5 ms, longest 5 ms
+  waiting for the engine, encoding and reading: median 17 ms, 90% 17 ms, longest 17 ms
+  from capture to having been read, when not held on purpose: median 22 ms, 90% 22 ms, longest 22 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 5. The model kept quiet at 1, spoke at 1, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (5 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (5 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 375 ms, 90% 375, 99% 375, longest 382 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 398 ms, 90% 398, 99% 398, longest 916 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 208 (139 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 77; 51 tokens a second over 3 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 7 ms, 90% 7 ms, longest 18 ms
+  from capture to having been read, when not held on purpose: median 10 ms, 90% 10 ms, longest 22 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 751 ms, 90% 751, 99% 751, longest 751 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 384 ms, 90% 384, 99% 384, longest 831 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 13, longest 209 (138 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 70, 90% 70, most 106; 86 tokens a second over 3 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 16 ms, 90% 16 ms, longest 24 ms
+  from capture to having been read, when not held on purpose: median 18 ms, 90% 18 ms, longest 27 ms
+
+ran 3 s: 5 frames received, 5 read, 0 skipped because a newer one came first, 4 actions
+openings: 5. The model kept quiet at 1, spoke at 0, acted at 4 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (5 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (5 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 752 ms, 90% 752, 99% 752, longest 752 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 388 ms, 90% 397, 99% 397, longest 836 (4 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 209 (177 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 8, 90% 22, most 54; 37 tokens a second over 4 frames
+  from capture to arriving at the engine: median 1 ms, 90% 1 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 4 ms, 90% 6 ms, longest 13 ms
+  from capture to having been read, when not held on purpose: median 7 ms, 90% 7 ms, longest 14 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 389 ms, 90% 389, 99% 389, longest 740 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 391 ms, 90% 391, 99% 391, longest 825 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 146, longest 209 (97 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 22; 16 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 5 ms, 90% 5 ms, longest 7 ms
+  from capture to having been read, when not held on purpose: median 7 ms, 90% 7 ms, longest 10 ms
+
+[   1.70] heard: Did
+
+[   2.18] heard: anyone
+
+[   2.42] heard: feed
+
+[   2.58] heard: the
+
+[   2.82] heard: cat
+
+[   3.11] heard: this
+
+[   3.11] heard: morning?
+
+ran 5 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 384 ms, 90% 384, 99% 384, longest 744 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 826 ms, 90% 826, 99% 826, longest 2650 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 29, longest 209 (104 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 92 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 871 ms
+  waiting for the engine, encoding and reading: median 32 ms, 90% 32 ms, longest 53 ms
+  from capture to having been read, when not held on purpose: median 35 ms, 90% 35 ms, longest 924 ms
+the ears: 5 s of sound, 39 ms of work for each 80 ms
+
+[   2.02] heard: Sorry,
+
+[   2.26] heard: I
+
+[   2.49] heard: meant
+
+[   3.14] heard: German,
+
+[   3.43] heard: not
+
+[   3.71] heard: French.
+
+ran 5 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 5. The model kept quiet at 3, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (5 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (5 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 383 ms, 90% 383, 99% 383, longest 744 (2 times); left unanswered: 1
+from a picture being taken to the action on it: median 828 ms, 90% 828, 99% 828, longest 3257 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 14, longest 209 (110 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 41 tokens a second over 2 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 1183 ms
+  waiting for the engine, encoding and reading: median 22 ms, 90% 22 ms, longest 22 ms
+  from capture to having been read, when not held on purpose: median 26 ms, 90% 26 ms, longest 1206 ms
+    last tenth of the run: median 22 ms, 90% 22 ms, longest 22 ms
+the ears: 5 s of sound, 40 ms of work for each 80 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 4. The model kept quiet at 1, spoke at 1, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 380 ms, 90% 380, 99% 380, longest 383 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 410 ms, 90% 410, 99% 410, longest 931 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 14, longest 208 (108 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 111 tokens a second over 2 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 4 ms
+  waiting for the engine, encoding and reading: median 23 ms, 90% 23 ms, longest 25 ms
+  from capture to having been read, when not held on purpose: median 26 ms, 90% 26 ms, longest 29 ms
+
+[   1.70] heard: I
+
+[   1.93] heard: think
+
+[   2.09] heard: the
+
+[   2.50] heard: meeting
+
+[   2.74] heard: moved
+
+[   2.98] heard: to
+
+[   3.21] heard: three
+
+[   3.68] heard: o'clock.
+
+ran 6 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 387 ms, 90% 387, 99% 387, longest 717 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 797 ms, 90% 797, 99% 797, longest 3255 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 37, longest 209 (148 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 242, 90% 242, most 351; 127 tokens a second over 3 frames
+  from capture to arriving at the engine: median 11 ms, 90% 11 ms, longest 889 ms
+  waiting for the engine, encoding and reading: median 52 ms, 90% 52 ms, longest 69 ms
+  from capture to having been read, when not held on purpose: median 79 ms, 90% 79 ms, longest 918 ms
+    last tenth of the run: median 52 ms, 90% 52 ms, longest 52 ms
+the ears: 6 s of sound, 37 ms of work for each 80 ms
+
+[   1.63] heard: Two
+
+[   1.87] heard: is
+
+[   2.35] heard: enough,
+
+[   2.60] heard: leave
+
+[   2.75] heard: it
+
+[   2.93] heard: at
+
+[   3.20] heard: two.
+
+ran 4 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 744 ms, 90% 744, 99% 744, longest 744 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 820 ms, 90% 820, 99% 820, longest 820 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 205 (59 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 6; 1 tokens a second over 1 frames
+  from capture to arriving at the engine: median 799 ms, 90% 799 ms, longest 799 ms
+  waiting for the engine, encoding and reading: median 3 ms, 90% 3 ms, longest 3 ms
+  from capture to having been read, when not held on purpose: median 801 ms, 90% 801 ms, longest 801 ms
+the ears: 4 s of sound, 38 ms of work for each 80 ms
+
+[   2.54] heard: Stop,
+
+[   3.08] heard: don't
+
+[   3.71] heard: delete that
+
+[   3.71] heard: one.
+
+ran 5 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 4. The model kept quiet at 2, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 1.000, 99% 1.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 743 ms, 90% 743, 99% 743, longest 743 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 397 ms, 90% 397, 99% 397, longest 821 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 53, longest 205 (104 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 520; 115 tokens a second over 2 frames
+  from capture to arriving at the engine: median 1 ms, 90% 1 ms, longest 1293 ms
+  waiting for the engine, encoding and reading: median 7 ms, 90% 7 ms, longest 99 ms
+  from capture to having been read, when not held on purpose: median 8 ms, 90% 8 ms, longest 1392 ms
+the ears: 5 s of sound, 38 ms of work for each 80 ms
+
+[   1.00] heard: Turn
+
+[   1.24] heard: on
+
+[   1.76] heard: dark
+
+[   1.76] heard: mode.
+
+ran 3 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 3. The model kept quiet at 2, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 384 ms, 90% 384, 99% 384, longest 384 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 2142 ms, 90% 2142, 99% 2142, longest 2142 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 206 (58 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 712, 90% 712, most 712; 208 tokens a second over 1 frames
+  from capture to arriving at the engine: median 14 ms, 90% 14 ms, longest 14 ms
+  waiting for the engine, encoding and reading: median 131 ms, 90% 131 ms, longest 131 ms
+  from capture to having been read, when not held on purpose: median 145 ms, 90% 145 ms, longest 145 ms
+the ears: 3 s of sound, 40 ms of work for each 80 ms
+
+[   1.30] heard: Open the
+
+[   1.92] heard: Wi-Fi
+
+[   2.20] heard: settings.
+
+[   4.09] heard: Now
+
+[   4.42] heard: turn
+
+[   4.71] heard: it
+
+[   4.71] heard: off.
+
+ran 6 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 6. The model kept quiet at 4, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (6 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (6 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 380 ms, 90% 380, 99% 380, longest 382 (2 times); left unanswered: 1
+from a picture being taken to the action on it: median 1873 ms, 90% 1873, 99% 1873, longest 2583 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 32, longest 210 (114 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 68 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 879 ms
+  waiting for the engine, encoding and reading: median 35 ms, 90% 35 ms, longest 55 ms
+  from capture to having been read, when not held on purpose: median 38 ms, 90% 38 ms, longest 933 ms
+    last tenth of the run: median 35 ms, 90% 35 ms, longest 35 ms
+the ears: 6 s of sound, 42 ms of work for each 80 ms
+
+[   0.89] heard: Are
+
+[   1.06] heard: we
+
+[   1.30] heard: still
+
+[   1.46] heard: on
+
+[   1.62] heard: for
+
+[   1.86] heard: lunch
+
+[   2.23] heard: tomorrow?
+
+[   4.01] heard: Open
+
+[   4.17] heard: the
+
+[   4.65] heard: pricing
+
+[   4.95] heard: page.
+
+ran 7 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 4. The model kept quiet at 3, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 387 ms, 90% 387, 99% 387, longest 387 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 5330 ms, 90% 5330, 99% 5330, longest 5330 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 210 (69 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 534, 90% 534, most 534; 81 tokens a second over 1 frames
+  from capture to arriving at the engine: median 10 ms, 90% 10 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 101 ms, 90% 101 ms, longest 101 ms
+  from capture to having been read, when not held on purpose: median 111 ms, 90% 111 ms, longest 111 ms
+    last tenth of the run: median 101 ms, 90% 101 ms, longest 101 ms
+the ears: 7 s of sound, 39 ms of work for each 80 ms
+
+[   1.14] heard: Hello,
+
+[   1.94] heard: can you
+
+[   2.31] heard: hear
+
+[   2.31] heard: me?
+
+ran 3 s: 1 frames received, 1 read, 0 skipped because a newer one came first, 0 actions
+openings: 2. The model kept quiet at 1, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 20 ms, 90% 20, 99% 20, longest 20 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 9 ms, 90% 10, 99% 148, longest 206 (20 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+the ears: 4 s of sound, 39 ms of work for each 80 ms
+
+ran 1 s: 1 frames received, 1 read, 0 skipped because a newer one came first, 0 actions
+openings: 1. The model kept quiet at 0, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (1 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 0.000 (1 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 379 ms, 90% 379, 99% 379, longest 379 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 9 ms, 90% 10, 99% 151, longest 207 (22 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 0 actions
+openings: 2. The model kept quiet at 1, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 382 ms, 90% 382, 99% 382, longest 382 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 16, 99% 153, longest 209 (21 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 151, 90% 151, most 151; 135 tokens a second over 1 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 29 ms, 90% 29 ms, longest 29 ms
+  from capture to having been read, when not held on purpose: median 35 ms, 90% 35 ms, longest 35 ms
+
+ran 1 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 0 actions
+openings: 3. The model kept quiet at 3, spoke at 0, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: never happened; left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 9 ms, 90% 10, 99% 152, longest 210 (15 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 10, 90% 10, most 36; 45 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 3 ms, 90% 3 ms, longest 9 ms
+  from capture to having been read, when not held on purpose: median 5 ms, 90% 5 ms, longest 12 ms
+
+[   2.01] heard: Great,
+
+[   2.46] heard: thank
+
+[   2.46] heard: you.
+
+ran 3 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 3. The model kept quiet at 2, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 744 ms, 90% 744, 99% 744, longest 744 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 828 ms, 90% 828, 99% 828, longest 828 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 209 (58 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 712, 90% 712, most 712; 204 tokens a second over 1 frames
+  from capture to arriving at the engine: median 14 ms, 90% 14 ms, longest 14 ms
+  waiting for the engine, encoding and reading: median 130 ms, 90% 130 ms, longest 130 ms
+  from capture to having been read, when not held on purpose: median 144 ms, 90% 144 ms, longest 144 ms
+the ears: 4 s of sound, 38 ms of work for each 80 ms
+
+ran 2 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 751 ms, 90% 751, 99% 751, longest 751 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 831 ms, 90% 831, 99% 831, longest 831 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 149, longest 208 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 712, 90% 712, most 712; 468 tokens a second over 1 frames
+  from capture to arriving at the engine: median 23 ms, 90% 23 ms, longest 23 ms
+  waiting for the engine, encoding and reading: median 133 ms, 90% 133 ms, longest 133 ms
+  from capture to having been read, when not held on purpose: median 155 ms, 90% 155 ms, longest 155 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 746 ms, 90% 746, 99% 746, longest 746 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 452 ms, 90% 452, 99% 452, longest 830 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 209 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 230 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 31 ms, 90% 31 ms, longest 56 ms
+  from capture to having been read, when not held on purpose: median 34 ms, 90% 34 ms, longest 63 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 738 ms, 90% 738, 99% 738, longest 738 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 390 ms, 90% 390, 99% 390, longest 819 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 207 (128 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 77; 53 tokens a second over 3 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 8 ms, 90% 8 ms, longest 17 ms
+  from capture to having been read, when not held on purpose: median 10 ms, 90% 10 ms, longest 20 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 743 ms, 90% 743, 99% 743, longest 743 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 825 ms, 90% 825, 99% 825, longest 825 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 209 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 534, 90% 534, most 534; 362 tokens a second over 1 frames
+  from capture to arriving at the engine: median 9 ms, 90% 9 ms, longest 9 ms
+  waiting for the engine, encoding and reading: median 104 ms, 90% 104 ms, longest 104 ms
+  from capture to having been read, when not held on purpose: median 112 ms, 90% 112 ms, longest 112 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 1
+from the end of what the user said to the first word or action: median 740 ms, 90% 740, 99% 740, longest 740 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 391 ms, 90% 391, 99% 391, longest 824 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 152, longest 208 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 6; 7 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 3 ms, 90% 3 ms, longest 4 ms
+  from capture to having been read, when not held on purpose: median 5 ms, 90% 5 ms, longest 5 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 742 ms, 90% 742, 99% 742, longest 742 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 277 ms, 90% 277, 99% 277, longest 826 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 75, longest 206 (113 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 36, 90% 36, most 705; 364 tokens a second over 3 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 10 ms, 90% 10 ms, longest 131 ms
+  from capture to having been read, when not held on purpose: median 12 ms, 90% 12 ms, longest 141 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 858 ms, 90% 858, 99% 858, longest 858 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 482 ms, 90% 482, 99% 482, longest 942 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 50, longest 207 (108 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 48, 90% 48, most 481; 266 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 11 ms, 90% 11 ms, longest 89 ms
+  from capture to having been read, when not held on purpose: median 13 ms, 90% 13 ms, longest 99 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 749 ms, 90% 749, 99% 749, longest 749 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 411 ms, 90% 411, 99% 411, longest 833 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 205 (96 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 117 tokens a second over 2 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 4 ms
+  waiting for the engine, encoding and reading: median 23 ms, 90% 23 ms, longest 25 ms
+  from capture to having been read, when not held on purpose: median 27 ms, 90% 27 ms, longest 29 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 739 ms, 90% 739, 99% 739, longest 739 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 487 ms, 90% 487, 99% 487, longest 823 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 57, longest 205 (141 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 520, 90% 520, most 520; 451 tokens a second over 3 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 7 ms
+  waiting for the engine, encoding and reading: median 95 ms, 90% 95 ms, longest 100 ms
+  from capture to having been read, when not held on purpose: median 103 ms, 90% 103 ms, longest 106 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 749 ms, 90% 749, 99% 749, longest 749 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 833 ms, 90% 833, 99% 833, longest 833 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 150, longest 207 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 151, 90% 151, most 151; 108 tokens a second over 1 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 4 ms
+  waiting for the engine, encoding and reading: median 30 ms, 90% 30 ms, longest 30 ms
+  from capture to having been read, when not held on purpose: median 34 ms, 90% 34 ms, longest 34 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 743 ms, 90% 743, 99% 743, longest 743 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 819 ms, 90% 819, 99% 819, longest 819 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 206 (51 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 7, 90% 7, most 7; 5 tokens a second over 1 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 4 ms, 90% 4 ms, longest 4 ms
+  from capture to having been read, when not held on purpose: median 6 ms, 90% 6 ms, longest 6 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 719 ms, 90% 719, 99% 719, longest 719 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 466 ms, 90% 466, 99% 466, longest 795 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 41, longest 205 (139 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 242, 90% 242, most 351; 316 tokens a second over 3 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 10 ms
+  waiting for the engine, encoding and reading: median 53 ms, 90% 53 ms, longest 72 ms
+  from capture to having been read, when not held on purpose: median 59 ms, 90% 59 ms, longest 82 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 732 ms, 90% 732, 99% 732, longest 732 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 816 ms, 90% 816, 99% 816, longest 816 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 146, longest 209 (50 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 78, 90% 78, most 78; 57 tokens a second over 1 frames
+  from capture to arriving at the engine: median 5 ms, 90% 5 ms, longest 5 ms
+  waiting for the engine, encoding and reading: median 18 ms, 90% 18 ms, longest 18 ms
+  from capture to having been read, when not held on purpose: median 23 ms, 90% 23 ms, longest 23 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 5. The model kept quiet at 1, spoke at 1, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (5 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (5 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 375 ms, 90% 375, 99% 375, longest 391 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 397 ms, 90% 397, 99% 397, longest 925 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 204 (139 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 77; 51 tokens a second over 3 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 7 ms, 90% 7 ms, longest 17 ms
+  from capture to having been read, when not held on purpose: median 10 ms, 90% 10 ms, longest 20 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 746 ms, 90% 746, 99% 746, longest 746 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 396 ms, 90% 396, 99% 396, longest 831 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 12, longest 209 (138 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 70, 90% 70, most 106; 86 tokens a second over 3 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 16 ms, 90% 16 ms, longest 23 ms
+  from capture to having been read, when not held on purpose: median 18 ms, 90% 18 ms, longest 25 ms
+
+ran 3 s: 5 frames received, 5 read, 0 skipped because a newer one came first, 4 actions
+openings: 5. The model kept quiet at 1, spoke at 0, acted at 4 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (5 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (5 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 749 ms, 90% 749, 99% 749, longest 749 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 387 ms, 90% 396, 99% 396, longest 828 (4 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 10, longest 209 (177 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 8, 90% 22, most 54; 36 tokens a second over 4 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 4 ms, 90% 7 ms, longest 13 ms
+  from capture to having been read, when not held on purpose: median 6 ms, 90% 9 ms, longest 15 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 381 ms, 90% 381, 99% 381, longest 742 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 383 ms, 90% 383, 99% 383, longest 818 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 152, longest 209 (97 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 22; 16 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 3 ms
+  waiting for the engine, encoding and reading: median 5 ms, 90% 5 ms, longest 7 ms
+  from capture to having been read, when not held on purpose: median 7 ms, 90% 7 ms, longest 10 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 416 ms, 90% 416, 99% 416, longest 743 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 450 ms, 90% 450, 99% 450, longest 827 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 205 (98 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 230 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 8 ms
+  waiting for the engine, encoding and reading: median 35 ms, 90% 35 ms, longest 59 ms
+  from capture to having been read, when not held on purpose: median 39 ms, 90% 39 ms, longest 67 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 404 ms, 90% 404, 99% 404, longest 745 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 419 ms, 90% 419, 99% 419, longest 823 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 150, longest 208 (98 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 117 tokens a second over 2 frames
+  from capture to arriving at the engine: median 4 ms, 90% 4 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 23 ms, 90% 23 ms, longest 25 ms
+  from capture to having been read, when not held on purpose: median 29 ms, 90% 29 ms, longest 30 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 4. The model kept quiet at 1, spoke at 1, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 377 ms, 90% 377, 99% 377, longest 390 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 415 ms, 90% 415, 99% 415, longest 931 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 14, longest 207 (108 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 107, 90% 107, most 107; 111 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 24 ms, 90% 24 ms, longest 24 ms
+  from capture to having been read, when not held on purpose: median 27 ms, 90% 27 ms, longest 30 ms
+
+ran 2 s: 4 frames received, 4 read, 0 skipped because a newer one came first, 3 actions
+openings: 4. The model kept quiet at 1, spoke at 0, acted at 3 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (4 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (4 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 407 ms, 90% 407, 99% 407, longest 723 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 473 ms, 90% 473, 99% 473, longest 807 (3 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 38, longest 206 (141 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 242, 90% 242, most 351; 314 tokens a second over 3 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 12 ms
+  waiting for the engine, encoding and reading: median 52 ms, 90% 52 ms, longest 68 ms
+  from capture to having been read, when not held on purpose: median 58 ms, 90% 58 ms, longest 80 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 751 ms, 90% 751, 99% 751, longest 751 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 833 ms, 90% 833, 99% 833, longest 833 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 209 (53 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 6, 90% 6, most 6; 4 tokens a second over 1 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 5 ms, 90% 5 ms, longest 5 ms
+  from capture to having been read, when not held on purpose: median 6 ms, 90% 6 ms, longest 6 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 740 ms, 90% 740, 99% 740, longest 740 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 401 ms, 90% 401, 99% 401, longest 821 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 205 (98 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 26, 90% 26, most 520; 289 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 9 ms
+  waiting for the engine, encoding and reading: median 8 ms, 90% 8 ms, longest 102 ms
+  from capture to having been read, when not held on purpose: median 9 ms, 90% 9 ms, longest 111 ms
+
+ran 2 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 2. The model kept quiet at 1, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 747 ms, 90% 747, 99% 747, longest 747 (1 times); left unanswered: 0
+from a picture being taken to the action on it: median 823 ms, 90% 823, 99% 823, longest 823 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 151, longest 207 (52 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 712, 90% 712, most 712; 468 tokens a second over 1 frames
+  from capture to arriving at the engine: median 15 ms, 90% 15 ms, longest 15 ms
+  waiting for the engine, encoding and reading: median 133 ms, 90% 133 ms, longest 133 ms
+  from capture to having been read, when not held on purpose: median 148 ms, 90% 148 ms, longest 148 ms
+
+ran 2 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 2 actions
+openings: 3. The model kept quiet at 1, spoke at 0, acted at 2 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 417 ms, 90% 417, 99% 417, longest 750 (2 times); left unanswered: 0
+from a picture being taken to the action on it: median 449 ms, 90% 449, 99% 449, longest 834 (2 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 150, longest 209 (99 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 158, 90% 158, most 271; 229 tokens a second over 2 frames
+  from capture to arriving at the engine: median 3 ms, 90% 3 ms, longest 7 ms
+  waiting for the engine, encoding and reading: median 36 ms, 90% 36 ms, longest 57 ms
+  from capture to having been read, when not held on purpose: median 39 ms, 90% 39 ms, longest 64 ms
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 1 actions
+openings: 3. The model kept quiet at 2, spoke at 0, acted at 1 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 379 ms, 90% 379, 99% 379, longest 379 (1 times); left unanswered: 1
+from a picture being taken to the action on it: median 851 ms, 90% 851, 99% 851, longest 851 (1 times)
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 153, longest 206 (57 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 534, 90% 534, most 534; 356 tokens a second over 1 frames
+  from capture to arriving at the engine: median 11 ms, 90% 11 ms, longest 11 ms
+  waiting for the engine, encoding and reading: median 100 ms, 90% 100 ms, longest 100 ms
+  from capture to having been read, when not held on purpose: median 111 ms, 90% 111 ms, longest 111 ms
+
+ran 1 s: 1 frames received, 1 read, 0 skipped because a newer one came first, 0 actions
+openings: 1. The model kept quiet at 0, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (1 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 0.000 (1 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 381 ms, 90% 381, 99% 381, longest 381 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 9 ms, 90% 10, 99% 153, longest 205 (14 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+
+ran 1 s: 1 frames received, 1 read, 0 skipped because a newer one came first, 0 actions
+openings: 1. The model kept quiet at 0, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (1 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 0.000 (1 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 381 ms, 90% 381, 99% 381, longest 381 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 154, longest 206 (22 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+
+ran 1 s: 2 frames received, 2 read, 0 skipped because a newer one came first, 0 actions
+openings: 2. The model kept quiet at 1, spoke at 1, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (2 times)
+  its own chance of ending its turn without a word: median 0.000, 90% 0.000, 99% 0.000, longest 1.000 (2 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: median 381 ms, 90% 381, 99% 381, longest 381 (1 times); left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 19, 99% 153, longest 208 (21 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 151, 90% 151, most 151; 134 tokens a second over 1 frames
+  from capture to arriving at the engine: median 6 ms, 90% 6 ms, longest 6 ms
+  waiting for the engine, encoding and reading: median 34 ms, 90% 34 ms, longest 34 ms
+  from capture to having been read, when not held on purpose: median 40 ms, 90% 40 ms, longest 40 ms
+
+ran 1 s: 3 frames received, 3 read, 0 skipped because a newer one came first, 0 actions
+openings: 3. The model kept quiet at 3, spoke at 0, acted at 0 and only thought at 0; the user cut 0 short
+  it chose to think at 0 of them, median 0 tokens, 90% 0, 99% 0, longest 0 (3 times)
+  its own chance of ending its turn without a word: median 1.000, 90% 1.000, 99% 1.000, longest 1.000 (3 times)
+  calls that could not be read: 0; turns that repeated the turn before: 0
+from the end of what the user said to the first word or action: never happened; left unanswered: 0
+from a picture being taken to the action on it: never happened
+from the user's first word to the model having stopped: never happened
+one piece of work, which is how long anything else can be kept waiting: median 10 ms, 90% 10, 99% 152, longest 206 (15 times)
+the first frame was the whole screen: 2040 squares, about 347 ms to encode and read
+after that, squares given to the model per frame read: median 10, 90% 10, most 36; 45 tokens a second over 2 frames
+  from capture to arriving at the engine: median 2 ms, 90% 2 ms, longest 2 ms
+  waiting for the engine, encoding and reading: median 4 ms, 90% 4 ms, longest 9 ms
+  from capture to having been read, when not held on purpose: median 5 ms, 90% 5 ms, longest 11 ms

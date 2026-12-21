@@ -1,0 +1,21 @@
+<|im_start|>user
+Heard: Are<|vision_start|>[2040 squares]<|vision_end|> we still on for lunch tomorrow?<|im_end|>
+<|im_start|>assistant
+<think>The user's utterance "Are we still on for lunch tomorrow?" is a casual conversation, not a task for me. I should respond naturally.</think><|im_end|>
+<|im_start|>user
+Heard: Open the pricing page.<|im_end|>
+<|im_start|>assistant
+<think>The user wants to open the pricing page. Click the "Pricing" nav link.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[299, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The pricing page has opened. Done.</think><|im_end|>

@@ -1,0 +1,31 @@
+loaded assets/tiny in 0 s: 8 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+                                                 the engine    official, in pieces
+text: final values, distance                         2.7e-2                 2.3e-2
+text: scores for the next token, distance            2.5e-2                 2.0e-2
+text: most likely token at each place        775 of 808 (the official choice led by at most 0.039 where they differ)
+  the official code, in pieces               783 of 808 (the official choice led by at most 0.031 where they differ)
+text: read                                   3453 tokens a second
+
+The largest distance in each layer, at the last places of the text:
+the engine                                   1e-2 1e-2 2e-2 2e-1 3e-2 1e-1 4e-2 1e-1
+  the largest of all                         layers.3.mixer at 2.1e-1
+the official code, in pieces                 7e-3 1e-2 2e-2 1e-1 2e-2 3e-2 3e-2 1e-1
+  the largest of all                         layers.3.mixer at 1.5e-1
+the engine, each layer on official inputs    1e-2 1e-2 1e-2 7e-3 1e-2 9e-3 1e-2 6e-3
+  the largest of all                         layers.6.mlp at 1.4e-2
+A layer that is a mistake stands out in the last line. Rounding shows as the first line growing from layer to
+layer while the last stays small, and as the official code in pieces being about as far off.
+
+writing: tokens                              the first 2 of 48 are the same (at the first difference the official choice led by 0.016)
+writing                                      81.1 tokens a second
+  the engine wrote                           "�utferions�yle Systemay who#� |acerage isthisical proivatesown _alueber unget::�ec In\u{19} /enc                                abQQencunction   imZrom\n\n\n\nstr =>['"
+  the official code wrote                    "�utageddount� &�olor who /nenc\t\tosName�que truero)()ourquThe com k_bcl qu----�V(rit\u{6}ack�� us\u{10}otate Certld�::"
+screen: what the vision encoder makes, distance 5.4e-3
+screen: final values, distance               6.0e-2
+screen: scores for the next token, distance  3.8e-2
+screen: most likely token at each place      2594 of 2855 (the official choice led by at most 0.148 where they differ)
+screen                                       2040 squares in 0.03 s to encode, 0.15 s to read with 815 tokens of text
+
+The pass mark: the engine is about as far from the official code as the official code is from itself in pieces,
+and the tokens agree except where the official choice led by a hair.

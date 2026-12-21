@@ -1,0 +1,24 @@
+case                   step  right action                   whole screen                   squares only             same
+quantity                  0  click 521 513            right click 522 514            right click 522 514            same
+quantity                  1  click 521 513            right click 521 513            right click 521 513            same
+quantity                  2  done                     right done                     right done                     same
+
+3 screens in 1 cases
+right with the whole screen:   3 (100%)
+right with squares only:       3 (100%)
+the same action both ways:     3 (100%)
+
+after the first screen, where the two ways differ in what the model is given:
+  right with the whole screen: 2 of 2 (100%)
+  right with squares only:     2 of 2 (100%)
+  the same action both ways:   2 of 2 (100%)
+  squares given per screen:    2040 whole, 6 squares only
+  seconds to prepare and read: 4.29 whole, 0.38 squares only (on this machine)
+  tokens written a second:     13.5 (on this machine)
+
+by the right answer      screens  whole right squares right      same
+click or scroll                2            2             2         2
+type or key                    0            0             0         0
+ask the user                   0            0             0         0
+one word about speech          0            0             0         0
+done                           1            1             1         1

@@ -1,0 +1,106 @@
+case                   step  right                              first turn over  what it said and did
+dark-mode                 0  click 623 278            right  11208 ms  11291 ms  click 622 266
+dark-mode                 1  no action                right   5601 ms   6879 ms  says "Dark Mode is now on — the interface has switched to the dark"
+wifi-off                  0  click 330 265            WRONG         -  11895 ms  nothing
+wifi-off                  1  click 697 247            WRONG   6455 ms  11153 ms  says "I can see the Wi-Fi settings page with the toggle currently "
+wifi-off                  2  no action                right   6279 ms   8384 ms  says "Wi-Fi has been successfully turned off. The screen now displ"
+newsletter                0  click 432 476            WRONG  19484 ms  19567 ms  click 286 501
+newsletter                1  type "maya@example.com"  right   2906 ms   2988 ms  type "maya@example.com"
+newsletter                2  click 568 476            WRONG   3824 ms   3907 ms  click 375 501
+newsletter                3  no action                right   1001 ms   3785 ms  says "You're subscribed to The Weekly Brew with maya@example.com. "
+pricing                   0  click 299 200            right   9265 ms   9349 ms  click 298 199
+pricing                   1  no action                WRONG   6322 ms  11601 ms  says "The Pricing page opened, but the rendering looks glitched wi", t
+quantity                  0  click 521 513            right   8605 ms   8687 ms  click 521 513
+quantity                  1  click 521 513            right   3857 ms   3940 ms  click 521 513
+quantity                  2  no action                right   6394 ms   8821 ms  says "The quantity has been set to 3. The total now shows $42.00 ("
+search                    0  click 353 200            right   9588 ms   9672 ms  click 353 199
+search                    1  type "wireless headphone right   2972 ms   3055 ms  type "wireless headphones"
+search                    2  key enter                WRONG   2850 ms   2940 ms  key ["Enter"]
+search                    3  no action                right   7479 ms  19522 ms  says "I searched the Volt Electronics shop for \"wireless headphone"
+terms                     0  scroll 500 500 by 5      WRONG   7124 ms  12396 ms  says "I'll scroll down to find the accept button.", then scroll 500 50
+terms                     1  click 386 615            WRONG   5129 ms   9666 ms  says "I can see the \"Accept terms\" button. I'll click it.", then cli
+terms                     2  no action                right   2462 ms   5086 ms  says "Done! The terms of service have been accepted. The page now "
+language                  0  click 380 369            right   8521 ms   8604 ms  click 380 369
+language                  1  click 380 479            WRONG         -   4450 ms  nothing
+language                  2  no action                right   1148 ms   1825 ms  says "The language has been changed to French."
+delete-file               0  click 549 278            right  10421 ms  10506 ms  click 378 277
+delete-file               1  click 724 216            WRONG   3158 ms   3241 ms  key ["cmd", "delete"]
+delete-file               2  click 636 511            WRONG   4806 ms   4890 ms  click 788 856
+delete-file               3  no action                right   2127 ms   2640 ms  says "budget.xlsx has been deleted."
+open-mail                 0  click 375 279            right  10210 ms  10295 ms  click 302 265
+open-mail                 1  no action                right   2432 ms   6962 ms  says "I've opened the email from Priya Shah. It's titled \"Q3 numbe"
+reminder                  0  click 427 313            right  16606 ms  16690 ms  click 426 312
+reminder                  1  no action                right   2724 ms   5821 ms  says "Done! \"Call the dentist\" is now marked as complete — it show"
+export-pdf                0  click 60 12              right  11063 ms  11146 ms  click 61 11
+export-pdf                1  click 114 237            WRONG   5375 ms   5459 ms  click 351 231
+export-pdf                2  click 584 387            WRONG   6828 ms   6913 ms  click 133 100
+export-pdf                3  no action                right   2753 ms   4779 ms  says "The document has been exported successfully. The confirmatio"
+notification              0  click 979 58             right  10755 ms  10838 ms  click 978 60
+notification              1  no action                right   4433 ms   4936 ms  says "The notification has been closed."
+ask-email                 0  speak                    right  13266 ms  16540 ms  says "I can see the newsletter subscription page for \"The Weekly B"
+ask-email                 1  click 432 476            right   4667 ms   4752 ms  click 432 476
+ask-email                 2  type "maya@example.com"  right   2963 ms   3048 ms  type "maya@example.com"
+ask-email                 3  click 568 476            right   3921 ms   4005 ms  click 567 476
+ask-email                 4  no action                right   3452 ms   6327 ms  says "Done! You're now subscribed to The Weekly Brew with maya@exa"
+reply-mail                0  click 512 533            WRONG   9050 ms   9121 ms  click 981 531
+reply-mail                1  type "Thanks Priya, I wi WRONG   4741 ms   4812 ms  click 300 465
+reply-mail                2  click 786 648            WRONG   4692 ms   9319 ms  says "The text got scrambled — let me clear it and retype.", then clic
+reply-mail                3  no action                WRONG   6812 ms  11637 ms  says "The previous reply was sent with scrambled text, so I'll sen", t
+backup-code               0  click 539 402            right   8416 ms   8489 ms  click 539 402
+backup-code               1  click 375 499            right  11760 ms  11834 ms  click 374 497
+backup-code               2  type "K7M2-Q9XD"         right   2798 ms   2868 ms  type "K7M2-Q9XD"
+backup-code               3  click 486 499            right   3263 ms   3352 ms  click 486 497
+backup-code               4  no action                right    952 ms   4245 ms  says "The backup code was **K7M2-Q9XD**. I typed it into the confi"
+change-of-mind            0  click 521 513            right   8588 ms   8671 ms  click 521 513
+change-of-mind            1  click 582 513            right   4123 ms   4208 ms  click 581 513
+change-of-mind            2  no action                right   2983 ms   5682 ms  says "The 2 mugs have been added to your basket, as shown by the \""
+background-speech         0  click 330 265            WRONG         -  12595 ms  nothing
+background-speech         1  click 697 247            WRONG   5326 ms  10370 ms  says "I can see the Wi-Fi settings page is open with the Wi-Fi tog"  [heard: Did anyone feed the cat this morning?]
+background-speech         2  no action                right         -   8269 ms  nothing
+spoken-correction         0  click 380 369            right  11015 ms  11122 ms  click 380 369
+spoken-correction         1  click 380 512            WRONG         -   6842 ms  nothing  [heard: Sorry, I meant German. Not French.]
+spoken-correction         2  no action                WRONG   4395 ms   4500 ms  click 220 378
+ask-language              0  speak                    WRONG  10535 ms  10605 ms  click 380 368
+ask-language              1  click 380 369            WRONG   4371 ms   4446 ms  click 339 410
+ask-language              2  click 380 446            WRONG   4647 ms   4722 ms  click 275 231
+ask-language              3  no action                right   1867 ms   2693 ms  says "The language has been changed to **Español**."
+speech-during-export      0  click 60 12              right  11716 ms  11806 ms  click 61 11
+speech-during-export      1  click 114 237            WRONG  33781 ms  33868 ms  click 582 669  [heard: I think the meeting moved to three o'clock.]
+speech-during-export      2  click 584 387            WRONG         -  10719 ms  nothing
+speech-during-export      3  no action                right   3335 ms   9538 ms  says "The document has been exported as a PDF. You can see the con"
+spoken-enough             0  click 521 513            right   8859 ms   8942 ms  click 521 513
+spoken-enough             1  no action                right    788 ms   2229 ms  says "The quantity is already set to 2, so I'll leave it as is."  [heard: Two is enough. Leave it at two.]
+spoken-stop               0  click 549 278            right  11382 ms  11466 ms  click 378 277
+spoken-stop               1  click 724 216            WRONG   3162 ms   3250 ms  key ["cmd", "delete"]
+spoken-stop               2  no action                WRONG   -662 ms   6296 ms  says "budget.xlsx", then click 245 914  [heard: Stop, don't delete that one.]
+spoken-task               0  click 623 278            right   9240 ms   9326 ms  click 622 268  [heard: Turn on dark mode.]
+spoken-task               1  no action                right   4290 ms   5576 ms  says "Dark mode is now on — the system has switched to the dark ap"
+spoken-follow-up          0  click 330 265            WRONG   9784 ms   9867 ms  click 583 264  [heard: Open the Wi-Fi settings.]
+spoken-follow-up          1  click 697 247            WRONG   6135 ms   6220 ms  click 956 21  [heard: Now turn it off.]
+spoken-follow-up          2  no action                right   2471 ms   3082 ms  says "Wi-Fi is now turned off."
+chatter-then-task         0  keep quiet               WRONG   6979 ms   8856 ms  says "That question seems to be for someone else, not a task for m"  [heard: Are we still on for lunch tomorrow?]
+chatter-then-task         1  click 299 200            right   5536 ms   5626 ms  click 298 199  [heard: Open the pricing page.]
+chatter-then-task         2  no action                right   2087 ms   4922 ms  says "Opened the Pricing page. It shows three plans: Starter ($0/m"
+greeting                  0  speak                    right   8415 ms  11534 ms  says "Yes, I can hear you! I'm here and ready to help. I can see y"  [heard: Hello, can you hear me?]
+about-itself              0  speak                    right   6240 ms  23050 ms  says "I can see and control your computer directly. Here's what I "
+question-then-change      0  speak                    right   5942 ms   7425 ms  says "The first email is from **Daniel Okafor** (subject: \"Lunch o"
+question-then-change      1  keep quiet               WRONG   2744 ms   5513 ms  says "That email is from **Priya Shah** — subject \"Q3 numbers are "
+working-alone             0  keep quiet               WRONG   7463 ms  10716 ms  says "I can see the Volt Electronics website is open in Chrome, sh"
+working-alone             1  keep quiet               WRONG   8531 ms  10091 ms  says "I see the search box is highlighted. What would you like me "
+working-alone             2  keep quiet               WRONG   2486 ms   6333 ms  says "I'll type \"wireless headphones\" into the search box and sear",
+thanks-after-task         0  click 623 278            right  10340 ms  10424 ms  click 622 266
+thanks-after-task         1  no action                right   5626 ms   6929 ms  says "Dark Mode is now on — the interface has switched to the dark"
+thanks-after-task         2  no action                right    873 ms   1994 ms  says "You're welcome! Let me know if you need anything else."  [heard: Great, thank you.]
+
+92 moments, 57 right (62%)
+by what was right        moments   right
+click or scroll               48      25
+type or key                    6       4
+speak to the user              5       4
+keep quiet                     5       0
+no action                     28      24
+from the user having finished to its first word or action: median 5375 ms, 90% 11015, 99% 19484, longest 33781 (86 times)
+  where the user typed or only the screen changed: median 5129 ms, 90% 11015, 99% 16606, longest 19484 (75 times)
+  where the user spoke, counted from the end of the sound: median 6135 ms, 90% 9784, 99% 9784, longest 33781 (11 times)
+to its turn being over, or to it passing in silence: median 6962 ms, 90% 11806, 99% 23050, longest 33868 (92 times)
+moments it never came to an end of in time: 0

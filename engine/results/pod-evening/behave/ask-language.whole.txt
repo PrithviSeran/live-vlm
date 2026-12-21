@@ -1,0 +1,40 @@
+<|im_start|>user
+Change the language.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to change the language. The language dropdown is currently set to "English". I need to click on it to see the options.</think>Which language should I change it to?<|im_end|>
+<|im_start|>user
+Spanish<|im_end|>
+<|im_start|>assistant
+<think>Click the language dropdown to open it.</think><tool_call>
+<function=click>
+<parameter=x>
+380
+</parameter>
+<parameter=y>
+369
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The dropdown is open. Select Español.</think><tool_call>
+<function=click>
+<parameter=x>
+380
+</parameter>
+<parameter=y>
+446
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The language is now set to Español. Done.</think><|im_end|>

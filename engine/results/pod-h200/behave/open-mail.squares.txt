@@ -1,0 +1,10 @@
+<|im_start|>user
+Open the email from Priya Shah.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants me to open the email from Priya Shah. I can see it in the inbox list. I'll click on it.</think>click 375 279<|im_end|>
+<|im_start|>user
+<|vision_start|>[151 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

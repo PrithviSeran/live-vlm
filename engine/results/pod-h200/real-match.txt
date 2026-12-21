@@ -1,0 +1,22 @@
+loaded /workspace/qwen4 in 62 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+                                                 the engine    official, in pieces
+text: final values, distance                         5.7e-1                 4.6e-1
+text: scores for the next token, distance            5.9e-1                 3.8e-1
+text: most likely token at each place        165 of 244 (the official choice led by at most 5.438 where they differ)
+  the official code, in pieces               191 of 244 (the official choice led by at most 5.688 where they differ)
+text: read                                   24 tokens a second
+text: largest distance in each layer         2e-2 4e-1 4e-1 4e-1 3e-1 3e-1 3e-1 3e-1 3e-1 3e-1 3e-1 3e-1 3e-1 3e-1 2e-1 3e-1 3e-1 4e-1 3e-1 4e-1 4e-1 4e-1 4e-1 6e-1 5e-1 5e-1 4e-1 5e-1 6e-1 7e-1 6e-1 5e-1 5e-1 7e-1 6e-1 7e-1 6e-1 6e-1 6e-1 5e-1
+  the largest of all                         layers.33.mlp at 7.2e-1
+writing: tokens                              the first 0 of 48 are the same (at the first difference the official choice led by 2.750)
+writing                                      13.8 tokens a second
+  the engine wrote                           "I'll help you turn on Dark Mode. Let me first take a look at the current screen.\n\nask What operating system are you using? (Windows, macOS, or Linux)<|im_end|>\n<|endoftext|># 1. What is the value"
+  the official code wrote                    "click 500 4<|im_end|><|im_end|>\n<|endoftext|># 1. What is the difference between the two ways of computing the following limit?\n\nWait — I need to pause here. The task is to turn on Dark Mode, but"
+screen: what the vision encoder makes, distance 6.8e-2
+screen: final values, distance               7.7e-1
+screen: scores for the next token, distance  4.5e-1
+screen: most likely token at each place      1731 of 2291 (the official choice led by at most 10.938 where they differ)
+screen                                       2040 squares in 1.60 s to encode, 2.74 s to read with 251 tokens of text
+
+The pass mark: the engine is about as far from the official code as the official code is from itself in pieces,
+and the tokens agree except where the official choice led by a hair.

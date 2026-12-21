@@ -1,0 +1,10 @@
+<|im_start|>user
+Open the Pricing page.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Click the Pricing nav link.</think>click 299 200<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

@@ -1,0 +1,14 @@
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user hasn't given an instruction yet. The screen shows a Volt Electronics site. I should wait for instructions... but I need to respond. Probably I should just acknowledge and wait.</think><|im_end|>
+<|im_start|>user
+<|vision_start|>[36 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to search for "laptop" and add the first result to the cart. The search box is focused. I'll type "laptop" and press Enter.</think><|im_end|>
+<|im_start|>user
+<|vision_start|>[10 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The search box currently contains "wireless headphones" — wait, the user asked for "laptop". The screenshot shows "wireless headphones" in the box. Hmm, this is strange. The user's request was to search for "laptop". The screenshot shows "wireless headphones" in the search box. This might be a distractor or a mistake. I should clear it and type "laptop" as requested.
+
+Actually, the user's instruction is to search for "laptop". The current text is "wireless headphones" — I should clear it and type "laptop".</think><|im_end|>

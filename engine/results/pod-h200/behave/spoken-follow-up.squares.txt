@@ -1,0 +1,18 @@
+<|im_start|>user
+Heard: Open the Wi-Fi settings.<|im_end|>
+<|im_start|>assistant
+<think></think>adjust<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The System Settings window is already open on General. I need to click Wi-Fi in the sidebar.</think>click 330 265<|im_end|>
+<|im_start|>user
+Heard: Now turn<|vision_start|>[271 squares]<|vision_end|> it off.<|im_end|>
+<|im_start|>assistant
+<think></think>adjust<|im_end|>
+<|im_start|>assistant
+<think>The user wants Wi-Fi turned off. Click the toggle switch at top right.</think>click 697 247<|im_end|>
+<|im_start|>user
+<|vision_start|>[158 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

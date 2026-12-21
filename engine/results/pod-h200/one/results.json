@@ -1,0 +1,83 @@
+[
+  {
+    "case": "quantity",
+    "step": 0,
+    "screen": "quantity-0.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.62803977,
+      "read_s": 4.113869242,
+      "write_s": 0.852960237
+    },
+    "squares": {
+      "text": "click 522 514\nwait",
+      "squares": 2040,
+      "wrote": 11,
+      "thought": "I need to increase quantity from 1 to 3. Click the + button twice.",
+      "encode_s": 1.612159473,
+      "read_s": 2.7964445899999997,
+      "write_s": 0.844332133
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "quantity",
+    "step": 1,
+    "screen": "quantity-1.png",
+    "expect": "click 521 513",
+    "whole": {
+      "text": "click 521 513",
+      "squares": 2040,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 1.6210697349999998,
+      "read_s": 2.642124478,
+      "write_s": 0.648850186
+    },
+    "squares": {
+      "text": "click 521 513",
+      "squares": 6,
+      "wrote": 9,
+      "thought": "",
+      "encode_s": 0.055430468,
+      "read_s": 0.334172281,
+      "write_s": 0.628247242
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  },
+  {
+    "case": "quantity",
+    "step": 2,
+    "screen": "quantity-2.png",
+    "expect": "done",
+    "whole": {
+      "text": "done",
+      "squares": 2040,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 1.619763697,
+      "read_s": 2.6952769030000003,
+      "write_s": 0.075230422
+    },
+    "squares": {
+      "text": "done",
+      "squares": 6,
+      "wrote": 1,
+      "thought": "",
+      "encode_s": 0.047218577,
+      "read_s": 0.322299736,
+      "write_s": 0.069735975
+    },
+    "whole_right": true,
+    "squares_right": true,
+    "same": true
+  }
+]

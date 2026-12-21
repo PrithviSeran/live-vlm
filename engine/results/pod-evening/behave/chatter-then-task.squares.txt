@@ -1,0 +1,24 @@
+<|im_start|>user
+Heard: Are<|vision_start|>[2040 squares]<|vision_end|> we still on for lunch tomorrow?<|im_end|>
+<|im_start|>assistant
+<think>The user's audio is cut off ("Are we still on for lunch tomorrow?") — this is directed at a person, not a task for me. I should respond briefly and not perform any operations.</think><|im_end|>
+<|im_start|>user
+Heard: Open the pricing page.<|im_end|>
+<|im_start|>assistant
+<think>The user wants to open the pricing page. Click the "Pricing" nav link.</think><tool_call>
+<function=click>
+<parameter=x>
+299
+</parameter>
+<parameter=y>
+200
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[534 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The screenshot looks like it's rendering weirdly (overlapping text), but the pricing page is open. Done.</think><|im_end|>

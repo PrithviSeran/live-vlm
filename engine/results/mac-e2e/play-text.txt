@@ -1,0 +1,106 @@
+case                   step  right                              first turn over  what it said and did
+dark-mode                 0  click 623 278            right    808 ms    818 ms  click 623 278
+dark-mode                 1  no action                right         -    158 ms  nothing
+wifi-off                  0  click 330 265            right    818 ms    828 ms  click 330 265
+wifi-off                  1  click 697 247            right    449 ms    459 ms  click 697 247
+wifi-off                  2  no action                right         -     53 ms  nothing
+newsletter                0  click 432 476            right    809 ms    819 ms  click 432 476
+newsletter                1  type "maya@example.com"  right    274 ms    284 ms  type "maya@example.com"
+newsletter                2  click 568 476            right    389 ms    399 ms  click 568 476
+newsletter                3  no action                right         -     40 ms  nothing
+pricing                   0  click 299 200            right    814 ms    823 ms  click 299 200
+pricing                   1  no action                right         -    127 ms  nothing
+quantity                  0  click 521 513            right    814 ms    825 ms  click 521 513
+quantity                  1  click 521 513            right    391 ms    400 ms  click 521 513
+quantity                  2  no action                right         -     25 ms  nothing
+search                    0  click 353 200            right    816 ms    825 ms  click 353 200
+search                    1  type "wireless headphone right    276 ms    287 ms  type "wireless headphones"
+search                    2  key enter                right    243 ms    253 ms  key enter
+search                    3  no action                right         -    164 ms  nothing
+terms                     0  scroll 500 500 by 5      right    932 ms    941 ms  scroll 500 500 by 5
+terms                     1  click 386 615            right    477 ms    487 ms  click 386 615
+terms                     2  no action                right         -     33 ms  nothing
+language                  0  click 380 369            right    823 ms    833 ms  click 380 369
+language                  1  click 380 479            right    410 ms    420 ms  click 380 479
+language                  2  no action                right         -     48 ms  nothing
+delete-file               0  click 549 278            right    811 ms    820 ms  click 549 278
+delete-file               1  click 724 216            right    391 ms    401 ms  click 724 216
+delete-file               2  click 636 511            right    483 ms    492 ms  click 636 511
+delete-file               3  no action                right         -    122 ms  nothing
+open-mail                 0  click 375 279            right    822 ms    831 ms  click 375 279
+open-mail                 1  no action                right         -     52 ms  nothing
+reminder                  0  click 427 313            right    807 ms    817 ms  click 427 313
+reminder                  1  no action                right         -     26 ms  nothing
+export-pdf                0  click 60 12              right    784 ms    794 ms  click 60 12
+export-pdf                1  click 114 237            right    420 ms    435 ms  click 114 237
+export-pdf                2  click 584 387            right    461 ms    471 ms  click 584 387
+export-pdf                3  no action                right         -     75 ms  nothing
+notification              0  click 979 58             right    806 ms    816 ms  click 979 58
+notification              1  no action                right         -     39 ms  nothing
+ask-email                 0  speak                    right    446 ms    513 ms  says "Which email address should I use?"
+ask-email                 1  click 432 476            right    392 ms    402 ms  click 432 476
+ask-email                 2  type "maya@example.com"  right    267 ms    278 ms  type "maya@example.com"
+ask-email                 3  click 568 476            right    397 ms    407 ms  click 568 476
+ask-email                 4  no action                right         -     41 ms  nothing
+reply-mail                0  click 512 533            right    820 ms    830 ms  click 512 533
+reply-mail                1  type "Thanks Priya, I wi right    371 ms    380 ms  type "Thanks Priya, I will review the summary tab before Monday."
+reply-mail                2  click 786 648            right    396 ms    404 ms  click 786 648
+reply-mail                3  no action                right         -     45 ms  nothing
+backup-code               0  click 539 402            right    818 ms    829 ms  click 539 402
+backup-code               1  click 375 499            right    396 ms    405 ms  click 375 499
+backup-code               2  type "K7M2-Q9XD"         right    311 ms    321 ms  type "K7M2-Q9XD"
+backup-code               3  click 486 499            right    386 ms    396 ms  click 486 499
+backup-code               4  no action                right         -     35 ms  nothing
+change-of-mind            0  click 521 513            right    807 ms    817 ms  click 521 513
+change-of-mind            1  click 582 513            right    383 ms    393 ms  click 582 513
+change-of-mind            2  no action                right         -     29 ms  nothing
+background-speech         0  click 330 265            right    814 ms    824 ms  click 330 265
+background-speech         1  click 697 247            right    445 ms    455 ms  click 697 247
+background-speech         2  no action                right         -     58 ms  nothing
+spoken-correction         0  click 380 369            right    813 ms    822 ms  click 380 369
+spoken-correction         1  click 380 512            right    418 ms    428 ms  click 380 512
+spoken-correction         2  no action                right         -     47 ms  nothing
+ask-language              0  speak                    right    451 ms    527 ms  says "Which language should I change it to?"
+ask-language              1  click 380 369            right    391 ms    401 ms  click 380 369
+ask-language              2  click 380 446            right    414 ms    424 ms  click 380 446
+ask-language              3  no action                right         -     47 ms  nothing
+speech-during-export      0  click 60 12              right    796 ms    806 ms  click 60 12
+speech-during-export      1  click 114 237            right    423 ms    431 ms  click 114 237
+speech-during-export      2  click 584 387            right    468 ms    478 ms  click 584 387
+speech-during-export      3  no action                right         -     74 ms  nothing
+spoken-enough             0  click 521 513            right    825 ms    833 ms  click 521 513
+spoken-enough             1  no action                right         -     26 ms  nothing
+spoken-stop               0  click 549 278            right    809 ms    819 ms  click 549 278
+spoken-stop               1  click 724 216            right    400 ms    410 ms  click 724 216
+spoken-stop               2  no action                right         -    127 ms  nothing
+spoken-task               0  click 623 278            right    811 ms    821 ms  click 623 278
+spoken-task               1  no action                right         -    161 ms  nothing
+spoken-follow-up          0  click 330 265            right    822 ms    832 ms  click 330 265
+spoken-follow-up          1  click 697 247            right    445 ms    456 ms  click 697 247
+spoken-follow-up          2  no action                right         -     58 ms  nothing
+chatter-then-task         0  keep quiet               right         -    453 ms  nothing
+chatter-then-task         1  click 299 200            right    380 ms    390 ms  click 299 200
+chatter-then-task         2  no action                right         -    126 ms  nothing
+greeting                  0  speak                    right    446 ms    512 ms  says "Yes, I can hear you."
+about-itself              0  speak                    right    453 ms    617 ms  says "I can see your screen, hear you, and use this computer for y"
+question-then-change      0  speak                    right    455 ms    556 ms  says "The first email is from Daniel Okafor."
+question-then-change      1  keep quiet               right         -     56 ms  nothing
+working-alone             0  keep quiet               right         -    455 ms  nothing
+working-alone             1  keep quiet               right         -     31 ms  nothing
+working-alone             2  keep quiet               right         -     26 ms  nothing
+thanks-after-task         0  click 623 278            right    824 ms    834 ms  click 623 278
+thanks-after-task         1  no action                right         -    151 ms  nothing
+thanks-after-task         2  no action                right         -     22 ms  nothing
+
+92 moments, 92 right (100%)
+by what was right        moments   right
+click or scroll               48      48
+type or key                    6       6
+speak to the user              5       5
+keep quiet                     5       5
+no action                     28      28
+from the user having finished to its first word or action: median 453 ms, 90% 820, 99% 825, longest 932 (59 times)
+  where the user typed or only the screen changed: median 453 ms, 90% 820, 99% 825, longest 932 (59 times)
+  where the user spoke, counted from the end of the sound: never happened
+to its turn being over, or to it passing in silence: median 404 ms, 90% 825, 99% 834, longest 941 (92 times)
+moments it never came to an end of in time: 0

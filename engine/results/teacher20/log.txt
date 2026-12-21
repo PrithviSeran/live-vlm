@@ -1,0 +1,28 @@
+--- job 1 of 2: score teacher20, new prompt + clean cutouts, 0 min in
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+WARNING:huggingface_hub.utils._http:Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 22.91it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 22.88it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files:  95%|█████████▌| 20/21 [00:00<00:00, 197.85it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 189.47it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files:   5%|▌         | 18/335 [00:00<00:01, 168.83it/s]Fetching 335 files:  13%|█▎        | 42/335 [00:00<00:01, 207.44it/s]Fetching 335 files:  20%|██        | 67/335 [00:00<00:01, 221.69it/s]Fetching 335 files:  27%|██▋       | 90/335 [00:00<00:01, 223.35it/s]Fetching 335 files:  34%|███▎      | 113/335 [00:00<00:01, 216.67it/s]Fetching 335 files:  41%|████      | 136/335 [00:00<00:00, 219.79it/s]Fetching 335 files:  47%|████▋     | 159/335 [00:00<00:00, 218.53it/s]Fetching 335 files:  54%|█████▍    | 182/335 [00:00<00:00, 220.01it/s]Fetching 335 files:  61%|██████    | 205/335 [00:00<00:00, 222.44it/s]Fetching 335 files:  68%|██████▊   | 229/335 [00:01<00:00, 225.63it/s]Fetching 335 files:  76%|███████▌  | 253/335 [00:01<00:00, 226.53it/s]Fetching 335 files:  82%|████████▏ | 276/335 [00:01<00:00, 227.10it/s]Fetching 335 files:  90%|████████▉ | 300/335 [00:01<00:00, 224.73it/s]Fetching 335 files:  96%|█████████▋| 323/335 [00:01<00:00, 216.34it/s]Fetching 335 files: 100%|██████████| 335/335 [00:01<00:00, 217.55it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2506.48it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 3478.93it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2807.88it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files:  40%|███▉      | 17/43 [00:00<00:00, 153.57it/s]Fetching 43 files:  91%|█████████ | 39/43 [00:00<00:00, 182.70it/s]Fetching 43 files: 100%|██████████| 43/43 [00:01<00:00, 24.30it/s] 
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2523.94it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files: 100%|██████████| 43/43 [00:00<00:00, 3057.23it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2896.14it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 3431.15it/s]
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 2446.91it/s]
+/workspace/engine/reference/.venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+teacher20, new prompt + clean cutouts: 5 of 20 cases, 143 s
+teacher20, new prompt + clean cutouts: 10 of 20 cases, 194 s
+teacher20, new prompt + clean cutouts: 15 of 20 cases, 225 s
+teacher20, new prompt + clean cutouts: 20 of 20 cases, 287 s
+--- job 2 of 2: judge, 7 min in
+teacher20, new prompt + clean cutouts
+  every moment                               19 of 20    95%
+  after the first screen                     19 of 20    95%
+  clicks in the squares given last           19 of 20    95%
+  click or scroll                            19 of 20    95%
+

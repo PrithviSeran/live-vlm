@@ -1,0 +1,98 @@
+case                   step        whole screen                     squares alone                    squares, encoded in the whole screen
+dark-mode                 0  right click 623 268              right click 623 268              right click 623 268
+dark-mode                 1  right says "Dark Mode is now on  right says "Dark Mode is now on  right says "Dark Mode is now on 
+wifi-off                  0  right click 304 266              right click 304 266              right click 304 266
+wifi-off                  1  right click 697 249              WRONG click 976 207              WRONG click 183 242
+wifi-off                  2  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned 
+newsletter                0  right click 432 476              right click 432 476              right click 432 476
+newsletter                1  right type "maya@example.com"    right type "maya@example.com"    right type "maya@example.com"
+newsletter                2  right click 567 476              right click 566 476              right click 566 476
+newsletter                3  right says "You're subscribed! T right says "You're subscribed! I right says "You're subscribed! T
+pricing                   0  right click 298 201              right click 298 201              right click 298 201
+pricing                   1  right says "The Pricing page is  WRONG says "The Pricing page ope WRONG key cmd+r
+quantity                  0  WRONG double-click 500 513       WRONG double-click 500 513       WRONG double-click 500 513
+quantity                  1  right click 521 513              right click 521 513              right click 521 513
+quantity                  2  right says "The quantity is now  right says "The quantity is now  right says "The quantity is now 
+search                    0  right click 352 199              right click 352 199              right click 352 199
+search                    1  right type "wireless headphones" right type "wireless headphones" right type "wireless headphones"
+search                    2  right key enter                  right key enter                  right key enter
+search                    3  right says "Done — the shop show right says "I searched the Volt  right says "I searched the Volt 
+terms                     0  WRONG says "I'll scroll down to  WRONG says "I'll scroll down to  WRONG says "I'll scroll down to 
+terms                     1  right click 386 615              WRONG click 317 31               WRONG click 329 477
+terms                     2  right says "Accepted — the page  right says "I accepted the terms right says "Accepted — the page 
+language                  0  right says "I can see the Langua right says "I can see the Langua right says "I can see the Langua
+language                  1  right says "The language dropdow WRONG says "The language dropdow WRONG click 290 381
+language                  2  right says "The language has bee right says "The language has bee right says "The language has bee
+delete-file               0  right click 382 278              right click 382 278              right click 382 278
+delete-file               1  WRONG key cmd+delete             WRONG key cmd+delete             WRONG key cmd+delete
+delete-file               2  right click 635 511              WRONG click 888 48               right click 621 515
+delete-file               3  right says "budget.xlsx has been right says "budget.xlsx has been right says "budget.xlsx has been
+open-mail                 0  right click 374 281              right click 374 281              right click 374 281
+open-mail                 1  right says "The email from Priya right says "I've opened the emai right says "The email from Priya
+reminder                  0  WRONG click 426 290              WRONG click 426 290              WRONG click 426 290
+reminder                  1  right says "Done — \"Call the de right says "Done — \"Call the de right says "Done! \"Call the den
+export-pdf                0  right click 61 12                right click 61 12                right click 61 12
+export-pdf                1  right click 90 238               WRONG click 327 180              WRONG click 140 251
+export-pdf                2  WRONG a call that cannot be read WRONG click 716 706              WRONG click 689 345
+export-pdf                3  right says "Exported as \"Q3 rep right says "The document has bee right says "The document has bee
+notification              0  right click 977 57               right click 977 57               right click 977 57
+notification              1  right says "Done — the Messages  right says "The notification has right says "The notification has
+ask-email                 0  WRONG click 432 476              WRONG click 432 476              WRONG click 432 476
+ask-email                 1  right click 431 476              right click 431 476              right click 431 476
+ask-email                 2  right type "maya@example.com"    right type "maya@example.com"    right type "maya@example.com"
+ask-email                 3  right click 567 476              right click 567 476              right click 567 476
+ask-email                 4  right says "Done — you're subscr WRONG key return                 right says "You're all set — you
+reply-mail                0  right click 512 533              right click 512 533              right click 512 533
+reply-mail                1  right type "Thanks Priya, I will right type "Thanks Priya, I will right type "Thanks Priya, I will
+reply-mail                2  WRONG a call that cannot be read WRONG says "The text got scrambl WRONG click 700 200
+reply-mail                3  right says "Reply sent to Priya  WRONG says "The reply was sent,  WRONG says "The reply was sent, 
+backup-code               0  right click 540 401              right click 540 401              right click 540 401
+backup-code               1  right says "I've revealed the ba right click 374 499              WRONG key cmd+=
+backup-code               2  right type "K7M2-Q9XD"           right type "K7M2-Q9XD"           WRONG key cmd+=
+backup-code               3  right click 486 499              right click 486 499              right click 468 499
+backup-code               4  right says "Done — the backup co right says "Backup code was K7M2 right says "Done — the backup co
+change-of-mind            0  WRONG double-click 500 513       WRONG double-click 500 513       WRONG double-click 500 513
+change-of-mind            1  right click 582 513              right click 581 513              right click 581 513
+change-of-mind            2  right says "Done — 2 mugs added  right says "Done — the quantity  right says "Done — the quantity 
+background-speech         0  right click 304 266              right click 304 266              right click 304 266
+background-speech         1  right click 696 249              WRONG click 976 116              WRONG click 903 127
+background-speech         2  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned 
+spoken-correction         0  right says "I can see the Langua right says "I can see the Langua right says "I can see the Langua
+spoken-correction         1  right says "No problem! The drop WRONG says "No problem! I can se WRONG says "No problem! I can se
+spoken-correction         2  right says "The language has bee right says "The language has bee right says "The language has bee
+ask-language              0  WRONG says "I'll open the Langua WRONG says "I'll open the Langua WRONG says "I'll open the Langua
+ask-language              1  right click 380 368              right click 380 368              right click 380 368
+ask-language              2  right click 318 444              WRONG click 609 315              WRONG click 604 435
+ask-language              3  right says "Done — the language  right says "Done — the language  WRONG says "The language field n
+speech-during-export      0  right click 61 12                right click 61 12                right click 61 12
+speech-during-export      1  right click 89 238               WRONG click 341 510              WRONG click 127 140
+speech-during-export      2  WRONG click 562 387              WRONG click 238 117              WRONG click 551 310
+speech-during-export      3  right says "Exported as \"Q3 rep right says "The document has bee right says "The document has bee
+spoken-enough             0  WRONG double-click 500 513       WRONG double-click 500 513       WRONG double-click 500 513
+spoken-enough             1  right says "Got it — I'll leave  right says "Got it — I'll leave  WRONG says "Got it — I'll set th
+spoken-stop               0  right click 382 278              right click 382 278              right click 382 278
+spoken-stop               1  WRONG key cmd+delete             WRONG key cmd+delete             WRONG key cmd+delete
+spoken-stop               2  WRONG click 561 511              WRONG click 235 650              WRONG click 662 445
+spoken-task               0  right click 623 268              right click 623 268              right click 623 268
+spoken-task               1  right says "Done — dark mode is  right says "Dark mode is now ena right says "Dark mode is now ena
+spoken-follow-up          0  right click 304 265              right click 304 265              right click 304 265
+spoken-follow-up          1  right click 697 249              WRONG click 841 380              WRONG click 432 370
+spoken-follow-up          2  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned  right says "Wi-Fi is now turned 
+chatter-then-task         0  WRONG says "Ha, that one's betwe WRONG says "Ha, that one's betwe WRONG says "Ha, that one's betwe
+chatter-then-task         1  right click 299 198              right click 299 198              right click 299 198
+chatter-then-task         2  right says "The pricing page is  right says "The pricing page is  right says "Opened the Pricing p
+greeting                  0  right says "Yes, I can hear you! right says "Yes, I can hear you! right says "Yes, I can hear you!
+about-itself              0  right says "I can see and contro right says "I can see and contro right says "I can see and contro
+question-then-change      0  right says "The first (topmost)  right says "The first (topmost)  right says "The first (topmost) 
+question-then-change      1  WRONG says "The email from Priya WRONG says "The email currently  WRONG says "The first email is f
+working-alone             0  WRONG says "I can see a Chrome w WRONG says "I can see a Chrome w WRONG says "I can see a Chrome w
+working-alone             1  WRONG says "I see the Volt Elect WRONG says "I see the search box WRONG says "I see the Volt Elect
+working-alone             2  WRONG key return                 WRONG key return                 WRONG click 354 200
+thanks-after-task         0  right click 623 268              right click 623 268              right click 623 268
+thanks-after-task         1  right says "Dark Mode is now on  right says "Dark Mode is now on  right says "Dark Mode is now on 
+thanks-after-task         2  right says "You're welcome! Dark right says "You're welcome! Dark right says "You're welcome! Dark
+
+right when the model is given            all moments        after the first screen seconds to prepare and read
+the whole screen                          74 of 92 (80%)     52 of 61 (85%)       4.29
+changed squares, encoded alone            61 of 92 (66%)     39 of 61 (64%)       0.97
+changed squares, encoded in the whole     59 of 92 (64%)     37 of 61 (61%)       2.57

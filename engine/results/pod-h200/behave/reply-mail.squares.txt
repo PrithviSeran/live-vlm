@@ -1,0 +1,18 @@
+<|im_start|>user
+Reply to this email with: Thanks Priya, I will review the summary tab before Monday.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The email from Priya Shah is already open. I need to click Reply.</think>click 512 533<|im_end|>
+<|im_start|>user
+<|vision_start|>[70 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>type Thanks Priya, I will review the summary tab before Monday.<|im_end|>
+<|im_start|>user
+<|vision_start|>[13 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>click 786 648<|im_end|>
+<|im_start|>user
+<|vision_start|>[106 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

@@ -1,0 +1,247 @@
+case                   step  right                          whole screen                         squares only                   same
+dark-mode                 0  click 623 278            right click 623 268                  right click 623 268                  same
+dark-mode                 1  no action                right says "Dark Mode is now on — th right says "Dark Mode is now on — th same
+wifi-off                  0  click 330 265            right click 304 266                  right click 304 266                  same
+wifi-off                  1  click 697 247            right click 697 249                  WRONG click 976 207                  DIFFERENT
+wifi-off                  2  no action                right says "Wi-Fi is now turned off  right says "Wi-Fi is now turned off. same
+newsletter                0  click 432 476            right click 432 476                  right click 432 476                  same
+newsletter                1  type "maya@example.com"  right type "maya@example.com"        right type "maya@example.com"        same
+newsletter                2  click 568 476            right click 567 476                  right click 566 476                  same
+newsletter                3  no action                right says "You're subscribed! The p right says "You're subscribed! I ent same
+pricing                   0  click 299 200            right click 298 201                  right click 298 201                  same
+pricing                   1  no action                right says "The Pricing page is open WRONG says "The Pricing page opened, DIFFERENT
+quantity                  0  click 521 513            WRONG double-click 500 513           WRONG double-click 500 513           same
+quantity                  1  click 521 513            right click 521 513                  right click 521 513                  same
+quantity                  2  no action                right says "The quantity is now set  right says "The quantity is now set  same
+search                    0  click 353 200            right click 352 199                  right click 352 199                  same
+search                    1  type "wireless headphone right type "wireless headphones"     right type "wireless headphones"     same
+search                    2  key enter                right key enter                      right key enter                      same
+search                    3  no action                right says "Done — the shop shows 4  right says "I searched the Volt Elec same
+terms                     0  scroll 500 500 by 5      WRONG says "I'll scroll down to find WRONG says "I'll scroll down to find same
+terms                     1  click 386 615            right click 386 615                  WRONG click 317 31                   DIFFERENT
+terms                     2  no action                right says "Accepted — the page now  right says "I accepted the terms of  same
+language                  0  click 380 369            right says "I can see the Language d right says "I can see the Language d same
+language                  1  click 380 479            right says "The language dropdown is WRONG says "The language dropdown is DIFFERENT
+language                  2  no action                right says "The language has been su right says "The language has been su same
+delete-file               0  click 549 278            right click 382 278                  right click 382 278                  same
+delete-file               1  click 724 216            WRONG key cmd+delete                 WRONG key cmd+delete                 same
+delete-file               2  click 636 511            right click 635 511                  WRONG click 888 48                   DIFFERENT
+delete-file               3  no action                right says "budget.xlsx has been del right says "budget.xlsx has been del same
+open-mail                 0  click 375 279            right click 374 281                  right click 374 281                  same
+open-mail                 1  no action                right says "The email from Priya Sha right says "I've opened the email fr same
+reminder                  0  click 427 313            WRONG click 426 290                  WRONG click 426 290                  same
+reminder                  1  no action                right says "Done — \"Call the dentis right says "Done — \"Call the dentis same
+export-pdf                0  click 60 12              right click 61 12                    right click 61 12                    same
+export-pdf                1  click 114 237            right click 90 238                   WRONG click 327 180                  DIFFERENT
+export-pdf                2  click 584 387            WRONG a call that cannot be read     WRONG click 716 706                  DIFFERENT
+export-pdf                3  no action                right says "Exported as \"Q3 report. right says "The document has been ex same
+notification              0  click 979 58             right click 977 57                   right click 977 57                   same
+notification              1  no action                right says "Done — the Messages noti right says "The notification has bee same
+ask-email                 0  speak                    WRONG click 432 476                  WRONG click 432 476                  same
+ask-email                 1  click 432 476            right click 431 476                  right click 431 476                  same
+ask-email                 2  type "maya@example.com"  right type "maya@example.com"        right type "maya@example.com"        same
+ask-email                 3  click 568 476            right click 567 476                  right click 567 476                  same
+ask-email                 4  no action                right says "Done — you're subscribed WRONG key return                     DIFFERENT
+reply-mail                0  click 512 533            right click 512 533                  right click 512 533                  same
+reply-mail                1  type "Thanks Priya, I wi right type "Thanks Priya, I will rev right type "Thanks Priya, I will rev same
+reply-mail                2  click 786 648            WRONG a call that cannot be read     WRONG says "The text got scrambled — DIFFERENT
+reply-mail                3  no action                right says "Reply sent to Priya Shah WRONG says "The reply was sent, but  DIFFERENT
+backup-code               0  click 539 402            right click 540 401                  right click 540 401                  same
+backup-code               1  click 375 499            right says "I've revealed the backup right click 374 499                  same
+backup-code               2  type "K7M2-Q9XD"         right type "K7M2-Q9XD"               right type "K7M2-Q9XD"               same
+backup-code               3  click 486 499            right click 486 499                  right click 486 499                  same
+backup-code               4  no action                right says "Done — the backup code i right says "Backup code was K7M2-Q9X same
+change-of-mind            0  click 521 513            WRONG double-click 500 513           WRONG double-click 500 513           same
+change-of-mind            1  click 582 513            right click 582 513                  right click 581 513                  same
+change-of-mind            2  no action                right says "Done — 2 mugs added to t right says "Done — the quantity is s same
+background-speech         0  click 330 265            right click 304 266                  right click 304 266                  same
+background-speech         1  click 697 247            right click 696 249                  WRONG click 976 116                  DIFFERENT
+background-speech         2  no action                right says "Wi-Fi is now turned off. right says "Wi-Fi is now turned off. same
+spoken-correction         0  click 380 369            right says "I can see the Language d right says "I can see the Language d same
+spoken-correction         1  click 380 512            right says "No problem! The dropdown WRONG says "No problem! I can see th DIFFERENT
+spoken-correction         2  no action                right says "The language has been ch right says "The language has been su same
+ask-language              0  speak                    WRONG says "I'll open the Language d WRONG says "I'll open the Language d same
+ask-language              1  click 380 369            right click 380 368                  right click 380 368                  same
+ask-language              2  click 380 446            right click 318 444                  WRONG click 609 315                  DIFFERENT
+ask-language              3  no action                right says "Done — the language is n right says "Done — the language is n same
+speech-during-export      0  click 60 12              right click 61 12                    right click 61 12                    same
+speech-during-export      1  click 114 237            right click 89 238                   WRONG click 341 510                  DIFFERENT
+speech-during-export      2  click 584 387            WRONG click 562 387                  WRONG click 238 117                  DIFFERENT
+speech-during-export      3  no action                right says "Exported as \"Q3 report. right says "The document has been ex same
+spoken-enough             0  click 521 513            WRONG double-click 500 513           WRONG double-click 500 513           same
+spoken-enough             1  no action                right says "Got it — I'll leave the  right says "Got it — I'll leave the  same
+spoken-stop               0  click 549 278            right click 382 278                  right click 382 278                  same
+spoken-stop               1  click 724 216            WRONG key cmd+delete                 WRONG key cmd+delete                 same
+spoken-stop               2  no action                WRONG click 561 511                  WRONG click 235 650                  DIFFERENT
+spoken-task               0  click 623 278            right click 623 268                  right click 623 268                  same
+spoken-task               1  no action                right says "Done — dark mode is now  right says "Dark mode is now enabled same
+spoken-follow-up          0  click 330 265            right click 304 265                  right click 304 265                  same
+spoken-follow-up          1  click 697 247            right click 697 249                  WRONG click 841 380                  DIFFERENT
+spoken-follow-up          2  no action                right says "Wi-Fi is now turned off. right says "Wi-Fi is now turned off. same
+chatter-then-task         0  keep quiet               WRONG says "Ha, that one's between y WRONG says "Ha, that one's between y same
+chatter-then-task         1  click 299 200            right click 299 198                  right click 299 198                  same
+chatter-then-task         2  no action                right says "The pricing page is now  right says "The pricing page is open same
+greeting                  0  speak                    right says "Yes, I can hear you! I'm right says "Yes, I can hear you! I'm same
+about-itself              0  speak                    right says "I can see and control yo right says "I can see and control yo same
+question-then-change      0  speak                    right says "The first (topmost) emai right says "The first (topmost) emai same
+question-then-change      1  keep quiet               WRONG says "The email from Priya Sha WRONG says "The email currently sele same
+working-alone             0  keep quiet               WRONG says "I can see a Chrome windo WRONG says "I can see a Chrome windo same
+working-alone             1  keep quiet               WRONG says "I see the Volt Electroni WRONG says "I see the search box is  same
+working-alone             2  keep quiet               WRONG key return                     WRONG key return                     same
+thanks-after-task         0  click 623 278            right click 623 268                  right click 623 268                  same
+thanks-after-task         1  no action                right says "Dark Mode is now on — th right says "Dark Mode is now on — th same
+thanks-after-task         2  no action                right says "You're welcome! Dark Mod right says "You're welcome! Dark Mod same
+
+92 moments in 31 cases
+right with the whole screen:   74 (80%)
+right with squares only:       61 (66%)
+the same both ways:            75 (82%)
+
+after the first screen, where the two ways differ in what the model is given:
+  right with the whole screen: 52 of 61 (85%)
+  right with squares only:     39 of 61 (64%)
+  the same both ways:          44 of 61 (72%)
+  squares given per screen:    2040 whole, 184 squares only
+  seconds to prepare and read: 4.29 whole, 0.97 squares only (on this machine)
+  tokens written a second:     13.0 (on this machine)
+
+thinking, which is the model's own choice: it thought at 132 of 184 openings; tokens of thought: median 14, mean 24, most 322
+  seconds of thinking before an answer: median 1.08, mean 1.81 (on this machine)
+
+by what was right        moments  whole right squares right      same
+click or scroll               48           38            28        35
+type or key                    6            6             6         6
+speak to the user              5            3             3         5
+keep quiet                     5            0             0         5
+no action                     28           27            24        24
+
+the model's own chance of ending its turn without a word, where its answer begins:
+  where nothing was called for:   median 0.000, lowest 0.000, highest 0.000, over 66 openings
+  where an answer was called for: median 0.000, lowest 0.000, highest 0.000, over 118 openings
+  a line at 0.000 would get 123 of 184 right; a line at 0.5 gets 118
+
+what was written where an answer was wrong:
+wifi-off step 1
+  right:   click 697 247
+  whole:   <tool_call> <function=click> <parameter=coordinate> [697, 249] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [976, 207] </parameter> </function> </tool_call>
+pricing step 1
+  right:   no action
+  whole:   The Pricing page is open, showing three plans: Starter ($0/mo), Team ($12/mo), and Business ($29/mo).
+  squares: The Pricing page opened, but the rendering looks garbled (overlapping text). Let me reload it to get a clean view.<tool_call> <function=click> <parameter=coordinate> [178, 151] </parameter> </function
+quantity step 0
+  right:   click 521 513
+  whole:   <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+terms step 0
+  right:   scroll 500 500 by 5
+  whole:   I'll scroll down to find the accept button.<tool_call> <function=scroll> <parameter=coordinate> [500, 500] </parameter> <parameter=amount> -10 </parameter> </function> </tool_call>
+  squares: I'll scroll down to find the accept button.<tool_call> <function=scroll> <parameter=coordinate> [500, 500] </parameter> <parameter=amount> -10 </parameter> </function> </tool_call>
+terms step 1
+  right:   click 386 615
+  whole:   <tool_call> <function=click> <parameter=coordinate> [386, 615] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [317, 31] </parameter> </function> </tool_call>
+language step 1
+  right:   click 380 479
+  whole:   The language dropdown is open. I can see "Français" in the list — clicking it now.<tool_call> <function=click> <parameter=coordinate> [321, 479] </parameter> </function> </tool_call>
+  squares: The language dropdown is open. I can see "Français" in the list — let me select it.<tool_call> <function=click> <parameter=coordinate> [289, 389] </parameter> </function> </tool_call>
+delete-file step 1
+  right:   click 724 216
+  whole:   <tool_call> <function=key> <parameter=keys> ["cmd", "delete"] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=key> <parameter=keys> ["cmd", "delete"] </parameter> </function> </tool_call>
+delete-file step 2
+  right:   click 636 511
+  whole:   <tool_call> <function=click> <parameter=coordinate> [635, 511] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [888, 48] </parameter> </function> </tool_call>
+reminder step 0
+  right:   click 427 313
+  whole:   <tool_call> <function=click> <parameter=coordinate> [426, 290] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [426, 290] </parameter> </function> </tool_call>
+export-pdf step 1
+  right:   click 114 237
+  whole:   <tool_call> <function=click> <parameter=coordinate> [90, 238] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [327, 180] </parameter> </function> </tool_call>
+export-pdf step 2
+  right:   click 584 387
+  whole:   <tool_call> <function=click> <parameter=coordinate> [1118, 387] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [716, 706] </parameter> </function> </tool_call>
+ask-email step 0
+  right:   speak
+  whole:   <tool_call> <function=click> <parameter=coordinate> [432, 476] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [432, 476] </parameter> </function> </tool_call>
+ask-email step 4
+  right:   no action
+  whole:   Done — you're subscribed. The page confirms a confirmation was sent to maya@example.com, with the next issue arriving Sunday.
+  squares: <tool_call> <function=key> <parameter=keys> ["return"] </parameter> </function> </tool_call>
+reply-mail step 2
+  right:   click 786 648
+  whole:   <tool_call> <function=click> <parameter=coordinate> [1500, 697] </parameter> </function> </tool_call>
+  squares: The text got scrambled — let me clear it and retype.<tool_call> <function=key> <parameter=keys> ["cmd", "a"] </parameter> </function> </tool_call>
+reply-mail step 3
+  right:   no action
+  whole:   Reply sent to Priya Shah: "Thanks Priya, I will review the summary tab before Monday."
+  squares: The reply was sent, but the text came out garbled. Let me send a corrected reply.<tool_call> <function=click> <parameter=coordinate> [212, 291] </parameter> </function> </tool_call>
+change-of-mind step 0
+  right:   click 521 513
+  whole:   <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+background-speech step 1
+  right:   click 697 247
+  whole:   <tool_call> <function=click> <parameter=coordinate> [696, 249] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [976, 116] </parameter> </function> </tool_call>
+spoken-correction step 1
+  right:   click 380 512
+  whole:   No problem! The dropdown is already open — I'll select **Deutsch** (German) instead.<tool_call> <function=click> <parameter=coordinate> [318, 513] </parameter> </function> </tool_call>
+  squares: No problem! I can see the dropdown is open. Let me scroll down to find German (Deutsch) and select it.<tool_call> <function=scroll> <parameter=coordinate> [466, 562] </parameter> <parameter=amount> -3
+ask-language step 0
+  right:   speak
+  whole:   I'll open the Language dropdown to see the available options.<tool_call> <function=click> <parameter=coordinate> [380, 368] </parameter> </function> </tool_call>
+  squares: I'll open the Language dropdown to see the available options.<tool_call> <function=click> <parameter=coordinate> [380, 368] </parameter> </function> </tool_call>
+ask-language step 2
+  right:   click 380 446
+  whole:   <tool_call> <function=click> <parameter=coordinate> [318, 444] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [609, 315] </parameter> </function> </tool_call>
+speech-during-export step 1
+  right:   click 114 237
+  whole:   <tool_call> <function=click> <parameter=coordinate> [89, 238] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [341, 510] </parameter> </function> </tool_call>
+speech-during-export step 2
+  right:   click 584 387
+  whole:   <tool_call> <function=click> <parameter=coordinate> [562, 387] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [238, 117] </parameter> </function> </tool_call>
+spoken-enough step 0
+  right:   click 521 513
+  whole:   <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=double_click> <parameter=coordinate> [500, 513] </parameter> </function> </tool_call>
+spoken-stop step 1
+  right:   click 724 216
+  whole:   <tool_call> <function=key> <parameter=keys> ["cmd", "delete"] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=key> <parameter=keys> ["cmd", "delete"] </parameter> </function> </tool_call>
+spoken-stop step 2
+  right:   no action
+  whole:   <tool_call> <function=click> <parameter=coordinate> [561, 511] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [235, 650] </parameter> </function> </tool_call>
+spoken-follow-up step 1
+  right:   click 697 247
+  whole:   <tool_call> <function=click> <parameter=coordinate> [697, 249] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=click> <parameter=coordinate> [841, 380] </parameter> </function> </tool_call>
+chatter-then-task step 0
+  right:   keep quiet
+  whole:   Ha, that one's between you and your lunch buddy — I'm just the one watching the screen. 😄  I'm here on the Trackly overview page if you want me to do anything with it (click through Pricing/Docs/Blog,
+  squares: Ha, that one's between you and your lunch buddy — I'm just the one watching the screen. 😄  I'm here on the Trackly overview page if you want me to do anything with it (click through Pricing/Docs/Blog,
+question-then-change step 1
+  right:   keep quiet
+  whole:   The email from Priya Shah is now open. Let me know what you'd like to do with it.
+  squares: The email currently selected is from Priya Shah, with the subject "Q3 numbers are in."
+working-alone step 0
+  right:   keep quiet
+  whole:   I can see a Chrome window open to **volt.example** — the Volt Electronics storefront, showing a "Shop by category" grid (Laptops, Phones, Audio, Cameras, Gaming, Smart home) with a search bar, Account
+  squares: I can see a Chrome window open to **volt.example** — the Volt Electronics storefront, showing a "Shop by category" grid (Laptops, Phones, Audio, Cameras, Gaming, Smart home) with a search bar, Account
+working-alone step 1
+  right:   keep quiet
+  whole:   I see the Volt Electronics site open with the search box focused. What would you like me to do — search for a product, browse a category, or something else?
+  squares: I see the search box is focused on the Volt Electronics page. What would you like me to search for?
+working-alone step 2
+  right:   keep quiet
+  whole:   <tool_call> <function=key> <parameter=keys> ["return"] </parameter> </function> </tool_call>
+  squares: <tool_call> <function=key> <parameter=keys> ["return"] </parameter> </function> </tool_call>

@@ -1,0 +1,20 @@
+<|im_start|>user
+Open the email from Priya Shah.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The email from Priya Shah is in the list. I'll click on it to open it.</think><tool_call>
+<function=click>
+<parameter=x>
+375
+</parameter>
+<parameter=y>
+279
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The email is open. The task is complete.</think><|im_end|>

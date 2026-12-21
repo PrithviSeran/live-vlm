@@ -1,0 +1,10 @@
+<|im_start|>user
+Mark the reminder "Call the dentist" as done.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The reminder list is visible. Click the checkbox circle next to "Call the dentist" at approximately (818, 313).</think>click 427 313<|im_end|>
+<|im_start|>user
+<|vision_start|>[7 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>done<|im_end|>

@@ -1,0 +1,10 @@
+how far a changed square's values are from what they are inside the whole picture, as a share of their size
+'itself' is how many of them are still closer to their own square of the whole picture than to any other square of it
+
+ask-email-1.png: 0 of 2040 squares changed
+ask-email-2.png: 26 of 2040 squares changed
+  the encoder is given          squares   median      90%    worst    itself  seconds
+  the changed squares alone          26    0.869    0.984    1.493       12%      3.3
+  the whole picture                2040    0.000    0.000    0.000      100%    155.7
+  for scale, two different changed squares inside the whole picture: median 1.037, 90% 2.723
+

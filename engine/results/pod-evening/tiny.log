@@ -1,0 +1,81 @@
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.78s
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.56s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 93.06s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.88s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.35s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.99s
+results/tiny-inputs.safetensors: a prompt of 808 tokens, and one with a 1920 x 1088 screen as 2040 image tokens, 2855 in all
+Loading weights:   0%|          | 0/240 [00:00<?, ?it/s]Loading weights: 100%|██████████| 240/240 [00:00<00:00, 7055.53it/s]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+WARNING:huggingface_hub.utils._http:Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 22.50it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 22.47it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files:  90%|█████████ | 19/21 [00:00<00:00, 184.02it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 199.29it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files:   6%|▌         | 19/335 [00:00<00:01, 181.37it/s]Fetching 335 files:  13%|█▎        | 42/335 [00:00<00:01, 209.27it/s]Fetching 335 files:  20%|█▉        | 66/335 [00:00<00:01, 218.58it/s]Fetching 335 files:  27%|██▋       | 90/335 [00:00<00:01, 224.57it/s]Fetching 335 files:  34%|███▍      | 114/335 [00:00<00:00, 228.17it/s]Fetching 335 files:  41%|████      | 137/335 [00:00<00:00, 228.26it/s]Fetching 335 files:  48%|████▊     | 161/335 [00:00<00:00, 231.00it/s]Fetching 335 files:  55%|█████▌    | 185/335 [00:00<00:00, 228.38it/s]Fetching 335 files:  62%|██████▏   | 209/335 [00:00<00:00, 231.13it/s]Fetching 335 files:  70%|██████▉   | 233/335 [00:01<00:00, 231.56it/s]Fetching 335 files:  77%|███████▋  | 257/335 [00:01<00:00, 225.31it/s]Fetching 335 files:  84%|████████▎ | 280/335 [00:01<00:00, 217.51it/s]Fetching 335 files:  91%|█████████ | 304/335 [00:01<00:00, 222.64it/s]Fetching 335 files:  98%|█████████▊| 327/335 [00:01<00:00, 223.35it/s]Fetching 335 files: 100%|██████████| 335/335 [00:01<00:00, 224.50it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2519.82it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 3555.97it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2987.60it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files:  40%|███▉      | 17/43 [00:00<00:00, 161.35it/s]Fetching 43 files:  91%|█████████ | 39/43 [00:00<00:00, 190.29it/s]Fetching 43 files: 100%|██████████| 43/43 [00:01<00:00, 26.09it/s] 
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2434.77it/s]
+Fetching 43 files:   0%|          | 0/43 [00:00<?, ?it/s]Fetching 43 files: 100%|██████████| 43/43 [00:00<00:00, 2891.70it/s]
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2663.45it/s]
+Fetching 335 files:   0%|          | 0/335 [00:00<?, ?it/s]Fetching 335 files: 100%|██████████| 335/335 [00:00<00:00, 3446.87it/s]
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 2269.80it/s]
+/workspace/engine/reference/.venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+text: 808 tokens; in pieces the official code picks the same next token at 783 of 808 places
+wrote 48 tokens; smallest lead 0.000
+screen: 2040 image tokens in a prompt of 2855
+saved results/tiny-gold.safetensors
+loaded assets/tiny in 0 s: 8 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+                                                 the engine    official, in pieces
+text: final values, distance                         2.7e-2                 2.3e-2
+text: scores for the next token, distance            2.5e-2                 2.0e-2
+text: most likely token at each place        775 of 808 (the official choice led by at most 0.039 where they differ)
+  the official code, in pieces               783 of 808 (the official choice led by at most 0.031 where they differ)
+text: read                                   3453 tokens a second
+
+The largest distance in each layer, at the last places of the text:
+the engine                                   1e-2 1e-2 2e-2 2e-1 3e-2 1e-1 4e-2 1e-1
+  the largest of all                         layers.3.mixer at 2.1e-1
+the official code, in pieces                 7e-3 1e-2 2e-2 1e-1 2e-2 3e-2 3e-2 1e-1
+  the largest of all                         layers.3.mixer at 1.5e-1
+the engine, each layer on official inputs    1e-2 1e-2 1e-2 7e-3 1e-2 9e-3 1e-2 6e-3
+  the largest of all                         layers.6.mlp at 1.4e-2
+A layer that is a mistake stands out in the last line. Rounding shows as the first line growing from layer to
+layer while the last stays small, and as the official code in pieces being about as far off.
+
+writing: tokens                              the first 2 of 48 are the same (at the first difference the official choice led by 0.016)
+writing                                      81.1 tokens a second
+  the engine wrote                           "�utferions�yle Systemay who#� |acerage isthisical proivatesown _alueber unget::�ec In\u{19} /enc                                abQQencunction   imZrom\n\n\n\nstr =>['"
+  the official code wrote                    "�utageddount� &�olor who /nenc\t\tosName�que truero)()ourquThe com k_bcl qu----�V(rit\u{6}ack�� us\u{10}otate Certld�::"
+screen: what the vision encoder makes, distance 5.4e-3
+screen: final values, distance               6.0e-2
+screen: scores for the next token, distance  3.8e-2
+screen: most likely token at each place      2594 of 2855 (the official choice led by at most 0.148 where they differ)
+screen                                       2040 squares in 0.03 s to encode, 0.15 s to read with 815 tokens of text
+
+The pass mark: the engine is about as far from the official code as the official code is from itself in pieces,
+and the tokens agree except where the official choice led by a hair.
+loaded in 17.8 s on cuda; words come out 0.5 s after they are said
+  1.12 s  Open
+  1.28 s  the
+  1.84 s  settings
+  2.00 s  and
+  2.24 s  turn
+  2.48 s  on
+  2.72 s  dark
+  2.80 s  mode.
+  2.80 s  (pause)
+  4.00 s  Wait,
+  4.40 s  stop,
+  5.04 s  don't send
+  5.20 s  that.
+  5.20 s  (pause)
+4.7 s of speech and 3 s of quiet: 9 ms of work for each 80 ms of sound on average, 61 ms at worst

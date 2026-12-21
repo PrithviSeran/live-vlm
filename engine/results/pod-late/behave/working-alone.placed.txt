@@ -1,0 +1,20 @@
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Let me look at the screen. There's a Chrome window open with volt.example site showing "Shop by category". The user hasn't given a task yet... Actually the conversation starts with just the screenshot. I need to figure out what to do. There's no instruction. Hmm, the prompt is just the image. Perhaps I should describe the screen and ask what to do.
+
+I'll respond briefly asking what they'd like to do.</think><|im_end|>
+<|im_start|>user
+<|vision_start|>[36 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user gave no instruction, just screenshots. The second screenshot shows the search box focused. Perhaps they want me to search something? Ambiguous. I should ask what they want.
+
+But maybe the intent: they zoomed into the search field, implying they want me to type a search. Without a query, I should ask.
+
+I'll ask what they'd like to search for.</think><|im_end|>
+<|im_start|>user
+<|vision_start|>[10 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user typed "wireless headphones" into the search box. They want me to search. Let me click the search field and type, then press Enter.
+
+The search box is at approximately (637, 200) in the full screen.</think><|im_end|>

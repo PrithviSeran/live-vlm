@@ -1,0 +1,22 @@
+loaded assets/tiny in 0 s: 8 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+                                                 the engine    official, in pieces
+text: final values, distance                         2.8e-2                 2.3e-2
+text: scores for the next token, distance            3.3e-2                 3.6e-2
+text: most likely token at each place        223 of 244 (the official choice led by at most 0.078 where they differ)
+  the official code, in pieces               226 of 244 (the official choice led by at most 0.078 where they differ)
+text: read                                   858 tokens a second
+text: largest distance in each layer         1e-2 3e-2 3e-2 2e-1 5e-2 6e-2 1e-1 2e-1
+  the largest of all                         layers.7.mixer at 2.0e-1
+writing: tokens                              the first 25 of 48 are the same (at the first difference the official choice led by 0.008)
+writing                                      74.1 tokens a second
+  the engine wrote                           " tern� a�----use Inata� des overressical get8nder�)P�k�� fileirQTh        pro ( to kudieldponse(\"fig Regetorkarg�ays idindow\u{7f} #"
+  the official code wrote                    " tern� a�----use Inata� des overressical get8nder�)P�k�� file         itionccip Sitionroup thisdata E Iigite                        sa�pr(�oneres werepe"
+screen: what the vision encoder makes, distance 5.4e-3
+screen: final values, distance               6.6e-2
+screen: scores for the next token, distance  3.5e-2
+screen: most likely token at each place      2033 of 2291 (the official choice led by at most 0.125 where they differ)
+screen                                       2040 squares in 0.02 s to encode, 0.11 s to read with 251 tokens of text
+
+The pass mark: the engine is about as far from the official code as the official code is from itself in pieces,
+and the tokens agree except where the official choice led by a hair.

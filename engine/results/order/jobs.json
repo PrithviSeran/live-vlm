@@ -1,0 +1,9 @@
+[{"what": "check", "samples": "results/order/cases.json", "screens": "assets/cases", "values": "results/order/cases.values.safetensors"},
+ {"what": "score", "samples": "results/order/cases.json", "screens": "assets/cases", "every": 5, "way": "squares", "rows": true, "name": "squares in rows", "out": "results/order/rows.json"},
+ {"what": "judge", "samples": "results/order/cases.json", "answers": "results/order/rows.json", "out": "results/order/rows.judged.json"},
+ {"what": "score", "samples": "results/order/cases.json", "screens": "assets/cases", "every": 5, "way": "squares", "name": "squares as the engine gives them", "out": "results/order/engine.json"},
+ {"what": "judge", "samples": "results/order/cases.json", "answers": "results/order/engine.json", "out": "results/order/engine.judged.json"},
+ {"what": "score", "samples": "results/order/cases.json", "screens": "assets/cases", "every": 5, "way": "whole", "name": "whole screens", "out": "results/order/whole.json"},
+ {"what": "judge", "samples": "results/order/cases.json", "answers": "results/order/whole.json", "out": "results/order/whole.judged.json"},
+ {"what": "score", "samples": "results/order/cases.json", "screens": "assets/cases", "every": 5, "way": "squares", "rows": true, "placed": true, "name": "squares in rows, encoded in the whole screen", "out": "results/order/rows-placed.json"},
+ {"what": "judge", "samples": "results/order/cases.json", "answers": "results/order/rows-placed.json", "out": "results/order/rows-placed.judged.json"}]

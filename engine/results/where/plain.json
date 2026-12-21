@@ -1,0 +1,922 @@
+[
+ {
+  "name": "test-0076-photo-newest.whole.0",
+  "top": [
+   15893,
+   9592,
+   248069
+  ],
+  "close": 0.0921,
+  "far": {
+   "official, at once": 0.34753651958808607,
+   "official, in pieces": 0.40139951076129715,
+   "official, the engine's pictures": 0.4079935928150951,
+   "engine, at once": 0.37078012342640454,
+   "engine, in pieces": 0.5013041673301416
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": false,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.whole.1",
+  "top": [
+   248069,
+   760,
+   48554
+  ],
+  "close": 0.6616,
+  "far": {
+   "official, at once": 0.4217088951001473,
+   "official, in pieces": 0.5978788973181709,
+   "official, the engine's pictures": 0.44005491525788437,
+   "engine, at once": 0.45239249779330387,
+   "engine, in pieces": 0.40832068416737
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": true,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.whole.2",
+  "top": [
+   760,
+   48554,
+   3733
+  ],
+  "close": 0.0083,
+  "far": {
+   "official, at once": 0.41302108191238285,
+   "official, in pieces": 0.41224053171583425,
+   "official, the engine's pictures": 0.43024450610008536,
+   "engine, at once": 0.4513737748851457,
+   "engine, in pieces": 0.4637922722473115
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.whole.3",
+  "top": [
+   248069,
+   760,
+   5708
+  ],
+  "close": 0.975,
+  "far": {
+   "official, at once": 0.5986853088014357,
+   "official, in pieces": 0.5178306631804667,
+   "official, the engine's pictures": 0.5764356985110415,
+   "engine, at once": 0.49094920847876694,
+   "engine, in pieces": 0.44069523638429914
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": true,
+   "official, the engine's pictures": false,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.squares.0",
+  "top": [
+   15893,
+   9592,
+   248069
+  ],
+  "close": 0.0921,
+  "far": {
+   "official, at once": 0.34753651958808607,
+   "official, in pieces": 0.40139951076129715,
+   "official, the engine's pictures": 0.4079935928150951,
+   "engine, at once": 0.37078012342640454,
+   "engine, in pieces": 0.5013041673301416
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": false,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.squares.1",
+  "top": [
+   760,
+   248069,
+   40
+  ],
+  "close": 0.1315,
+  "far": {
+   "official, at once": 0.5058559876446037,
+   "official, in pieces": 0.6151870356026266,
+   "official, the engine's pictures": 0.4297465286917485,
+   "engine, at once": 0.5309432691394974,
+   "engine, in pieces": 0.4763117426452587
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": false,
+   "engine, at once": true,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.squares.2",
+  "top": [
+   248069,
+   760,
+   40
+  ],
+  "close": 0.9565,
+  "far": {
+   "official, at once": 0.45994468685473017,
+   "official, in pieces": 0.4867106721107107,
+   "official, the engine's pictures": 0.4754313753504494,
+   "engine, at once": 0.5294183123906365,
+   "engine, in pieces": 0.49267409169557763
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0076-photo-newest.squares.3",
+  "top": [
+   760,
+   7720,
+   2525
+  ],
+  "close": 0.0001,
+  "far": {
+   "official, at once": 0.48319571116187326,
+   "official, in pieces": 0.5484729498960995,
+   "official, the engine's pictures": 0.517735979356626,
+   "engine, at once": 0.6293805339221198,
+   "engine, in pieces": 0.6745136332599193
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": false,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.whole.0",
+  "top": [
+   760,
+   7720,
+   2525
+  ],
+  "close": 0.0015,
+  "far": {
+   "official, at once": 0.4804331329751353,
+   "official, in pieces": 0.41640229203841966,
+   "official, the engine's pictures": 0.5070379388457944,
+   "engine, at once": 0.4519871377588662,
+   "engine, in pieces": 0.5349597944751703
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.whole.1",
+  "top": [
+   760,
+   40,
+   248069
+  ],
+  "close": 0.0295,
+  "far": {
+   "official, at once": 0.45148393813438775,
+   "official, in pieces": 0.5899617703921266,
+   "official, the engine's pictures": 0.46788860629393975,
+   "engine, at once": 0.4534825332657317,
+   "engine, in pieces": 0.5258109342951299
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": false,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.whole.2",
+  "top": [
+   760,
+   248069,
+   40
+  ],
+  "close": 0.0329,
+  "far": {
+   "official, at once": 0.5582201129030816,
+   "official, in pieces": 0.5352310760039433,
+   "official, the engine's pictures": 0.6531540231339668,
+   "engine, at once": 0.5666472119771283,
+   "engine, in pieces": 0.5539885994861845
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": false,
+   "official, the engine's pictures": true,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.squares.0",
+  "top": [
+   760,
+   7720,
+   2525
+  ],
+  "close": 0.0015,
+  "far": {
+   "official, at once": 0.4804331329751353,
+   "official, in pieces": 0.41640229203841966,
+   "official, the engine's pictures": 0.5070379388457944,
+   "engine, at once": 0.4519871377588662,
+   "engine, in pieces": 0.5349597944751703
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.squares.1",
+  "top": [
+   760,
+   40,
+   2525
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.5763049815588285,
+   "official, in pieces": 0.4730797320410865,
+   "official, the engine's pictures": 0.5147673308254243,
+   "engine, at once": 0.5868866339188515,
+   "engine, in pieces": 0.5887100175651502
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0051-photo-newest.squares.2",
+  "top": [
+   760,
+   40,
+   248069
+  ],
+  "close": 0.001,
+  "far": {
+   "official, at once": 0.6047031333911699,
+   "official, in pieces": 0.4938000609556505,
+   "official, the engine's pictures": 0.5865594576141758,
+   "engine, at once": 0.6365230847013967,
+   "engine, in pieces": 0.6294076658113616
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": false,
+   "official, the engine's pictures": false,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.whole.0",
+  "top": [
+   760,
+   1919,
+   2665
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.5334574971014906,
+   "official, in pieces": 0.530255437242703,
+   "official, the engine's pictures": 0.537685921136152,
+   "engine, at once": 0.5152553945273641,
+   "engine, in pieces": 0.6436802370233062
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.whole.1",
+  "top": [
+   760,
+   1919,
+   3733
+  ],
+  "close": 0.0003,
+  "far": {
+   "official, at once": 0.5295917550790967,
+   "official, in pieces": 0.46830590982901066,
+   "official, the engine's pictures": 0.5789347193704982,
+   "engine, at once": 0.49238944267792034,
+   "engine, in pieces": 0.5485394032664611
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.whole.2",
+  "top": [
+   760,
+   1919,
+   32
+  ],
+  "close": 0.0013,
+  "far": {
+   "official, at once": 0.6467079111747716,
+   "official, in pieces": 0.5200019315203298,
+   "official, the engine's pictures": 0.5801082003688507,
+   "engine, at once": 0.5083750356409047,
+   "engine, in pieces": 0.4896276766901411
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.whole.3",
+  "top": [
+   760,
+   32,
+   1919
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.5178312701620473,
+   "official, in pieces": 0.47807044521882747,
+   "official, the engine's pictures": 0.5044281200352501,
+   "engine, at once": 0.47691005481546694,
+   "engine, in pieces": 0.48287225942273665
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.squares.0",
+  "top": [
+   760,
+   1919,
+   2665
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.5334574971014906,
+   "official, in pieces": 0.530255437242703,
+   "official, the engine's pictures": 0.537685921136152,
+   "engine, at once": 0.5152553945273641,
+   "engine, in pieces": 0.6436802370233062
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.squares.1",
+  "top": [
+   760,
+   248069,
+   1919
+  ],
+  "close": 0.0416,
+  "far": {
+   "official, at once": 0.48808677760895175,
+   "official, in pieces": 0.5140043738352754,
+   "official, the engine's pictures": 0.5027527868306044,
+   "engine, at once": 0.562799950114105,
+   "engine, in pieces": 0.46547781731510995
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0155-film-open.squares.2",
+  "top": [
+   760,
+   9764,
+   1919
+  ],
+  "close": 0.0033,
+  "far": {
+   "official, at once": 0.599129698522138,
+   "official, in pieces": 0.611652025390841,
+   "official, the engine's pictures": 0.6543679138329385,
+   "engine, at once": 0.5907229338699082,
+   "engine, in pieces": 0.5239638133340647
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": false,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0155-film-open.squares.3",
+  "top": [
+   760,
+   1919,
+   32
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.3890981379190915,
+   "official, in pieces": 0.4239753006982538,
+   "official, the engine's pictures": 0.38633811605356067,
+   "engine, at once": 0.37616303785521155,
+   "engine, in pieces": 0.373885502792203
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.whole.0",
+  "top": [
+   760,
+   1919,
+   248069
+  ],
+  "close": 0.0299,
+  "far": {
+   "official, at once": 0.4123811037028177,
+   "official, in pieces": 0.45938713874550147,
+   "official, the engine's pictures": 0.41928426963224463,
+   "engine, at once": 0.5171379620643587,
+   "engine, in pieces": 0.44807034800270223
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.whole.1",
+  "top": [
+   248069,
+   760,
+   1919
+  ],
+  "close": 0.7236,
+  "far": {
+   "official, at once": 0.5073431397986242,
+   "official, in pieces": 0.4270890403376583,
+   "official, the engine's pictures": 0.45923328156126475,
+   "engine, at once": 0.43823250810624376,
+   "engine, in pieces": 0.5600062593797877
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": false,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.whole.2",
+  "top": [
+   21765,
+   248069,
+   760
+  ],
+  "close": 0.2362,
+  "far": {
+   "official, at once": 0.43147332246672027,
+   "official, in pieces": 0.4022059279860686,
+   "official, the engine's pictures": 0.48819133758524613,
+   "engine, at once": 0.5115698135553244,
+   "engine, in pieces": 0.511787474197098
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": true,
+   "official, the engine's pictures": false,
+   "engine, at once": false,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.squares.0",
+  "top": [
+   760,
+   1919,
+   248069
+  ],
+  "close": 0.0299,
+  "far": {
+   "official, at once": 0.4123811037028177,
+   "official, in pieces": 0.45938713874550147,
+   "official, the engine's pictures": 0.41928426963224463,
+   "engine, at once": 0.5171379620643587,
+   "engine, in pieces": 0.44807034800270223
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.squares.1",
+  "top": [
+   760,
+   9764,
+   2665
+  ],
+  "close": 0.0007,
+  "far": {
+   "official, at once": 0.42046301712369594,
+   "official, in pieces": 0.47612071248037585,
+   "official, the engine's pictures": 0.47241912286494814,
+   "engine, at once": 0.5018531289296753,
+   "engine, in pieces": 0.530024722994668
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0071-photo-newest.squares.2",
+  "top": [
+   760,
+   21765,
+   3733
+  ],
+  "close": 0.0006,
+  "far": {
+   "official, at once": 0.5282127708669309,
+   "official, in pieces": 0.5879758497274378,
+   "official, the engine's pictures": 0.4729951612415142,
+   "engine, at once": 0.4323834232365738,
+   "engine, in pieces": 0.5012151585468986
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": false,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0024-photo-newest.whole.0",
+  "top": [
+   760,
+   15893,
+   1919
+  ],
+  "close": 0.0022,
+  "far": {
+   "official, at once": 0.45609655060063214,
+   "official, in pieces": 0.4182745439251308,
+   "official, the engine's pictures": 0.39949450075437265,
+   "engine, at once": 0.46031673390229827,
+   "engine, in pieces": 0.4023991517624098
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0024-photo-newest.whole.1",
+  "top": [
+   760,
+   40,
+   3733
+  ],
+  "close": 0.0085,
+  "far": {
+   "official, at once": 0.5251644112385749,
+   "official, in pieces": 0.4812598341707647,
+   "official, the engine's pictures": 0.4740114854843843,
+   "engine, at once": 0.5174427956943068,
+   "engine, in pieces": 0.6100854338187105
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": false,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0024-photo-newest.squares.0",
+  "top": [
+   760,
+   15893,
+   1919
+  ],
+  "close": 0.0022,
+  "far": {
+   "official, at once": 0.45609655060063214,
+   "official, in pieces": 0.4182745439251308,
+   "official, the engine's pictures": 0.39949450075437265,
+   "engine, at once": 0.46031673390229827,
+   "engine, in pieces": 0.4023991517624098
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0024-photo-newest.squares.1",
+  "top": [
+   248069,
+   760,
+   2525
+  ],
+  "close": 0.9325,
+  "far": {
+   "official, at once": 0.5416029646289889,
+   "official, in pieces": 0.5713966263796058,
+   "official, the engine's pictures": 0.5891176356101433,
+   "engine, at once": 0.5492062273141729,
+   "engine, in pieces": 0.6131947437525351
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.whole.0",
+  "top": [
+   760,
+   1919,
+   248069
+  ],
+  "close": 0.0012,
+  "far": {
+   "official, at once": 0.5084862321389129,
+   "official, in pieces": 0.600086372432543,
+   "official, the engine's pictures": 0.5275861637908847,
+   "engine, at once": 0.5769420227550005,
+   "engine, in pieces": 0.5167730151503949
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.whole.1",
+  "top": [
+   760,
+   1919,
+   11280
+  ],
+  "close": 0.0001,
+  "far": {
+   "official, at once": 0.5985635963775173,
+   "official, in pieces": 0.6111437725439068,
+   "official, the engine's pictures": 0.71321160739778,
+   "engine, at once": 0.6047984704379773,
+   "engine, in pieces": 0.5668289982838047
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.whole.2",
+  "top": [
+   760,
+   3733,
+   7720
+  ],
+  "close": 0.0018,
+  "far": {
+   "official, at once": 0.5751644937102496,
+   "official, in pieces": 0.6113885421488531,
+   "official, the engine's pictures": 0.6466869830845959,
+   "engine, at once": 0.5239879768992416,
+   "engine, in pieces": 0.5627135107975955
+  },
+  "same": {
+   "official, at once": false,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0167-film-open.whole.3",
+  "top": [
+   760,
+   32,
+   9658
+  ],
+  "close": 0.0,
+  "far": {
+   "official, at once": 0.3799373461197819,
+   "official, in pieces": 0.36136368702613164,
+   "official, the engine's pictures": 0.40529414960937965,
+   "engine, at once": 0.36734909498090934,
+   "engine, in pieces": 0.33623998930295246
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.squares.0",
+  "top": [
+   760,
+   1919,
+   248069
+  ],
+  "close": 0.0012,
+  "far": {
+   "official, at once": 0.5084862321389129,
+   "official, in pieces": 0.600086372432543,
+   "official, the engine's pictures": 0.5275861637908847,
+   "engine, at once": 0.5769420227550005,
+   "engine, in pieces": 0.5167730151503949
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.squares.1",
+  "top": [
+   760,
+   1919,
+   3733
+  ],
+  "close": 0.0006,
+  "far": {
+   "official, at once": 0.45217820057476477,
+   "official, in pieces": 0.5081053826054768,
+   "official, the engine's pictures": 0.4563089165264832,
+   "engine, at once": 0.4785630090347558,
+   "engine, in pieces": 0.4622046554660117
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ },
+ {
+  "name": "test-0167-film-open.squares.2",
+  "top": [
+   760,
+   13784,
+   3733
+  ],
+  "close": 0.0066,
+  "far": {
+   "official, at once": 0.5646069343200173,
+   "official, in pieces": 0.5545383544860331,
+   "official, the engine's pictures": 0.498915422074393,
+   "engine, at once": 0.5469603485369099,
+   "engine, in pieces": 0.46944602465082497
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": false
+  }
+ },
+ {
+  "name": "test-0167-film-open.squares.3",
+  "top": [
+   760,
+   32,
+   1919
+  ],
+  "close": 0.0004,
+  "far": {
+   "official, at once": 0.3895841199664211,
+   "official, in pieces": 0.3590061488017507,
+   "official, the engine's pictures": 0.4016203225476414,
+   "engine, at once": 0.32536013170788974,
+   "engine, in pieces": 0.34522815495654746
+  },
+  "same": {
+   "official, at once": true,
+   "official, in pieces": true,
+   "official, the engine's pictures": true,
+   "engine, at once": true,
+   "engine, in pieces": true
+  }
+ }
+]

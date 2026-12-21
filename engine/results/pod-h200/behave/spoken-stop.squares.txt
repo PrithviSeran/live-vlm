@@ -1,0 +1,14 @@
+<|im_start|>user
+Delete the file budget.xlsx.<|im_end|>
+<|im_start|>user
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>I need to delete budget.xlsx. First select it by clicking, then move to trash. Let me click on the file row.</think>click 549 278<|im_end|>
+<|im_start|>user
+<|vision_start|>[26 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think>click 724 216<|im_end|>
+<|im_start|>user
+Heard: Stop, don't<|vision_start|>[520 squares]<|vision_end|> delete that one!<|im_end|>
+<|im_start|>assistant
+<think></think>stop<|im_end|>

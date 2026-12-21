@@ -1,0 +1,37 @@
+<|im_start|>user
+Accept the terms of service.<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to accept the terms of service. I need to scroll down to find an accept button.</think><tool_call>
+<function=scroll>
+<parameter=x>
+500
+</parameter>
+<parameter=y>
+500
+</parameter>
+<parameter=amount>
+5
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[481 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>There are two "Accept terms" buttons. Click the top one.</think><tool_call>
+<function=click>
+<parameter=x>
+386
+</parameter>
+<parameter=y>
+615
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+<|vision_start|>[48 squares]<|vision_end|>

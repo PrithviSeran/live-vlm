@@ -1,0 +1,4 @@
+<|im_start|>user
+Heard: Hello,<|vision_start|>[2040 squares]<|vision_end|> can you hear me?<|im_end|>
+<|im_start|>assistant
+<think>The user is asking whether they can hear me. I should respond. The screen shows the System Settings > Appearance settings. There's no task yet. I'll just respond.</think>Yes, I can hear you.<|im_end|>
