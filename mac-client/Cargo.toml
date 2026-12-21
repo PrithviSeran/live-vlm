@@ -1,0 +1,12 @@
+[package]
+name = "mac-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+engine = { path = "../engine" }
+screencapturekit = { version = "12.0.2", features = ["macos_15_0"] }
+
+[profile.release]
+debug = 1

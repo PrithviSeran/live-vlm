@@ -1,0 +1,291 @@
+//! Where the pictures come from: the real screen, or a made-up one for testing.
+
+use anyhow::{Context, Result, bail};
+use engine::patches::UNIT;
+use engine::vision::{Image, fit};
+use screencapturekit::cm::{CMSampleBufferExt, SCFrameStatus};
+use screencapturekit::cv::CVPixelBufferLockFlags;
+use screencapturekit::prelude::*;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+pub trait Source {
+    /// In points, the units mouse positions use.
+    fn size(&self) -> (usize, usize);
+    /// The newest picture not yet taken, with the time it was on screen. Waits a little for one. Every pixel is as it
+    /// was captured: nothing is scaled, and the picture is filled out to a whole number of squares.
+    fn newest(&self, wait: Duration) -> Option<(f64, Image)>;
+}
+
+/// Holds one picture. A newer one replaces it, so nothing queues up.
+#[derive(Default)]
+struct Slot {
+    newest: Mutex<Option<(f64, Image)>>,
+    arrived: Condvar,
+}
+
+impl Slot {
+    fn put(&self, at: f64, image: Image) {
+        *self.newest.lock().unwrap() = Some((at, image));
+        self.arrived.notify_one();
+    }
+
+    fn take(&self, wait: Duration) -> Option<(f64, Image)> {
+        self.arrived.wait_timeout_while(self.newest.lock().unwrap(), wait, |n| n.is_none()).unwrap().0.take()
+    }
+}
+
+// ---------------------------------------------------------------- the real screen
+
+pub struct Screen {
+    slot: Arc<Slot>,
+    size: (usize, usize),
+    stream: SCStream,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+}
+
+/// Seconds since a moment given in the system's own clock ticks.
+fn seconds_since(ticks: u64) -> f64 {
+    let mut base = [1u32, 1];
+    // Safety: both calls only read the system clock, and `base` has the layout the second one fills in.
+    let now = unsafe {
+        mach_timebase_info(&mut base);
+        mach_absolute_time()
+    };
+    now.saturating_sub(ticks) as f64 * base[0] as f64 / base[1] as f64 / 1e9
+}
+
+struct Receiver {
+    slot: Arc<Slot>,
+    start: Instant,
+}
+
+impl SCStreamOutputTrait for Receiver {
+    fn did_output_sample_buffer(&self, sample: CMSampleBuffer, _: SCStreamOutputType) {
+        // macOS marks frames in which nothing changed. Those carry no picture.
+        if !matches!(sample.frame_status(), Some(SCFrameStatus::Complete | SCFrameStatus::Started)) {
+            return;
+        }
+        let Some(buffer) = sample.pixel_buffer() else { return };
+        let Ok(pixels) = buffer.lock(CVPixelBufferLockFlags::READ_ONLY) else { return };
+        let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
+        // Safety: the buffer stays locked for reading for as long as `pixels` lives.
+        let Some(data) = (unsafe { pixels.as_slice() }) else { return };
+        // A screen is seldom a whole number of squares. The picture is filled out with black at the right and the
+        // bottom, never stretched: stretching blurs text and makes what scrolled differ from what it was.
+        let (wide, high) = (w.next_multiple_of(UNIT), h.next_multiple_of(UNIT));
+        let mut rgb = Vec::with_capacity(wide * high * 3);
+        for row in data.chunks(stride).take(h) {
+            rgb.extend(row[..w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+            rgb.resize(rgb.len() + (wide - w) * 3, 0);
+        }
+        rgb.resize(wide * high * 3, 0);
+        let age = sample.display_time().map_or(0.0, seconds_since);
+        if let Ok(image) = Image::new(wide, high, rgb) {
+            self.slot.put(self.start.elapsed().as_secs_f64() - age, image);
+        }
+    }
+}
+
+/// Brings sound at any rate down to the engine's: each sample sent is the average of the ones it stands for.
+pub struct Slower {
+    from: usize,
+    to: usize,
+    owed: usize,
+    sum: f32,
+    count: usize,
+}
+
+impl Slower {
+    pub fn new(from: usize, to: usize) -> Self {
+        Self { from, to, owed: 0, sum: 0.0, count: 0 }
+    }
+
+    pub fn take(&mut self, samples: impl Iterator<Item = f32>) -> Vec<f32> {
+        let mut out = vec![];
+        for s in samples {
+            (self.sum, self.count, self.owed) = (self.sum + s, self.count + 1, self.owed + self.to);
+            if self.owed >= self.from {
+                out.push(self.sum / self.count as f32);
+                (self.sum, self.count, self.owed) = (0.0, 0, self.owed - self.from);
+            }
+        }
+        out
+    }
+}
+
+/// The microphone, on the same capture as the screen. Sound is passed on as it comes, one channel, at the engine's
+/// rate. Nothing of it is kept here.
+struct Microphone {
+    to: Mutex<(mpsc::Sender<Vec<f32>>, Option<Slower>)>,
+}
+
+impl SCStreamOutputTrait for Microphone {
+    fn did_output_sample_buffer(&self, sample: CMSampleBuffer, _: SCStreamOutputType) {
+        let Some(format) = sample.format_description() else { return };
+        let (Some(rate), Some(channels)) = (format.audio_sample_rate(), format.audio_channel_count()) else { return };
+        let Ok(list) = sample.audio_buffer_list() else { return };
+        let Some(first) = list.get(0) else { return };
+        // Several channels come either each in a buffer of its own, or taking turns in one. The first is enough.
+        let step = if list.num_buffers() > 1 { 1 } else { channels.max(1) as usize };
+        let bytes = first.data();
+        let samples: Vec<f32> = match (format.audio_is_float(), format.audio_bits_per_channel()) {
+            (true, Some(32)) => bytes.as_chunks::<4>().0.iter().step_by(step).map(|b| f32::from_le_bytes(*b)).collect(),
+            (false, Some(16)) => bytes.as_chunks::<2>().0.iter().step_by(step).map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect(),
+            _ => return,
+        };
+        let mut to = self.to.lock().unwrap();
+        let slower = to.1.get_or_insert_with(|| Slower::new(rate as usize, engine::hear::RATE));
+        let sound = slower.take(samples.into_iter());
+        let _ = to.0.send(sound);
+    }
+}
+
+fn settings((w, h): (usize, usize)) -> Result<SCStreamConfiguration> {
+    // The cursor is left out: it would count as a change of whatever is under it.
+    Ok(SCStreamConfiguration::new()
+        .with_width(w as u32)
+        .with_height(h as u32)
+        .with_scales_to_fit(true)
+        .with_preserves_aspect_ratio(false)?
+        .with_pixel_format(PixelFormat::BGRA)
+        .with_shows_cursor(false))
+}
+
+impl Screen {
+    /// `index` picks one of several displays, in the order the system lists them. With `sound`, the microphone is
+    /// captured too, and what it picks up is sent there.
+    pub fn start(start: Instant, index: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
+        // Safety: takes no arguments and only reports a setting. It does not show a prompt.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            bail!("no Screen Recording permission. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, for the app this was started from");
+        }
+        let content = SCShareableContent::get()?;
+        let displays = content.displays();
+        let sizes: Vec<String> = displays.iter().map(|d| format!("{} x {}", d.width(), d.height())).collect();
+        let display = displays.into_iter().nth(index).with_context(|| format!("no display {index}; found {sizes:?}"))?;
+        let size = (display.width() as usize, display.height() as usize);
+        let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build()?;
+        let slot = Arc::new(Slot::default());
+        let settings = settings(size)?.with_fps(30).with_captures_microphone(sound.is_some())?;
+        let mut stream = SCStream::new(&filter, &settings)?;
+        stream.add_output_handler(Receiver { slot: slot.clone(), start }, SCStreamOutputType::Screen)?;
+        if let Some(to) = sound {
+            stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
+        }
+        stream.start_capture()?;
+        Ok(Self { slot, size, stream })
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.stream.stop_capture();
+    }
+}
+
+impl Source for Screen {
+    fn size(&self) -> (usize, usize) {
+        self.size
+    }
+
+    fn newest(&self, wait: Duration) -> Option<(f64, Image)> {
+        self.slot.take(wait)
+    }
+}
+
+// ---------------------------------------------------------------- a made-up screen
+
+/// A desktop with text-like detail: a window moves across it for six seconds, then everything holds still for two.
+pub struct TestScreen {
+    slot: Arc<Slot>,
+}
+
+/// What else happens on the made-up screen.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Made {
+    Quiet,
+    /// A small mark in the top right corner changes in every frame, like a spinner or a video.
+    Busy,
+    /// No moving window. A page of text in the middle, under a header that stays, scrolls 260 pixels every 0.65
+    /// seconds, taking 0.3 seconds over each step.
+    Scroll,
+}
+
+const SIZE: (usize, usize) = (1920, 1200);
+
+fn draw(now: f64, (w, h): (usize, usize), kind: Made) -> Image {
+    if kind == Made::Scroll {
+        return draw_scroll(now, (w, h));
+    }
+    let busy = kind == Made::Busy;
+    let t = now;
+    let t = (t / 8.0).floor() * 6.0 + (t % 8.0).min(6.0);
+    let (left, top) = ((t * 0.07 % 0.6 * w as f64) as usize, h / 4);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let window = (left..left + w / 3).contains(&x) && (top..top + h / 2).contains(&y);
+            let (u, v) = if window { (x - left, y - top) } else { (x, y) };
+            // Rows of short dark strokes, about as busy as text.
+            let ink = v / 6 % 3 == 1 && ((u / 3 * 2654435761) ^ (v / 18 * 40503)) % 5 < 2;
+            let paper = if window { [250, 250, 250] } else { [(x * 60 / w) as u8 + 30, 60, (y * 60 / h) as u8 + 90] };
+            let mark = busy && x >= w - w / 24 && y < h / 15;
+            let shade = ((now * 30.0) as usize * 37 % 200) as u8 + 40;
+            rgb.extend(if mark { [shade, 255 - shade, 90] } else if ink { [30, 30, 30] } else { paper });
+        }
+    }
+    Image::new(w, h, rgb).expect("sizes match")
+}
+
+/// The page is not lined up with the squares, as a real one would not be.
+fn draw_scroll(now: f64, (w, h): (usize, usize)) -> Image {
+    let (step, part) = ((now / 0.65).floor(), (now % 0.65 / 0.3).min(1.0));
+    let scrolled = ((step + part * part * (3.0 - 2.0 * part)) * 260.0 * w as f64 / SIZE.0 as f64) as usize;
+    let (left, right, top, header) = (w * 36 / 100, w * 78 / 100, h / 10, h / 10 + h / 25);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let page = (left..right).contains(&x) && y >= top;
+            let (u, v) = if page && y >= header { (x - left, y - header + scrolled) } else { (x, y) };
+            let ink = if page { v % 22 > 7 && ((u / 3 * 2654435761) ^ (v / 2 * 40503)) % 5 < 2 } else { v / 6 % 3 == 1 && ((u / 3 * 2654435761) ^ (v / 18 * 40503)) % 5 < 2 };
+            let paper = if !page { [(x * 60 / w) as u8 + 30, 60, (y * 60 / h) as u8 + 90] } else if y < header { [225, 228, 235] } else { [252, 252, 252] };
+            rgb.extend(if ink { [30, 30, 30] } else { paper });
+        }
+    }
+    Image::new(w, h, rgb).expect("sizes match")
+}
+
+impl TestScreen {
+    pub fn start(start: Instant, kind: Made) -> Self {
+        let slot = Arc::new(Slot::default());
+        let s = slot.clone();
+        std::thread::spawn(move || {
+            while Arc::strong_count(&s) > 1 {
+                let at = start.elapsed().as_secs_f64();
+                s.put(at, draw(at, fit(SIZE.0, SIZE.1, 1.0, UNIT), kind));
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        Self { slot }
+    }
+}
+
+impl Source for TestScreen {
+    fn size(&self) -> (usize, usize) {
+        SIZE
+    }
+
+    fn newest(&self, wait: Duration) -> Option<(f64, Image)> {
+        self.slot.take(wait)
+    }
+}

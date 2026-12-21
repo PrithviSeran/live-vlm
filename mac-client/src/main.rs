@@ -1,0 +1,294 @@
+//! Sends the screen and the user's words to the engine, and shows what comes back: the model's words as it writes
+//! them, and its actions.
+//!
+//! The screen is captured with every pixel as it is, and only what differs from the picture the engine already has
+//! is sent: see `engine::wire`.
+//!
+//! This version never touches the mouse or keyboard: it only says what it would have done.
+//!
+//!     mac-client [--source test|busy|scroll|screen] [--sound mic|FILE.wav [--sound-at 2]] [--seconds N] [--fps 5] [--port 7878] [--say "words"] [--counts FILE] [--display 0]
+//!     mac-client --measure FILE [--samples FOLDER [--every 4]] [--source test|busy|scroll|screen] [--seconds N] [--fps 5] [--display 0]
+//!
+//! While it runs, a typed line is sent as words for the engine.
+//!
+//! `--sound mic` sends what the microphone picks up, as it picks it up, alongside the screen. The engine turns it into
+//! words and gives them to the model while they are being spoken. It needs `--source screen`, because the microphone
+//! comes through the same capture, and it means the sound of the room leaves this Mac for wherever the engine runs.
+//! `--sound FILE.wav` plays a sound file to the engine instead, as if it were being said now, starting `--sound-at`
+//! seconds in: for trying things without a microphone. A line starting with "heard " sends a phrase as text, as if it
+//! had been said in no time.
+//!
+//! `--counts FILE` writes one line per frame sent: the clock time, how many squares were sent, and how far an area
+//! moved. A move is only a shorter way to bring the engine's copy up to date: the model is given squares alone. It holds numbers only. The run also ends early once `FILE.stop` exists.
+//!
+//! `--measure FILE` needs no engine. It tries the difference function on the screen by itself: see `measure`.
+
+mod measure;
+mod source;
+
+use anyhow::{Context, Result, bail};
+use engine::action::Action;
+use engine::patches::UNIT;
+use engine::stream::Out;
+use engine::hear::{CHUNK, RATE, to_bytes, wav};
+use engine::wire::{Sender, ToEngine, receive, send};
+use source::{Made, Screen, Source, TestScreen};
+use std::io::{BufRead, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let (mut kind, mut seconds, mut fps, mut port, mut say) = ("test".to_string(), f64::INFINITY, 5.0, 7878, None);
+    let mut counts: Option<String> = None;
+    let mut display = 0;
+    let mut measure: Option<String> = None;
+    let mut samples: Option<String> = None;
+    let mut every = 4.0;
+    let (mut sound, mut sound_at): (Option<String>, f64) = (None, 2.0);
+    while let Some(a) = args.next() {
+        let value = args.next().with_context(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--source" => kind = value,
+            "--seconds" => seconds = value.parse()?,
+            "--fps" => fps = value.parse()?,
+            "--port" => port = value.parse()?,
+            "--say" => say = Some(value),
+            "--counts" => counts = Some(value),
+            "--display" => display = value.parse()?,
+            "--measure" => measure = Some(value),
+            "--samples" => samples = Some(value),
+            "--every" => every = value.parse()?,
+            "--sound" => sound = Some(value),
+            "--sound-at" => sound_at = value.parse()?,
+            _ => bail!("unknown option {a}"),
+        }
+    }
+    let start = Instant::now();
+    let (to_engine, sounds) = mpsc::channel::<Vec<f32>>();
+    let microphone = sound.as_deref() == Some("mic");
+    if microphone && kind != "screen" {
+        bail!("the microphone comes through the screen capture, so --sound mic needs --source screen");
+    }
+    let file = match sound.as_deref() {
+        Some(path) if !microphone => Some(wav(&std::fs::read(path).with_context(|| format!("reading {path}"))?)?),
+        _ => None,
+    };
+    let source: Box<dyn Source> = match kind.as_str() {
+        "test" => Box::new(TestScreen::start(start, Made::Quiet)),
+        "busy" => Box::new(TestScreen::start(start, Made::Busy)),
+        "scroll" => Box::new(TestScreen::start(start, Made::Scroll)),
+        "screen" => Box::new(Screen::start(start, display, microphone.then(|| to_engine.clone()))?),
+        other => bail!("unknown source {other}"),
+    };
+    if let Some(file) = measure {
+        return measure::run(source.as_ref(), UNIT, seconds, fps, &file, samples.as_deref().map(|folder| (folder, every)), start);
+    }
+    let stream = TcpStream::connect(("127.0.0.1", port)).context("the engine is not running")?;
+    stream.set_nodelay(true)?;
+    let (width, height) = source.size();
+    println!("screen of {width} x {height} points; actions are logged, not performed");
+
+    let line = Line { stream: Mutex::new(stream.try_clone()?), open: Mutex::new(""), start, picture: Default::default() };
+    let line = Arc::new(line);
+    // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
+    // this says what ours shows, so that it can tell when our pictures were taken.
+    let mut incoming = std::io::BufReader::new(stream.try_clone()?);
+    if receive::<Out>(&mut incoming)?.0 != Out::Hello {
+        bail!("the engine did not start by saying it is ready");
+    }
+    send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
+
+    let l = line.clone();
+    std::thread::spawn(move || {
+        while let Ok((out, _)) = receive::<Out>(&mut incoming) {
+            if l.act(out, width, height).is_err() {
+                break;
+            }
+        }
+    });
+    let l = line.clone();
+    std::thread::spawn(move || {
+        for text in std::io::stdin().lock().lines().map_while(|t| t.ok()).filter(|t| !t.trim().is_empty()) {
+            if l.say(text.trim()).is_err() {
+                break;
+            }
+        }
+    });
+
+    if let Some(words) = say {
+        line.say(&words)?;
+    }
+    // Sound goes out as it comes in, 80 ms at a time or less, on the same connection as the screen.
+    let l = line.clone();
+    std::thread::spawn(move || {
+        for piece in sounds {
+            if send(&mut *l.stream.lock().unwrap(), &ToEngine::Sound, &to_bytes(&piece)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Some(file) = file {
+        // As a microphone would give it: quiet, then the file at the speed it was spoken, then quiet again.
+        println!("playing {:.1} s of sound to the engine from {sound_at} s on", file.len() as f64 / RATE as f64);
+        std::thread::spawn(move || {
+            let begins = (sound_at * RATE as f64) as usize / CHUNK * CHUNK;
+            for n in 0.. {
+                let due = Duration::from_secs_f64((n + 1) as f64 * CHUNK as f64 / RATE as f64);
+                std::thread::sleep(due.saturating_sub(start.elapsed()));
+                let mut piece = vec![0.0; CHUNK];
+                if let Some(from) = (n * CHUNK).checked_sub(begins).filter(|&from| from < file.len()) {
+                    let part = &file[from..file.len().min(from + CHUNK)];
+                    piece[..part.len()].copy_from_slice(part);
+                }
+                if to_engine.send(piece).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut sender = Sender::default();
+    let (mut bytes, mut packing, mut squares, mut moves) = (0, vec![], vec![], 0);
+    let (mut first, mut next) = (None, 0.0);
+    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
+    let mut log = match &counts {
+        Some(path) => Some(std::io::BufWriter::new(std::fs::File::create(path)?)),
+        None => None,
+    };
+    let stop = counts.as_ref().map(|c| std::path::PathBuf::from(format!("{c}.stop")));
+    while start.elapsed().as_secs_f64() < seconds && !stop.as_ref().is_some_and(|s| s.exists()) {
+        let now = start.elapsed().as_secs_f64();
+        if now < next {
+            std::thread::sleep(Duration::from_secs_f64(next - now));
+        }
+        // Whatever piled up while sending the last frame is already gone: the source only keeps the newest.
+        let Some((at, image)) = source.newest(Duration::from_millis(50)) else { continue };
+        line.picture[0].store(image.width, Ordering::Relaxed);
+        line.picture[1].store(image.height, Ordering::Relaxed);
+        let t = Instant::now();
+        // Nothing is sent for a picture the engine already has.
+        let Some((update, size)) = sender.frame(&mut *line.stream.lock().unwrap(), at, &image)? else { continue };
+        next = start.elapsed().as_secs_f64() + 1.0 / fps;
+        // The first frame is the whole screen, and is reported by itself.
+        if first.is_none() {
+            first = Some((update.squares.len(), size, at));
+            continue;
+        }
+        packing.push(t.elapsed().as_secs_f64() * 1000.0);
+        bytes += size;
+        squares.push(update.squares.len());
+        moves += update.moved.is_some() as usize;
+        if let Some(log) = &mut log {
+            let by = update.moved.as_ref().map_or((0, 0), |m| (m.dx, m.dy));
+            writeln!(log, "{:.3} frame {} {},{}", began + at, update.squares.len(), by.0, by.1)?;
+        }
+    }
+    stream.shutdown(Shutdown::Both)?;
+    let Some((whole, size, began)) = first else {
+        println!("no picture of the screen arrived");
+        return Ok(());
+    };
+    println!("\nthe first frame was the whole screen: {whole} squares, {:.0} KB", size as f64 / 1000.0);
+    if squares.is_empty() {
+        return Ok(());
+    }
+    let lasted = start.elapsed().as_secs_f64() - began;
+    packing.sort_by(f64::total_cmp);
+    squares.sort_unstable();
+    let (n, sum) = (squares.len(), squares.iter().sum::<usize>());
+    println!(
+        "then {n} frames in {lasted:.0} s, each only what had changed: median {} squares, 90% {}, most {}; {:.0} KB each on average; {moves} of them sent an area as moved, which the engine carries out on its copy and the model never hears of",
+        squares[n / 2], squares[n * 9 / 10], squares[n - 1], bytes as f64 / 1000.0 / n as f64
+    );
+    println!(
+        "that is {:.0} squares a second, where the whole screen every time would be {:.0}; choosing, compressing and sending took {:.1} ms, 90% {:.1} ms",
+        sum as f64 / lasted, (whole * n) as f64 / lasted, packing[n / 2], packing[n * 9 / 10]
+    );
+    Ok(())
+}
+
+/// The connection, and what is being shown of the model's turn.
+struct Line {
+    stream: Mutex<TcpStream>,
+    /// The line being printed as the model writes it: its words, its thinking, or none.
+    open: Mutex<&'static str>,
+    start: Instant,
+    /// The size of the pictures being sent, in pixels. The model's positions are shares of this.
+    picture: [AtomicUsize; 2],
+}
+
+impl Line {
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    fn say(&self, text: &str) -> Result<()> {
+        let message = match text.strip_prefix("heard ") {
+            Some(w) => ToEngine::Heard(w.into()),
+            None => ToEngine::Typed(text.into()),
+        };
+        send(&mut *self.stream.lock().unwrap(), &message, &[])
+    }
+
+    /// Shows what the model writes as it writes it, and answers for each action. Nothing here judges anything: what
+    /// the user's words mean is the model's to decide.
+    fn act(&self, out: Out, width: usize, height: usize) -> Result<()> {
+        let now = self.now();
+        let mut open = self.open.lock().unwrap();
+        // Words and thinking come a piece at a time, and stay on one line until something else happens.
+        let mut show = |kind: &'static str, text: &str| {
+            if *open != kind {
+                print!("{}[{now:7.2}] {kind}{text}", if open.is_empty() { "" } else { "\n" });
+            } else {
+                print!("{text}");
+            }
+            *open = kind;
+            let _ = std::io::stdout().flush();
+        };
+        match &out {
+            Out::Say(words) => {
+                show("says: ", words);
+                return Ok(());
+            }
+            Out::Think(words) => {
+                show("thinks: ", words);
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !std::mem::take(&mut *open).is_empty() {
+            println!();
+        }
+        match out {
+            Out::Act { id, action } => {
+                let picture = (self.picture[0].load(Ordering::Relaxed), self.picture[1].load(Ordering::Relaxed));
+                println!("[{now:7.2}] would {}", describe(&action, picture, (width, height)));
+                send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now }, &[])?;
+            }
+            // The engine made out a word. It is shown, and what it means is left to the model.
+            Out::Word(word) => println!("[{now:7.2}] heard: {word}"),
+            Out::End | Out::Pause | Out::Hello => {}
+            Out::Quiet => println!("[{now:7.2}] (it looked and had nothing to say)"),
+            other => println!("[{now:7.2}] {other:?}"),
+        }
+        Ok(())
+    }
+}
+
+/// In screen points, as a real client would use them. The model's positions are shares of the picture it was sent,
+/// which is the screen filled out to a whole number of squares, so a position in that edge is brought back on screen.
+fn describe(action: &Action, picture: (usize, usize), (width, height): (usize, usize)) -> String {
+    let point = |p: u16, picture: usize, screen: usize| (p as usize * picture.max(1).saturating_sub(1) / 1000).min(screen - 1);
+    let at = |p: &(u16, u16)| format!("{}, {}", point(p.0, picture.0, width), point(p.1, picture.1, height));
+    match action {
+        Action::Click(p) => format!("click at {}", at(p)),
+        Action::Double(p) => format!("double-click at {}", at(p)),
+        Action::Right(p) => format!("right-click at {}", at(p)),
+        Action::Drag(a, b) => format!("drag from {} to {}", at(a), at(b)),
+        Action::Scroll(p, n) => format!("scroll {n} at {}", at(p)),
+        Action::Type(t) => format!("type {t:?}"),
+        Action::Key(k) => format!("press {}", k.join("+")),
+    }
+}
