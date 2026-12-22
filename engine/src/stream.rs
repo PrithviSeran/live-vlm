@@ -22,7 +22,7 @@
 //! [`Stream::step`], which does one piece of model work. That makes every run repeatable.
 
 use crate::action::{Action, Point};
-use crate::patches::{Diff, UNIT};
+use crate::patches::{Diff, Rect, RegionConfig, RegionPlan, UNIT, cluster_regions};
 use crate::recorder::Recorder;
 use crate::tokenizer::Tokenizer;
 use crate::vision::Image;
@@ -53,6 +53,10 @@ pub enum Hold {
     Writing,
     /// It was taken before the last action happened, so it could not show what the action did.
     AfterAction,
+    /// The user was in the middle of a spoken sentence; waiting for the pause so speech is not split.
+    Hearing,
+    /// No user task was active; frames wait silently until the user speaks or types.
+    Idle,
 }
 
 /// When a frame was taken, when it arrived, and from when the engine could have read it.
@@ -145,12 +149,55 @@ pub trait Mind {
     /// Prepares what the model is to be shown of this picture: these squares, counted row by row, and nothing else.
     /// It is handed back in `read`, once, or never if a newer picture takes its place first.
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture>;
+    /// Encodes an entire contiguous image (either the full screen or a rectangular changed-region crop).
+    fn encode_full(&mut self, image: &Image) -> Result<Self::Picture> {
+        let all: Vec<usize> = (0..(image.width / UNIT) * (image.height / UNIT)).collect();
+        self.encode(image, &all)
+    }
+    /// Waits for asynchronous device work producing `picture` to finish (used for accurate GPU ViT timing).
+    fn sync_picture(&self, _picture: &Self::Picture) -> Result<()> {
+        Ok(())
+    }
     fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()>;
     fn write(&mut self) -> Result<u32>;
     /// The model's own chance, from 0 to 1, of writing this token next.
     fn chance(&mut self, token: u32) -> Result<f32>;
     fn mark(&mut self) -> Self::Mark;
     fn back(&mut self, to: Self::Mark) -> Result<()>;
+    /// Total tokens currently held in the model's context (`0` if untracked).
+    fn context_tokens(&self) -> usize {
+        0
+    }
+    /// Marks the current state (right after the system prompt) as the immutable compaction base.
+    fn set_base(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Resets model state back to the saved base (post-system-prompt).
+    fn restart(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Controls how much `<think>...</think>` reasoning the model performs on each turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkMode {
+    /// Model chooses freely up to `Settings::max_thought` (default).
+    #[default]
+    Auto,
+    /// Skip thinking completely by prefilling `<think></think>` (matching `encoding_qwen4.py`).
+    Off,
+    /// Allow `max_thought` when answering new user speech/text; cap (or skip if `0`) on follow-up tool turns.
+    Adaptive { followup_max: usize },
+}
+
+/// How incremental screen updates are framed for the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameMode {
+    /// Legacy sparse changed squares with no coordinate header.
+    #[default]
+    Squares,
+    /// Tight padded rectangular crops prefixed with monotonic region IDs and normalized `[x0, y0, x1, y1]` bboxes.
+    Regions,
 }
 
 #[derive(Debug, Clone)]
@@ -169,11 +216,59 @@ pub struct Settings {
     /// limit the model never acts on a screen it has only seen part of, and a screen that changed all at once takes
     /// one long read.
     pub budget: usize,
+    pub frame_mode: FrameMode,
+    pub region_cfg: RegionConfig,
+    /// Per-square RMS RGB diff threshold (0..255). `0.0` detects any pixel change; `5.0` ignores faint macOS
+    /// vibrancy/focus jitter while still catching typed letters (~30) and UI updates.
+    pub diff_threshold: f32,
+    /// Hold frame reads while the user is mid-sentence, reading one fresh frame after `Pause`.
+    pub hold_frames_while_hearing: bool,
+    /// Stay silent on background screen changes when no user task is active (still warms the baseline Frame 0).
+    pub quiet_when_idle: bool,
+    /// Maximum consecutive identical actions before nudging and stopping a repeat loop (`0` disables).
+    pub max_repeats: usize,
+    /// Soft context token limit: compact back to system base + text recap at the next idle boundary (`0` disables).
+    pub compact_idle_tokens: usize,
+    /// Hard context token limit: compact mid-task at the next safe step boundary (`0` disables).
+    pub compact_hard_tokens: usize,
+    /// Controls whether turns think freely, skip thinking (`Off`), or adapt based on user vs follow-up turns.
+    pub think_mode: ThinkMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { patience: 1.0, max_thought: 2048, max_call: 512, target_change: 12.0, max_cancels: 2, budget: usize::MAX }
+        Self {
+            patience: 1.0,
+            max_thought: 2048,
+            max_call: 512,
+            target_change: 12.0,
+            max_cancels: 2,
+            budget: usize::MAX,
+            frame_mode: FrameMode::Squares,
+            region_cfg: RegionConfig::default(),
+            diff_threshold: 0.0,
+            hold_frames_while_hearing: false,
+            quiet_when_idle: false,
+            max_repeats: 0,
+            compact_idle_tokens: 0,
+            compact_hard_tokens: 0,
+            think_mode: ThinkMode::Auto,
+        }
+    }
+}
+
+impl Settings {
+    /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
+    /// bounded two-tier context compaction (hard ceiling <= 32k tokens), and adaptive zero-thought tool continuations.
+    pub fn with_live(mut self) -> Self {
+        self.diff_threshold = 5.0;
+        self.hold_frames_while_hearing = true;
+        self.quiet_when_idle = true;
+        self.max_repeats = 2;
+        self.compact_idle_tokens = 16_000;
+        self.compact_hard_tokens = 28_000;
+        self.think_mode = ThinkMode::Adaptive { followup_max: 0 };
+        self
     }
 }
 
@@ -213,6 +308,16 @@ struct Turn<K> {
     before: Stood,
     part: Writing<K>,
     note: Opening,
+    /// Whether an action in this turn was cancelled because its target moved.
+    cancelled: bool,
+    /// Whether the repetition guard injected a refusal warning in this turn.
+    repeat_warned: bool,
+    /// Whether the repetition guard terminated a repeat loop in this turn.
+    repeat_stopped: bool,
+    /// Effective thinking token budget for this turn.
+    thought_limit: usize,
+    /// Short summaries of actions emitted during this turn (for compaction history).
+    actions: Vec<String>,
 }
 
 /// The user's words as they arrive, typed and spoken, in the order they came.
@@ -222,11 +327,18 @@ enum Said {
     Pause,
 }
 
+struct ReadyItem<P> {
+    /// `None` for `FrameMode::Squares`; `Some((is_full, rect))` for `FrameMode::Regions`.
+    region: Option<(bool, Rect)>,
+    squares: usize,
+    picture: P,
+}
+
 /// A picture made ready for the model: what of it is new, and how the model's screen stands once that has been read.
 struct Ready<P> {
     frame: Frame,
     squares: Vec<usize>,
-    picture: P,
+    items: Vec<ReadyItem<P>>,
     after: Diff,
 }
 
@@ -247,6 +359,8 @@ pub struct Stream<M: Mind> {
     /// The screen as the model has read it. It moves on only when the model reads, never when a picture arrives, and
     /// a read is never taken back.
     shown: Diff,
+    /// Active region bounding boxes indexed by region ID (`0` is always the full screen; superseded crops are `None`).
+    regions: Vec<Option<Rect>>,
     encoded: Option<Ready<M::Picture>>,
     /// Timings of the frames in `slot`, `encoded` and `seen`, for measuring. They decide nothing.
     times: [Timing; 3],
@@ -256,10 +370,26 @@ pub struct Stream<M: Mind> {
     /// Bytes written that do not yet make whole characters, and the call being written.
     partial: Vec<u8>,
     call: Vec<u8>,
+    /// Spoken text emitted during the current turn (captured for rolling compaction history).
+    turn_said: String,
+    /// Rolling text-only history of recent exchanges and actions (zero image data), injected after compaction.
+    history: VecDeque<String>,
+    /// Current in-progress spoken utterance buffer (flushed to `history` on `Pause`).
+    heard_buf: String,
+    /// Most recent user request (retained across mid-task compaction).
+    current_goal: Option<String>,
+    /// Opening count at the last compaction (prevents repeated back-to-back compaction loops).
+    last_compact_openings: usize,
+    /// Suppresses an unprompted opening after idle compaction re-seeds the baseline screen.
+    suppress_idle_open: bool,
     /// The model has read something it has had no chance to answer.
     news: bool,
     /// The user has said something and is waiting: the model's opening does not wait for anything else.
     asked: bool,
+    /// A user task is currently in flight (used when `set.quiet_when_idle` is enabled).
+    active: bool,
+    /// Last resolved action and how many consecutive turns it fired without new user input.
+    last_action: Option<(Action, usize)>,
     /// A picture has been read since the last opening. One is enough, so a busy screen cannot keep the model from
     /// ever writing.
     looked: bool,
@@ -279,6 +409,8 @@ pub struct Stream<M: Mind> {
     call_open: u32,
     call_close: u32,
     pub dropped_frames: usize,
+    /// Number of context compactions performed in this session.
+    pub compactions: usize,
     /// Every opening so far, for the report.
     pub openings: Vec<Opening>,
 }
@@ -287,10 +419,14 @@ impl<M: Mind> Stream<M> {
     /// Starts a session and reads the start of the conversation: see `prompt::tokens`.
     pub fn new(mut mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings, recorder: Option<Recorder>) -> Result<Self> {
         mind.read(&[Part::Text(system.to_vec())])?;
+        if set.compact_idle_tokens > 0 || set.compact_hard_tokens > 0 {
+            mind.set_base()?;
+        }
         Ok(Self {
             mind,
-            // Nothing is ever left out, and nothing is said to have moved: the model gets every square that differs.
-            shown: Diff::new(UNIT, 0.0, set.budget).without_moves(),
+            // In Regions mode, region clustering + fallback_ratio replaces per-square budget slicing.
+            shown: Diff::new(UNIT, set.diff_threshold, if set.frame_mode == FrameMode::Regions { usize::MAX } else { set.budget }).without_moves(),
+            regions: vec![Some(Rect::FULL)],
             set,
             recorder,
             said: VecDeque::new(),
@@ -303,8 +439,16 @@ impl<M: Mind> Stream<M> {
             turn: None,
             partial: vec![],
             call: vec![],
+            turn_said: String::new(),
+            history: VecDeque::new(),
+            heard_buf: String::new(),
+            current_goal: None,
+            last_compact_openings: 0,
+            suppress_idle_open: false,
             news: false,
             asked: false,
+            active: false,
+            last_action: None,
             looked: false,
             seen: None,
             pending: vec![],
@@ -317,6 +461,7 @@ impl<M: Mind> Stream<M> {
             call_open: tok.control("<tool_call>")?,
             call_close: tok.control("</tool_call>")?,
             dropped_frames: 0,
+            compactions: 0,
             openings: vec![],
             tok,
         })
@@ -340,6 +485,11 @@ impl<M: Mind> Stream<M> {
             Event::Frame(f) => {
                 // The newest picture is all that is needed: whatever an older one showed and this one still shows is
                 // in the difference from what the model has read.
+                if (self.set.hold_frames_while_hearing && self.hearing)
+                    || (self.set.quiet_when_idle && !self.active && self.shown.has().is_some())
+                {
+                    self.dropped_frames += self.encoded.take().is_some() as usize;
+                }
                 self.dropped_frames += self.slot.is_some() as usize;
                 self.times[SLOT] = Timing { at: f.at, arrived: now, free: now, ..Timing::default() };
                 self.slot = Some(f);
@@ -353,6 +503,7 @@ impl<M: Mind> Stream<M> {
             }
             Event::Refused { id, why } => {
                 if self.reported(id) {
+                    self.push_history(format!("Tool refused: {}", clip(&why, 160)));
                     self.results.push_back(Some(format!("Not carried out: {why}")));
                 }
             }
@@ -391,6 +542,11 @@ impl<M: Mind> Stream<M> {
         self.shown.has()
     }
 
+    /// Active region bounding boxes for the current session (index 0 is always full screen).
+    pub fn regions(&self) -> &[Option<Rect>] {
+        &self.regions
+    }
+
     /// Whether the model is in the middle of its turn.
     pub fn writing(&self) -> bool {
         self.turn.is_some()
@@ -400,6 +556,10 @@ impl<M: Mind> Stream<M> {
     fn note_holds(&mut self, now: f64) {
         let general = if self.turn.is_some() {
             Some(Hold::Writing)
+        } else if self.hearing && self.set.hold_frames_while_hearing {
+            Some(Hold::Hearing)
+        } else if self.set.quiet_when_idle && !self.active && self.shown.has().is_some() {
+            Some(Hold::Idle)
         } else if !self.pending.is_empty() && !self.hearing && !self.asked {
             Some(Hold::AfterAction)
         } else {
@@ -417,7 +577,7 @@ impl<M: Mind> Stream<M> {
 
     /// When `step` has to be called again even if nothing arrives.
     pub fn wake(&self) -> Option<f64> {
-        self.settle.filter(|_| self.turn.is_none() && self.pending.is_empty() && !self.hearing)
+        self.settle.filter(|_| self.turn.is_none() && self.pending.is_empty() && !self.hearing && (!self.set.quiet_when_idle || self.active))
     }
 
     fn work(&mut self, now: f64, out: &mut Vec<Out>) -> Result<bool> {
@@ -437,7 +597,20 @@ impl<M: Mind> Stream<M> {
             self.said.pop_front();
             // A pause with nothing said before it means nothing.
             if std::mem::replace(&mut self.hearing, false) {
+                let spoken = std::mem::take(&mut self.heard_buf);
+                let spoken = spoken.trim();
+                if !spoken.is_empty() {
+                    let clipped = clip(spoken, 240);
+                    self.current_goal = Some(clipped.clone());
+                    self.push_history(format!("User (spoken): {clipped}"));
+                }
                 self.asked = true;
+                self.active = true;
+                self.suppress_idle_open = false;
+                self.last_action = None;
+                if self.set.quiet_when_idle || self.set.hold_frames_while_hearing {
+                    self.looked = false;
+                }
             }
             return Ok(true);
         }
@@ -446,9 +619,9 @@ impl<M: Mind> Stream<M> {
             self.write_token(now, out)?;
             return Ok(true);
         }
-        // 3. While someone is speaking the model looks, and does not write.
+        // 3. While someone is speaking the model does not write; optionally hold frames so speech stays unbroken.
         if self.hearing {
-            return self.read_frame();
+            return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame() };
         }
         // 4. What came of its actions.
         if !self.results.is_empty() {
@@ -465,15 +638,98 @@ impl<M: Mind> Stream<M> {
             // Nothing newer came, so a picture from before the action is the newest view there is.
             (self.acted_at, self.settle) = (f64::NEG_INFINITY, None);
         }
+        // 5a. Two-tier bounded context compaction (only at clean, safe step boundaries: never while actions are
+        // pending or a freshly-read user utterance is waiting to be answered).
+        if self.pending.is_empty() && !self.asked && self.openings.len() > self.last_compact_openings {
+            let tokens = self.mind.context_tokens();
+            let settle_ready = self.settle.is_none() || self.slot.as_ref().is_some_and(|f| f.at >= self.acted_at);
+            if !self.active && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens && self.settle.is_none() {
+                self.compact(false, now)?;
+                return Ok(true);
+            }
+            if self.active && self.set.compact_hard_tokens > 0 && tokens >= self.set.compact_hard_tokens && settle_ready {
+                self.compact(true, now)?;
+                return Ok(true);
+            }
+        }
+        let idle = self.set.quiet_when_idle && !self.active;
+        if idle && self.shown.has().is_some() {
+            return Ok(false);
+        }
         if !self.looked && self.read_frame()? {
+            if (idle || self.suppress_idle_open) && self.shown.has().is_some() {
+                // Baseline Frame 0 warmed while idle (or right after idle compaction): stay quiet until user speaks.
+                (self.news, self.looked, self.suppress_idle_open) = (false, false, false);
+            }
             return Ok(true);
         }
         // 6. The model's opening.
-        if self.news && self.settle.is_none() {
+        if self.news && self.settle.is_none() && !idle && !self.suppress_idle_open {
             self.open(now)?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // ------------------------------------------------------------ compaction
+
+    fn push_history(&mut self, entry: String) {
+        self.history.push_back(entry);
+        while self.history.len() > 12 {
+            self.history.pop_front();
+        }
+    }
+
+    /// Resets KV/recurrent state back to the saved post-system-prompt base, injects a compact text recap of recent
+    /// exchanges/actions, and preserves the newest screen frame so the next step establishes a fresh `Region 0`.
+    fn compact(&mut self, mid_task: bool, now: f64) -> Result<()> {
+        if self.slot.is_none() {
+            if let Some(ready) = self.encoded.take() {
+                self.slot = Some(ready.frame);
+                self.times[SLOT] = self.times[ENCODED];
+            } else if let Some(img) = self.shown.has() {
+                let at = self.seen.unwrap_or(now);
+                self.slot = Some(Frame { at, image: Arc::new(img.clone()) });
+                self.times[SLOT] = Timing { at, arrived: now, free: now, ..Timing::default() };
+            }
+        }
+        if let Some(r) = &mut self.recorder {
+            r.line(json!({ "compact": mid_task }))?;
+        }
+        self.mind.restart()?;
+        self.stood = Stood { input: false, text: false, owed: "" };
+        self.regions = vec![Some(Rect::FULL)];
+        self.shown = Diff::new(UNIT, self.set.diff_threshold, if self.set.frame_mode == FrameMode::Regions { usize::MAX } else { self.set.budget }).without_moves();
+        self.encoded = None;
+        self.looked = false;
+        self.cancels = 0;
+        self.settle = None;
+        self.acted_at = f64::NEG_INFINITY;
+        self.compactions += 1;
+        self.last_compact_openings = self.openings.len();
+        self.suppress_idle_open = !mid_task;
+        self.news = mid_task;
+
+        let mut lines: Vec<String> = vec![];
+        if mid_task {
+            lines.push("Context compacted mid-task (older screenshots cleared). Continue the current task using the fresh screen below.".into());
+            if let Some(goal) = &self.current_goal {
+                lines.push(format!("Current goal: {goal}"));
+            }
+        } else {
+            lines.push("Context compacted (older screenshots cleared). Recent conversation:".into());
+        }
+        for item in &self.history {
+            lines.push(format!("- {item}"));
+        }
+        if lines.len() > 1 || mid_task {
+            let mut ids = vec![];
+            self.input(&mut ids, true);
+            ids.extend(self.tok.text(&lines.join("\n")));
+            self.stood.text = true;
+            self.read(&[Part::Text(ids)])?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ reading
@@ -496,17 +752,33 @@ impl<M: Mind> Stream<M> {
         while let Some(Said::Typed(_) | Said::Word(_)) = self.said.front() {
             match self.said.pop_front() {
                 Some(Said::Typed(words)) => {
+                    if !self.heard_buf.trim().is_empty() {
+                        let flushed = clip(self.heard_buf.trim(), 240);
+                        self.push_history(format!("User (spoken): {flushed}"));
+                        self.heard_buf.clear();
+                    }
+                    let clipped = clip(&words, 240);
+                    self.current_goal = Some(clipped.clone());
+                    self.push_history(format!("User: {clipped}"));
                     self.input(&mut ids, true);
                     ids.extend(self.tok.text(&words));
                     // Typed words are whole, and end whatever was being said.
-                    (self.hearing, self.asked) = (false, true);
+                    (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
+                    if self.set.quiet_when_idle {
+                        self.looked = false;
+                    }
                 }
                 Some(Said::Word(word)) => {
                     if !self.hearing {
                         self.input(&mut ids, true);
                         ids.extend(self.tok.text("Heard:"));
                         self.hearing = true;
+                        self.heard_buf.clear();
                     }
+                    if !self.heard_buf.is_empty() {
+                        self.heard_buf.push(' ');
+                    }
+                    self.heard_buf.push_str(&word);
                     ids.extend(self.tok.text(&format!(" {word}")));
                 }
                 _ => unreachable!(),
@@ -514,6 +786,7 @@ impl<M: Mind> Stream<M> {
             self.stood.text = true;
         }
         self.news = true;
+        self.last_action = None;
         self.read(&[Part::Text(ids)])
     }
 
@@ -538,19 +811,55 @@ impl<M: Mind> Stream<M> {
         // A frame taken before the last action happened cannot show what the action did.
         let acted_at = self.acted_at;
         if let Some(ready) = self.encoded.take_if(|e| e.frame.at >= acted_at) {
-            // A frame is its squares between the markers Qwen4 puts round any picture. No time, no description. It
-            // goes into the open turn where it came, between words if someone is speaking.
-            let mut before = vec![];
-            self.input(&mut before, false);
-            before.extend(self.tok.scaffold("<|vision_start|>"));
             if let Some(r) = &mut self.recorder {
                 r.line(json!({ "shown": { "at": ready.frame.at, "squares": ready.squares } }))?;
             }
-            self.read(&[Part::Text(before), Part::Picture(&ready.picture), Part::Text(self.tok.scaffold("<|vision_end|>"))])?;
-            self.times[SEEN] = Timing { squares: ready.squares.len(), ..self.times[ENCODED] };
+            let first_frame = self.shown.has().is_none();
+            let mut texts: Vec<Vec<u32>> = Vec::with_capacity(ready.items.len() + 1);
+            let mut total_squares = 0usize;
+            for (idx, item) in ready.items.iter().enumerate() {
+                total_squares += item.squares;
+                let mut before = vec![];
+                if idx == 0 {
+                    self.input(&mut before, item.region.is_some());
+                } else {
+                    before.extend(self.tok.scaffold("<|vision_end|>"));
+                    before.extend(self.tok.text("\n"));
+                }
+                if let Some((is_full, rect)) = item.region {
+                    let header = if is_full && first_frame {
+                        "Region 0 [0, 0, 1000, 1000]:\n".to_string()
+                    } else if is_full {
+                        // Full-screen refresh supersedes earlier cropped regions; monotonic ID avoids KV ambiguity.
+                        for old in &mut self.regions[1..] {
+                            *old = None;
+                        }
+                        let id = self.regions.len();
+                        self.regions.push(Some(Rect::FULL));
+                        format!("Full screen (region {id} [0, 0, 1000, 1000]):\n")
+                    } else {
+                        let id = self.regions.len();
+                        self.regions.push(Some(rect));
+                        let [x0, y0, x1, y1] = rect.box_1000;
+                        format!("Changed region {id} [{x0}, {y0}, {x1}, {y1}]:\n")
+                    };
+                    before.extend(self.tok.text(&header));
+                }
+                before.extend(self.tok.scaffold("<|vision_start|>"));
+                texts.push(before);
+            }
+            texts.push(self.tok.scaffold("<|vision_end|>"));
+            let mut parts: Vec<Part<M::Picture>> = Vec::with_capacity(ready.items.len() * 2 + 1);
+            for (text, item) in texts.iter().zip(&ready.items) {
+                parts.push(Part::Text(text.clone()));
+                parts.push(Part::Picture(&item.picture));
+            }
+            parts.push(Part::Text(texts.pop().unwrap()));
+            self.read(&parts)?;
+            self.times[SEEN] = Timing { squares: total_squares, ..self.times[ENCODED] };
             // While it listens the model writes nothing, and goes on looking.
             (self.seen, self.looked, self.news, self.settle) = (Some(ready.frame.at), !self.hearing, true, None);
-            self.stood.text = false;
+            self.stood.text = ready.items.first().is_some_and(|i| i.region.is_some());
             // With a budget, the same picture may hold more that the model has not been given yet.
             if ready.after.left() > 0 && self.slot.is_none() {
                 (self.slot, self.times[SLOT]) = (Some(ready.frame), self.times[ENCODED]);
@@ -560,6 +869,7 @@ impl<M: Mind> Stream<M> {
         }
         let Some(frame) = self.slot.take_if(|f| f.at >= acted_at) else { return Ok(false) };
         // Worked out on a copy: the model's screen moves on when the model reads, and this may never be read.
+        let first_frame = self.shown.has().is_none();
         let mut after = self.shown.clone();
         let squares = after.frame(&frame.image).squares;
         self.dropped_frames += self.encoded.take().is_some() as usize;
@@ -568,32 +878,90 @@ impl<M: Mind> Stream<M> {
             self.shown = after;
             return Ok(false);
         }
-        let picture = self.mind.encode(&frame.image, &squares)?;
-        self.encoded = Some(Ready { frame, squares, picture, after });
+        let items = match self.set.frame_mode {
+            FrameMode::Squares => {
+                let picture = self.mind.encode(&frame.image, &squares)?;
+                vec![ReadyItem { region: None, squares: squares.len(), picture }]
+            }
+            FrameMode::Regions => {
+                let (cols, rows) = (frame.image.width / UNIT, frame.image.height / UNIT);
+                if first_frame {
+                    let picture = self.mind.encode_full(&frame.image)?;
+                    vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]
+                } else {
+                    match cluster_regions(&squares, cols, rows, self.set.region_cfg) {
+                        RegionPlan::None => {
+                            self.shown = after;
+                            return Ok(false);
+                        }
+                        RegionPlan::Full => {
+                            let picture = self.mind.encode_full(&frame.image)?;
+                            after.sync_full(&frame.image);
+                            vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]
+                        }
+                        RegionPlan::Crops(crops) => {
+                            let mut out = Vec::with_capacity(crops.len());
+                            for reg in crops {
+                                let crop = frame.image.crop(reg.cols.clone(), reg.rows.clone(), UNIT)?;
+                                let picture = self.mind.encode_full(&crop)?;
+                                after.sync_region(&frame.image, reg.cols.clone(), reg.rows.clone());
+                                out.push(ReadyItem { region: Some((false, reg.rect)), squares: reg.squares(), picture });
+                            }
+                            out
+                        }
+                    }
+                }
+            }
+        };
+        self.encoded = Some(Ready { frame, squares, items, after });
         self.times[ENCODED] = self.times[SLOT];
         Ok(true)
     }
 
     // ------------------------------------------------------------ writing
 
-    /// Gives the model its turn. Each turn opens with a thought, which the model may close at once: how much it
-    /// thinks is its own choice.
+    /// Gives the model its turn. Depending on `ThinkMode`, either opens `<think>` with a turn budget or prefills
+    /// `<think></think>` (matching `encoding_qwen4.py`) to skip thinking immediately.
     fn open(&mut self, now: f64) -> Result<()> {
         let (opened, before) = (self.mind.mark(), self.stood);
         let close = if before.input { END } else { before.owed };
-        let ids = self.tok.scaffold(&format!("{close}{START}assistant\n<think>"));
+        let (skip_think, thought_limit) = match self.set.think_mode {
+            ThinkMode::Auto => (false, self.set.max_thought),
+            ThinkMode::Off => (true, 0),
+            ThinkMode::Adaptive { followup_max } => {
+                if self.asked {
+                    (false, self.set.max_thought)
+                } else {
+                    (followup_max == 0, followup_max.min(self.set.max_thought))
+                }
+            }
+        };
+        let opener = if skip_think { "<think></think>" } else { "<think>" };
+        let ids = self.tok.scaffold(&format!("{close}{START}assistant\n{opener}"));
         self.read(&[Part::Text(ids)])?;
         self.stood = Stood { input: false, text: false, owed: "" };
-        self.turn = Some(Turn { opened, before, part: Writing::Thought { tokens: 0 }, note: Opening { at: now, ..Opening::default() } });
+        self.turn = Some(Turn {
+            opened,
+            before,
+            part: if skip_think { Writing::Words } else { Writing::Thought { tokens: 0 } },
+            note: Opening { at: now, ..Opening::default() },
+            cancelled: false,
+            repeat_warned: false,
+            repeat_stopped: false,
+            thought_limit,
+            actions: vec![],
+        });
         (self.news, self.asked) = (false, false);
         self.partial.clear();
+        self.turn_said.clear();
         Ok(())
     }
 
     fn write_token(&mut self, now: f64, out: &mut Vec<Out>) -> Result<()> {
         let mut turn = self.turn.take().expect("only called while the model is writing");
         match turn.part {
-            Writing::Thought { tokens } if tokens >= self.set.max_thought => {
+            Writing::Thought { tokens } if tokens >= turn.thought_limit => {
+                self.flush(out, false);
                 let ids = self.tok.scaffold("</think>");
                 self.read(&[Part::Text(ids)])?;
                 turn.part = Writing::Words;
@@ -644,25 +1012,63 @@ impl<M: Mind> Stream<M> {
                 let t = self.write()?;
                 if t == self.call_close {
                     let text = String::from_utf8_lossy(&self.call).into_owned();
-                    match Action::parse(&text) {
+                    let resolved = Action::parse_with_region(&text).and_then(|(a, r)| a.resolve(r, &self.regions));
+                    match resolved {
                         Some(action) if self.cancels < self.set.max_cancels && self.target_moved(&action) => {
                             // What it pointed at has changed since it looked. The call is taken back, and it gets
                             // another opening once it has seen the change.
                             self.cancels += 1;
                             self.back(mark)?;
                             out.push(Out::Cancelled(action.short()));
+                            turn.cancelled = true;
                             self.finish(turn, END, now, out)?;
                             self.news = true;
                             return Ok(());
                         }
                         Some(action) => {
-                            let id = self.next_id;
-                            self.next_id += 1;
-                            self.pending.push(id);
-                            self.cancels = 0;
-                            turn.note.calls += 1;
-                            turn.note.first.get_or_insert(now);
-                            out.push(Out::Act { id, action });
+                            let repeats = if self.set.max_repeats > 0 {
+                                match &mut self.last_action {
+                                    Some((prev, n)) if *prev == action => {
+                                        *n += 1;
+                                        *n
+                                    }
+                                    slot => {
+                                        *slot = Some((action.clone(), 1));
+                                        1
+                                    }
+                                }
+                            } else {
+                                1
+                            };
+                            let limit = match &action {
+                                Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
+                                _ => self.set.max_repeats,
+                            };
+                            if self.set.max_repeats > 0 && repeats > limit + 1 {
+                                self.back(mark)?;
+                                out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
+                                turn.repeat_stopped = true;
+                                self.last_action = None;
+                                self.finish(turn, END, now, out)?;
+                                return Ok(());
+                            } else if self.set.max_repeats > 0 && repeats > limit {
+                                turn.repeat_warned = true;
+                                out.push(Out::Cancelled(format!("repeated {}", action.short())));
+                                self.results.push_back(Some(format!(
+                                    "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
+                                    action.short(),
+                                    limit
+                                )));
+                            } else {
+                                let id = self.next_id;
+                                self.next_id += 1;
+                                self.pending.push(id);
+                                self.cancels = 0;
+                                turn.note.calls += 1;
+                                turn.note.first.get_or_insert(now);
+                                turn.actions.push(action.short());
+                                out.push(Out::Act { id, action });
+                            }
                         }
                         // The call stays where the model wrote it, and it is told that nothing came of it.
                         None => {
@@ -694,8 +1100,16 @@ impl<M: Mind> Stream<M> {
         self.flush(out, !matches!(turn.part, Writing::Thought { .. }));
         if turn.note.kept {
             self.stood = Stood { input: false, text: false, owed };
+            let said = std::mem::take(&mut self.turn_said);
+            if !said.trim().is_empty() {
+                self.push_history(format!("Assistant: {}", clip(said.trim(), 240)));
+            }
+            for act in turn.actions.drain(..) {
+                self.push_history(format!("Action: {act}"));
+            }
             out.push(Out::End);
         } else {
+            self.turn_said.clear();
             self.back(turn.opened)?;
             self.stood = turn.before;
             // Cut short before it had written anything, it did not choose to keep quiet.
@@ -704,6 +1118,14 @@ impl<M: Mind> Stream<M> {
             }
         }
         turn.note.until = now;
+        let done_acting = !turn.note.cut && turn.note.calls == 0 && turn.note.unread == 0 && !turn.cancelled && !turn.repeat_warned;
+        if turn.repeat_stopped {
+            self.active = false;
+            self.news = false;
+        } else if done_acting {
+            self.last_action = None;
+            self.active = false;
+        }
         self.openings.push(turn.note);
         self.looked = false;
         Ok(())
@@ -738,6 +1160,9 @@ impl<M: Mind> Stream<M> {
         if whole > 0 {
             let text = String::from_utf8_lossy(&self.partial[..whole]).into_owned();
             self.partial.drain(..whole);
+            if words {
+                self.turn_said.push_str(&text);
+            }
             out.push(if words { Out::Say(text) } else { Out::Think(text) });
         }
     }
@@ -747,6 +1172,9 @@ impl<M: Mind> Stream<M> {
         if !self.partial.is_empty() {
             let text = String::from_utf8_lossy(&self.partial).into_owned();
             self.partial.clear();
+            if words {
+                self.turn_said.push_str(&text);
+            }
             out.push(if words { Out::Say(text) } else { Out::Think(text) });
         }
     }
@@ -804,6 +1232,16 @@ impl<M: Mind> Stream<M> {
         }
         Ok(())
     }
+}
+
+/// Collapses newlines and truncates to at most `max_chars` Unicode scalar values for compact history summaries.
+fn clip(s: &str, max_chars: usize) -> String {
+    let single: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = single.chars().take(max_chars).collect();
+    if single.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Average difference, 0 to 255, in a small area around a point. The two pictures may differ in size.

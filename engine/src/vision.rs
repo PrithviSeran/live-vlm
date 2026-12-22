@@ -20,6 +20,109 @@ impl Image {
         ensure!(rgb.len() == width * height * 3, "image data does not match {width} x {height}");
         Ok(Self { width, height, rgb })
     }
+
+    /// Extracts a contiguous rectangular sub-image aligned to `unit`-pixel squares.
+    pub fn crop(&self, cols: std::ops::Range<usize>, rows: std::ops::Range<usize>, unit: usize) -> Result<Self> {
+        ensure!(cols.start < cols.end && rows.start < rows.end, "empty crop region");
+        let (x0, x1) = (cols.start * unit, cols.end * unit);
+        let (y0, y1) = (rows.start * unit, rows.end * unit);
+        ensure!(x1 <= self.width && y1 <= self.height, "crop {x0}..{x1} x {y0}..{y1} out of {}x{}", self.width, self.height);
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let src_stride = self.width * 3;
+        for y in y0..y1 {
+            let row = y * src_stride;
+            rgb.extend_from_slice(&self.rgb[row + x0 * 3..row + x1 * 3]);
+        }
+        Ok(Self { width: w, height: h, rgb })
+    }
+
+    /// Area-averages the image down to at most `max_width` pixels wide (preserving aspect ratio) and black-pads
+    /// right/bottom to multiples of `unit`. Returns `(padded_image, (active_width, active_height))`.
+    /// When `max_width == 0` or `self.width <= max_width`, pixels are kept unchanged (still padded if needed).
+    pub fn downscale_max_width(&self, max_width: usize, unit: usize) -> Result<(Self, (usize, usize))> {
+        ensure!(unit > 0 && self.width > 0 && self.height > 0, "invalid image {}x{} or unit {unit}", self.width, self.height);
+        let (cap_w, cap_h) = if max_width == 0 || self.width <= max_width {
+            (self.width, self.height)
+        } else {
+            let h = ((self.height as f64 * max_width as f64 / self.width as f64).round() as usize).max(1);
+            (max_width, h)
+        };
+        let (pic_w, pic_h) = (cap_w.next_multiple_of(unit), cap_h.next_multiple_of(unit));
+        if (cap_w, cap_h) == (self.width, self.height) && (pic_w, pic_h) == (self.width, self.height) {
+            return Ok((self.clone(), (cap_w, cap_h)));
+        }
+        if (cap_w, cap_h) == (self.width, self.height) {
+            let mut rgb = vec![0u8; pic_w * pic_h * 3];
+            for y in 0..self.height {
+                rgb[y * pic_w * 3..y * pic_w * 3 + self.width * 3]
+                    .copy_from_slice(&self.rgb[y * self.width * 3..(y + 1) * self.width * 3]);
+            }
+            return Ok((Self { width: pic_w, height: pic_h, rgb }, (cap_w, cap_h)));
+        }
+        // Separable exact box/area filter: horizontal pass into f32 buffer, then vertical pass into padded u8 output.
+        let spans = |src: usize, dst: usize| -> Vec<(usize, Vec<f32>)> {
+            let scale = src as f64 / dst as f64;
+            (0..dst)
+                .map(|d| {
+                    let lo = d as f64 * scale;
+                    let hi = (d + 1) as f64 * scale;
+                    let start = lo.floor() as usize;
+                    let end = (hi.ceil() as usize).min(src);
+                    let mut weights = Vec::with_capacity(end - start);
+                    let mut sum = 0.0f64;
+                    for s in start..end {
+                        let w = (hi.min((s + 1) as f64) - lo.max(s as f64)).max(0.0);
+                        weights.push(w as f32);
+                        sum += w;
+                    }
+                    let inv = (1.0 / sum.max(1e-12)) as f32;
+                    for w in &mut weights {
+                        *w *= inv;
+                    }
+                    (start, weights)
+                })
+                .collect()
+        };
+        let x_spans = spans(self.width, cap_w);
+        let y_spans = spans(self.height, cap_h);
+        let mut horiz = vec![0.0f32; self.height * cap_w * 3];
+        for y in 0..self.height {
+            let srow = &self.rgb[y * self.width * 3..(y + 1) * self.width * 3];
+            let drow = &mut horiz[y * cap_w * 3..(y + 1) * cap_w * 3];
+            for (dx, (start, weights)) in x_spans.iter().enumerate() {
+                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                for (k, &w) in weights.iter().enumerate() {
+                    let i = (start + k) * 3;
+                    r += srow[i] as f32 * w;
+                    g += srow[i + 1] as f32 * w;
+                    b += srow[i + 2] as f32 * w;
+                }
+                let o = dx * 3;
+                drow[o] = r;
+                drow[o + 1] = g;
+                drow[o + 2] = b;
+            }
+        }
+        let mut rgb = vec![0u8; pic_w * pic_h * 3];
+        for (dy, (start, weights)) in y_spans.iter().enumerate() {
+            let drow = &mut rgb[dy * pic_w * 3..dy * pic_w * 3 + cap_w * 3];
+            for dx in 0..cap_w {
+                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                let col = dx * 3;
+                for (k, &w) in weights.iter().enumerate() {
+                    let i = (start + k) * cap_w * 3 + col;
+                    r += horiz[i] * w;
+                    g += horiz[i + 1] * w;
+                    b += horiz[i + 2] * w;
+                }
+                drow[col] = r.round().clamp(0.0, 255.0) as u8;
+                drow[col + 1] = g.round().clamp(0.0, 255.0) as u8;
+                drow[col + 2] = b.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Ok((Self { width: pic_w, height: pic_h, rgb }, (cap_w, cap_h)))
+    }
 }
 
 /// The closest size the encoder accepts (sides are multiples of `unit`) after shrinking by `scale`.
@@ -257,4 +360,41 @@ pub fn image_positions(from: u32, rows: usize, cols: usize) -> (Positions, u32) 
 pub fn some_positions(from: u32, rows: usize, cols: usize, tokens: &[usize]) -> (Positions, u32) {
     let each = |f: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { tokens.iter().map(|t| from + f((t / cols) as u32, (t % cols) as u32)).collect() };
     ([each(&|_, _| 0), each(&|r, _| r), each(&|_, c| c)], from + rows.max(cols) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_max_width_area_averages_and_pads_to_unit() {
+        // 1920x1088 uniform color -> 1280x725 active, padded to 1280x736.
+        let img = Image::new(1920, 1088, vec![120; 1920 * 1088 * 3]).unwrap();
+        let (scaled, (cw, ch)) = img.downscale_max_width(1280, 32).unwrap();
+        assert_eq!((cw, ch), (1280, 725));
+        assert_eq!((scaled.width, scaled.height), (1280, 736));
+        // Active pixels match original value; padding rows are black (0).
+        assert_eq!(&scaled.rgb[(724 * 1280 + 640) * 3..][..3], &[120, 120, 120]);
+        assert_eq!(&scaled.rgb[(725 * 1280 + 640) * 3..][..3], &[0, 0, 0]);
+
+        // Exact 2x area average of a 4x4 checkerboard (0 and 200 -> 100).
+        let mut cb = vec![0u8; 64 * 64 * 3];
+        for y in 0..64 {
+            for x in 0..64 {
+                if (x + y) % 2 == 0 {
+                    cb[(y * 64 + x) * 3..][..3].fill(200);
+                }
+            }
+        }
+        let img = Image::new(64, 64, cb).unwrap();
+        let (half, (cw, ch)) = img.downscale_max_width(32, 32).unwrap();
+        assert_eq!((cw, ch), (32, 32));
+        assert_eq!((half.width, half.height), (32, 32));
+        assert!(half.rgb.iter().all(|&v| v == 100), "expected exact box average 100");
+
+        // No-op when max_width is 0 or >= width (and already UNIT-aligned).
+        let (same, cap) = img.downscale_max_width(0, 32).unwrap();
+        assert_eq!(cap, (64, 64));
+        assert!(same == img);
+    }
 }

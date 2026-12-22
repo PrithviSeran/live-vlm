@@ -29,6 +29,11 @@ pub const CHUNK: usize = 1920;
 const FINISHED: usize = 2;
 /// Its memory runs out after about twenty minutes of sound. After ten, it starts afresh at the next pause.
 const FRESH_AFTER: usize = 7500;
+/// Reset after 20 s (250 × 80 ms) of continuous VAD-confirmed silence so the 60 s sliding context (`context = 750`)
+/// never saturates on long quiet stretches.
+const RESET_AFTER_QUIET: usize = 250;
+/// Hard backstop: reset after 2 minutes of silence even if VAD stayed uncertain.
+const RESET_AFTER_IDLE_STEPS: usize = 1500;
 
 #[derive(Deserialize)]
 struct Config {
@@ -62,6 +67,8 @@ pub struct Ears {
     /// Whether anything has been said since the last pause.
     talking: bool,
     steps: usize,
+    /// Consecutive 80 ms steps with no active speech and VAD reporting silence.
+    quiet_steps: usize,
     /// How far behind the sound the words are, in seconds: the model's own look ahead.
     pub delay: f64,
     /// The same in pieces of sound, with one more for the word's end to show.
@@ -124,7 +131,7 @@ impl Ears {
         let state = State::new(1, (delay * 12.5) as usize, 0.0, sound, lm)?;
         let pieces = pieces(&std::fs::read(folder.join(&c.tokenizer_name))?)?;
         ensure!(pieces.len() == c.text_card, "{} word pieces, and the model writes {}", pieces.len(), c.text_card);
-        let mut ears = Self { state, pieces, device, rest: vec![], talking: false, steps: 0, delay, behind: (delay * 12.5) as usize + 1 };
+        let mut ears = Self { state, pieces, device, rest: vec![], talking: false, steps: 0, quiet_steps: 0, delay, behind: (delay * 12.5) as usize + 1 };
         // The first piece of sound is slow on a graphics card, which gets itself ready on it. Better now than later.
         ears.step(&[0.0; CHUNK])?;
         ears.fresh()?;
@@ -135,7 +142,7 @@ impl Ears {
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
         self.rest.clear();
-        (self.talking, self.steps) = (false, 0);
+        (self.talking, self.steps, self.quiet_steps) = (false, 0, 0);
         Ok(())
     }
 
@@ -145,7 +152,9 @@ impl Ears {
         self.rest.extend(sound);
         let (mut out, mut at) = (vec![], 0);
         while at + CHUNK <= self.rest.len() {
-            let chunk = Tensor::from_slice(&self.rest[at..at + CHUNK], (1, 1, CHUNK), &self.device)?;
+            let slice = &self.rest[at..at + CHUNK];
+            let chunk_peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
             let (words, finished) = self.step_tensor(chunk)?;
             self.talking |= !words.is_empty();
@@ -156,11 +165,33 @@ impl Ears {
                     out.extend(self.step(&[0.0; CHUNK])?.0.into_iter().map(Event::Word));
                 }
                 self.talking = false;
+                self.quiet_steps = 0;
                 out.push(Event::Pause);
                 if self.steps > FRESH_AFTER {
+                    let tail = self.rest.split_off(at);
                     self.fresh()?;
-                    return Ok(out);
+                    self.rest = tail;
+                    at = 0;
+                    continue;
                 }
+            } else if !self.talking {
+                if finished {
+                    self.quiet_steps += 1;
+                } else {
+                    self.quiet_steps = 0;
+                }
+                // Guard the 2-minute hard backstop with VAD-finished or near-silent audio so it never fires during
+                // the ~0.5 s audio_delay_seconds lookahead right after a user starts speaking.
+                let safe_hard_reset = self.steps >= RESET_AFTER_IDLE_STEPS && (finished || chunk_peak < 0.01);
+                if (self.quiet_steps >= RESET_AFTER_QUIET && self.steps > RESET_AFTER_QUIET) || safe_hard_reset {
+                    let tail = self.rest.split_off(at);
+                    self.fresh()?;
+                    self.rest = tail;
+                    at = 0;
+                    continue;
+                }
+            } else {
+                self.quiet_steps = 0;
             }
         }
         self.rest.drain(..at);

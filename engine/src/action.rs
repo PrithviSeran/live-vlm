@@ -14,7 +14,9 @@
 //! A position is one `[x, y]` pair and keys are a list of names, `["cmd", "s"]`. That is how Qwen's own computer
 //! tool takes them, and how stock Qwen4 writes them whatever it is told.
 
+use crate::patches::Rect;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub type Point = (u16, u16);
 
@@ -62,35 +64,55 @@ pub struct Tool {
     pub name: &'static str,
     pub about: &'static str,
     pub params: &'static [(&'static str, Kind)],
+    /// Whether this tool accepts an optional `region` integer parameter (default 0 = full screen).
+    pub uses_region: bool,
 }
 
 pub const TOOLS: [Tool; 7] = [
-    Tool { name: "click", about: "Click at a position on the screen.", params: &[("coordinate", Kind::Point)] },
-    Tool { name: "double_click", about: "Double-click at a position on the screen.", params: &[("coordinate", Kind::Point)] },
-    Tool { name: "right_click", about: "Right-click at a position on the screen.", params: &[("coordinate", Kind::Point)] },
-    Tool { name: "drag", about: "Press at one position, move to another and release.", params: &[("start_coordinate", Kind::Point), ("end_coordinate", Kind::Point)] },
-    Tool { name: "scroll", about: "Scroll at a position on the screen. A positive amount scrolls down, a negative one up.", params: &[("coordinate", Kind::Point), ("amount", Kind::Whole)] },
-    Tool { name: "type", about: "Type text with the keyboard, where the cursor is.", params: &[("text", Kind::Text)] },
-    Tool { name: "key", about: "Press a key, or several keys held together such as cmd and s.", params: &[("keys", Kind::Keys)] },
+    Tool { name: "click", about: "Click at a position on the screen.", params: &[("coordinate", Kind::Point)], uses_region: true },
+    Tool { name: "double_click", about: "Double-click at a position on the screen.", params: &[("coordinate", Kind::Point)], uses_region: true },
+    Tool { name: "right_click", about: "Right-click at a position on the screen.", params: &[("coordinate", Kind::Point)], uses_region: true },
+    Tool { name: "drag", about: "Press at one position, move to another and release.", params: &[("start_coordinate", Kind::Point), ("end_coordinate", Kind::Point)], uses_region: true },
+    Tool { name: "scroll", about: "Scroll at a position on the screen. A positive amount scrolls down, a negative one up.", params: &[("coordinate", Kind::Point), ("amount", Kind::Whole)], uses_region: true },
+    Tool { name: "type", about: "Type text with the keyboard, where the cursor is.", params: &[("text", Kind::Text)], uses_region: false },
+    Tool { name: "key", about: "Press a key, or several keys held together such as cmd and s.", params: &[("keys", Kind::Keys)], uses_region: false },
 ];
 
 impl Action {
-    /// Reads one finished call: everything between `<tool_call>` and `</tool_call>`. Anything not exactly right is
-    /// refused: a guess would be a wrong click.
+    /// Reads one finished call: everything between `<tool_call>` and `</tool_call>`. Rejects calls with a non-zero
+    /// `region` parameter; use [`Action::parse_with_region`] + [`Action::resolve`] when region crops are active.
     pub fn parse(call: &str) -> Option<Action> {
+        Self::parse_with_region(call).and_then(|(action, region)| (region == 0).then_some(action))
+    }
+
+    /// Reads one finished call, returning `(action, region_id)` where `region_id` defaults to `0` (full screen).
+    /// Accepts parameters in any order and rejects unknown, duplicate, or out-of-range values.
+    pub fn parse_with_region(call: &str) -> Option<(Action, usize)> {
         let rest = call.trim_matches(['\r', '\n', ' ']).strip_prefix("<function=")?;
         let (name, rest) = rest.split_once(">\n")?;
         let mut rest = rest.strip_suffix("</function>")?;
-        let wanted = TOOLS.iter().find(|t| t.name == name)?.params;
-        let mut values = vec![];
-        for &(key, _) in wanted {
-            rest = rest.strip_prefix("<parameter=")?.strip_prefix(key)?.strip_prefix(">\n")?;
-            let (value, after) = rest.split_once("\n</parameter>\n")?;
-            values.push(value);
-            rest = after;
+        let tool = TOOLS.iter().find(|t| t.name == name)?;
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        while !rest.is_empty() {
+            let after_open = rest.strip_prefix("<parameter=")?;
+            let (key, after_key) = after_open.split_once(">\n")?;
+            let (value, after_close) = after_key.split_once("\n</parameter>\n")?;
+            if seen.insert(key, value).is_some() {
+                return None;
+            }
+            rest = after_close;
         }
-        if !rest.is_empty() {
+        let region = match seen.remove("region") {
+            Some(v) if tool.uses_region => v.trim().parse::<usize>().ok()?,
+            Some(_) => return None,
+            None => 0,
+        };
+        if seen.len() != tool.params.len() {
             return None;
+        }
+        let mut values = Vec::with_capacity(tool.params.len());
+        for &(key, _) in tool.params {
+            values.push(*seen.get(key)?);
         }
         let number = |n: usize| values[n].trim().parse::<i32>().ok();
         let point = |n: usize| {
@@ -101,7 +123,7 @@ impl Action {
             let keys: Vec<String> = serde_json::from_str::<Vec<String>>(values[n].trim()).ok()?.iter().map(|k| k.trim().to_lowercase()).collect();
             (!keys.is_empty() && keys.iter().all(|k| !k.is_empty())).then_some(keys)
         };
-        match name {
+        let action = match name {
             "click" => point(0).map(Action::Click),
             "double_click" => point(0).map(Action::Double),
             "right_click" => point(0).map(Action::Right),
@@ -110,11 +132,34 @@ impl Action {
             "type" if !values[0].is_empty() => Some(Action::Type(values[0].into())),
             "key" => keys(0).map(Action::Key),
             _ => None,
+        }?;
+        Some((action, region))
+    }
+
+    /// Maps crop-local coordinates in `region` onto full-screen `0..=1000` coordinates using the session's active
+    /// region table. Returns `None` if `region` is out of range or superseded by a later full-screen refresh.
+    pub fn resolve(&self, region: usize, regions: &[Option<Rect>]) -> Option<Action> {
+        if region == 0 {
+            return Some(self.clone());
         }
+        let rect = (*regions.get(region)?)?;
+        Some(match self {
+            Action::Click(p) => Action::Click(rect.map(*p)),
+            Action::Double(p) => Action::Double(rect.map(*p)),
+            Action::Right(p) => Action::Right(rect.map(*p)),
+            Action::Drag(a, b) => Action::Drag(rect.map(*a), rect.map(*b)),
+            Action::Scroll(p, n) => Action::Scroll(rect.map(*p), *n),
+            Action::Type(_) | Action::Key(_) => return None,
+        })
     }
 
     /// The call as the model writes it, without the markers round it.
     pub fn call(&self) -> String {
+        self.call_in(None)
+    }
+
+    /// Same as [`Action::call`], including `<parameter=region>` whenever `region` is `Some(id)`.
+    pub fn call_in(&self, region: Option<usize>) -> String {
         // Lists are spaced the way the official code writes them.
         let point = |p: &Point| format!("[{}, {}]", p.0, p.1);
         let list = |keys: &[String]| format!("[{}]", keys.iter().map(|k| serde_json::Value::from(k.as_str()).to_string()).collect::<Vec<_>>().join(", "));
@@ -127,8 +172,14 @@ impl Action {
             Action::Type(text) => ("type", vec![text.clone()]),
             Action::Key(keys) => ("key", vec![list(keys)]),
         };
-        let keys = TOOLS.iter().find(|t| t.name == name).expect("every action has a tool").params;
-        let parameters: String = keys.iter().zip(values).map(|((key, _), value)| format!("<parameter={key}>\n{value}\n</parameter>\n")).collect();
+        let tool = TOOLS.iter().find(|t| t.name == name).expect("every action has a tool");
+        let mut parameters = String::new();
+        if let Some(id) = region.filter(|_| tool.uses_region) {
+            parameters.push_str(&format!("<parameter=region>\n{id}\n</parameter>\n"));
+        }
+        for ((key, _), value) in tool.params.iter().zip(values) {
+            parameters.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
+        }
         format!("\n<function={name}>\n{parameters}</function>\n")
     }
 
@@ -152,7 +203,11 @@ impl Action {
 
     /// The same as tokens, cut where the official code cuts: the markers, a line break, and the call between them.
     pub fn tokens(&self, tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
-        let call = self.call();
+        self.tokens_in(tok, None)
+    }
+
+    pub fn tokens_in(&self, tok: &crate::tokenizer::Tokenizer, region: Option<usize>) -> Vec<u32> {
+        let call = self.call_in(region);
         [tok.scaffold("<tool_call>\n"), tok.text(&call[1..]), tok.scaffold("</tool_call>")].concat()
     }
 
@@ -211,6 +266,9 @@ mod tests {
             call("click", &[("coordinate", "[5, 5, 5]")]),
             call("click", &[("x", "5"), ("y", "5")]),
             call("click", &[("coordinate", "[5, 5]"), ("z", "5")]),
+            call("click", &[("coordinate", "[5, 5]"), ("region", "-1")]),
+            call("click", &[("coordinate", "[5, 5]"), ("coordinate", "[5, 5]")]),
+            call("type", &[("text", "hi"), ("region", "1")]),
             call("Click", &[("coordinate", "[5, 5]")]),
             call("drag", &[("start_coordinate", "[5, 5]")]),
             call("scroll", &[("coordinate", "[5, 5]"), ("amount", "0")]),
@@ -223,7 +281,25 @@ mod tests {
             call("shell", &[("command", "rm -rf /")]),
             format!("{}and more", call("click", &[("coordinate", "[5, 5]")])),
         ] {
-            assert_eq!(Action::parse(&bad), None, "{bad:?}");
+            assert_eq!(Action::parse_with_region(&bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn region_calls_parse_and_resolve() {
+        let regions = vec![Some(Rect::FULL), None, Some(Rect { box_1000: [266, 176, 716, 617] })];
+        // Both parameter orders work.
+        let a = Action::Click((955, 160)).call_in(Some(2));
+        assert_eq!(Action::parse_with_region(&a), Some((Action::Click((955, 160)), 2)));
+        let a0 = Action::Click((100, 200)).call_in(Some(0));
+        assert_eq!(Action::parse_with_region(&a0), Some((Action::Click((100, 200)), 0)));
+        let rev = "<function=click>\n<parameter=coordinate>\n[955, 160]\n</parameter>\n<parameter=region>\n2\n</parameter>\n</function>";
+        assert_eq!(Action::parse_with_region(rev), Some((Action::Click((955, 160)), 2)));
+        // Resolve maps to full screen, rejects superseded (None) and out-of-range regions.
+        let (act, r) = Action::parse_with_region(&a).unwrap();
+        assert_eq!(act.resolve(r, &regions), Some(Action::Click((696, 247))));
+        assert_eq!(act.resolve(0, &regions), Some(Action::Click((955, 160))));
+        assert_eq!(act.resolve(1, &regions), None);
+        assert_eq!(act.resolve(9, &regions), None);
     }
 }

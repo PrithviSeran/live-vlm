@@ -9,6 +9,190 @@ use std::ops::Range;
 /// Pixels per model token, on each side.
 pub const UNIT: usize = 32;
 
+/// Normalized screen bounding box `[x0, y0, x1, y1]` in `0..=1000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub box_1000: [u16; 4],
+}
+
+impl Rect {
+    pub const FULL: Self = Self { box_1000: [0, 0, 1000, 1000] };
+
+    /// Maps crop-local `0..=1000` coordinates to full-screen `0..=1000` coordinates.
+    pub fn map(self, (rx, ry): (u16, u16)) -> (u16, u16) {
+        let [x0, y0, x1, y1] = self.box_1000;
+        let x = x0 as u32 + (rx as u32 * (x1 - x0) as u32 + 500) / 1000;
+        let y = y0 as u32 + (ry as u32 * (y1 - y0) as u32 + 500) / 1000;
+        (x.min(1000) as u16, y.min(1000) as u16)
+    }
+
+    pub fn contains(self, (x, y): (u16, u16)) -> bool {
+        let [x0, y0, x1, y1] = self.box_1000;
+        x >= x0 && x <= x1 && y >= y0 && y <= y1
+    }
+
+    /// Maps full-screen `0..=1000` coordinates into crop-local `0..=1000` coordinates if inside this rect.
+    pub fn unmap(self, (x, y): (u16, u16)) -> Option<(u16, u16)> {
+        let [x0, y0, x1, y1] = self.box_1000;
+        if !self.contains((x, y)) || x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let rx = ((x - x0) as u32 * 1000 + (x1 - x0) as u32 / 2) / (x1 - x0) as u32;
+        let ry = ((y - y0) as u32 * 1000 + (y1 - y0) as u32 / 2) / (y1 - y0) as u32;
+        Some((rx.min(1000) as u16, ry.min(1000) as u16))
+    }
+}
+
+/// One rectangular changed region on the square grid, with its normalized screen bounding box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub cols: Range<usize>,
+    pub rows: Range<usize>,
+    pub rect: Rect,
+}
+
+impl Region {
+    pub fn squares(&self) -> usize {
+        self.cols.len() * self.rows.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionConfig {
+    /// Maximum empty squares bridged between two changed squares in the same component.
+    pub gap: usize,
+    /// Padding squares added on each side of a component (clamped to screen bounds) to keep nearby labels visible.
+    pub pad: usize,
+    /// Maximum number of rectangular crops emitted per frame update.
+    pub max_regions: usize,
+    /// Fall back to a full-frame update when total cropped area reaches this fraction of the screen.
+    pub fallback_ratio: f32,
+}
+
+impl Default for RegionConfig {
+    fn default() -> Self {
+        Self { gap: 2, pad: 1, max_regions: 3, fallback_ratio: 0.50 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionPlan {
+    None,
+    Full,
+    Crops(Vec<Region>),
+}
+
+/// Groups changed square indices into 1..=`max_regions` tight, padded rectangular crops, or falls back to `Full`
+/// when total cropped area covers at least `fallback_ratio` of the screen.
+pub fn cluster_regions(changed: &[usize], cols: usize, rows: usize, cfg: RegionConfig) -> RegionPlan {
+    if changed.is_empty() || cols == 0 || rows == 0 {
+        return RegionPlan::None;
+    }
+    let total = cols * rows;
+    if changed.len() as f32 >= cfg.fallback_ratio * total as f32 {
+        return RegionPlan::Full;
+    }
+    let mut grid = vec![false; total];
+    let mut seeds = Vec::with_capacity(changed.len());
+    for &s in changed {
+        if s < total && !grid[s] {
+            grid[s] = true;
+            seeds.push(s);
+        }
+    }
+    if seeds.is_empty() {
+        return RegionPlan::None;
+    }
+    let reach = cfg.gap + 1;
+    let mut boxes: Vec<[usize; 4]> = vec![];
+    let mut stack = vec![];
+    for start in seeds {
+        if !grid[start] {
+            continue;
+        }
+        grid[start] = false;
+        stack.push(start);
+        let (mut c0, mut c1, mut r0, mut r1) = (start % cols, start % cols, start / cols, start / cols);
+        while let Some(idx) = stack.pop() {
+            let (cx, cy) = (idx % cols, idx / cols);
+            (c0, c1, r0, r1) = (c0.min(cx), c1.max(cx), r0.min(cy), r1.max(cy));
+            for ny in cy.saturating_sub(reach)..=(cy + reach).min(rows - 1) {
+                for nx in cx.saturating_sub(reach)..=(cx + reach).min(cols - 1) {
+                    let nb = ny * cols + nx;
+                    if grid[nb] {
+                        grid[nb] = false;
+                        stack.push(nb);
+                    }
+                }
+            }
+        }
+        boxes.push([
+            c0.saturating_sub(cfg.pad),
+            (c1 + 1 + cfg.pad).min(cols),
+            r0.saturating_sub(cfg.pad),
+            (r1 + 1 + cfg.pad).min(rows),
+        ]);
+    }
+
+    let area = |b: [usize; 4]| (b[1] - b[0]) * (b[3] - b[2]);
+    let unite = |a: [usize; 4], b: [usize; 4]| [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])];
+    let overlaps = |a: [usize; 4], b: [usize; 4]| a[0] < b[1] && b[0] < a[1] && a[2] < b[3] && b[2] < a[3];
+
+    let merge_overlaps = |boxes: &mut Vec<[usize; 4]>, cheap_ratio: bool| loop {
+        let mut merged = None;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                let u = unite(boxes[i], boxes[j]);
+                if overlaps(boxes[i], boxes[j]) || (cheap_ratio && area(u) * 4 <= 5 * (area(boxes[i]) + area(boxes[j]))) {
+                    merged = Some((i, j, u));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j, u)) = merged else { break };
+        boxes[i] = u;
+        boxes.swap_remove(j);
+    };
+
+    // Merge any overlapping boxes or pairs whose union wastes <= 25% extra area.
+    merge_overlaps(&mut boxes, true);
+
+    // Cap at `max_regions` by greedily merging the pair with smallest added area, then re-merging any new overlaps.
+    let cap = cfg.max_regions.max(1);
+    while boxes.len() > cap {
+        let mut best: Option<(usize, usize, usize, [usize; 4])> = None;
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                let u = unite(boxes[i], boxes[j]);
+                let added = area(u).saturating_sub(area(boxes[i]) + area(boxes[j]));
+                if best.is_none_or(|b| added < b.0) {
+                    best = Some((added, i, j, u));
+                }
+            }
+        }
+        let (_, i, j, u) = best.unwrap();
+        boxes[i] = u;
+        boxes.swap_remove(j);
+        merge_overlaps(&mut boxes, false);
+    }
+
+    let crop_total: usize = boxes.iter().copied().map(area).sum();
+    if crop_total as f32 >= cfg.fallback_ratio * total as f32 {
+        return RegionPlan::Full;
+    }
+    boxes.sort_unstable_by_key(|b| (b[2], b[0]));
+    let norm = |v: usize, max: usize| ((v * 1000 + max / 2) / max).min(1000) as u16;
+    let regions = boxes
+        .into_iter()
+        .map(|[c0, c1, r0, r1]| Region {
+            cols: c0..c1,
+            rows: r0..r1,
+            rect: Rect { box_1000: [norm(c0, cols), norm(r0, rows), norm(c1, cols), norm(r1, rows)] },
+        })
+        .collect();
+    RegionPlan::Crops(regions)
+}
+
 /// For each square of `unit` x `unit` pixels, row by row: how far it is from the same square of the other picture, as
 /// the root-mean-square difference of its values, 0 to 255. A typed letter comes to about 30, a faint flicker of every
 /// pixel to its own size, and no change to exactly 0.
@@ -361,6 +545,36 @@ impl Diff {
     /// The screen as the other side has it.
     pub fn has(&self) -> Option<&Image> {
         self.sent.as_ref()
+    }
+
+    /// Brings the entire stored screen into exact sync with `image` (used after sending a full-screen refresh).
+    pub fn sync_full(&mut self, image: &Image) {
+        let cols = image.width / self.unit;
+        let all = cols * (image.height / self.unit);
+        self.known = (0..all).map(|i| number(image, &self.powers, i % cols * self.unit, i / cols * self.unit)).collect();
+        (self.sent, self.waited, self.left) = (Some(image.clone()), vec![0; all], 0);
+    }
+
+    /// Brings all squares inside `cols x rows` into exact sync with `image` (used after sending a padded crop).
+    pub fn sync_region(&mut self, image: &Image, cols_range: Range<usize>, rows_range: Range<usize>) {
+        let Some(sent) = self.sent.as_mut().filter(|s| (s.width, s.height) == (image.width, image.height)) else {
+            return;
+        };
+        let (unit, cols, rows) = (self.unit, image.width / self.unit, image.height / self.unit);
+        let (side, row_bytes) = (unit * 3, image.width * 3);
+        let r_end = rows_range.end.min(rows);
+        let c_end = cols_range.end.min(cols);
+        for r in rows_range.start.min(r_end)..r_end {
+            for c in cols_range.start.min(c_end)..c_end {
+                let i = r * cols + c;
+                for y in r * unit..(r + 1) * unit {
+                    let at = y * row_bytes + c * side;
+                    sent.rgb[at..at + side].copy_from_slice(&image.rgb[at..at + side]);
+                }
+                self.known[i] = number(sent, &self.powers, c * unit, r * unit);
+                self.waited[i] = 0;
+            }
+        }
     }
 }
 
@@ -756,5 +970,39 @@ mod tests {
         assert!(screen == was, "a refused update changes nothing");
         apply(&mut screen, &moved(0..256, 8..256, 0, -8), &none, 32).unwrap();
         assert!(screen != was);
+    }
+
+    #[test]
+    fn region_clustering_and_rect_mapping() {
+        let cfg = RegionConfig::default();
+        assert_eq!(cluster_regions(&[], 20, 10, cfg), RegionPlan::None);
+
+        // Single square at corner (0, 0) pads to 2x2 clamped at (0, 0).
+        let RegionPlan::Crops(r) = cluster_regions(&[0], 20, 10, cfg) else { panic!("expected crops") };
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].cols.clone(), r[0].rows.clone()), (0..2, 0..2));
+        assert_eq!(r[0].rect.box_1000, [0, 0, 100, 200]);
+
+        // Two distant corners remain 2 separate crops, ordered top-to-bottom, left-to-right.
+        let RegionPlan::Crops(r) = cluster_regions(&[0, 199], 20, 10, cfg) else { panic!("expected crops") };
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].cols.clone(), r[0].rows.clone()), (0..2, 0..2));
+        assert_eq!((r[1].cols.clone(), r[1].rows.clone()), (18..20, 8..10));
+
+        // Four distant corners get capped at max_regions = 3.
+        let RegionPlan::Crops(r) = cluster_regions(&[0, 19, 180, 199], 20, 10, cfg) else { panic!("expected crops") };
+        assert_eq!(r.len(), 3);
+
+        // Large change >= 50% falls back to Full.
+        let half: Vec<usize> = (0..100).collect();
+        assert_eq!(cluster_regions(&half, 20, 10, cfg), RegionPlan::Full);
+
+        // Rect map / unmap round-trip.
+        let rect = Rect { box_1000: [266, 176, 716, 617] };
+        let screen = rect.map((955, 160));
+        assert_eq!(screen, (696, 247));
+        let back = rect.unmap(screen).unwrap();
+        assert!(back.0.abs_diff(955) <= 2 && back.1.abs_diff(160) <= 2);
+        assert_eq!(rect.unmap((10, 10)), None);
     }
 }

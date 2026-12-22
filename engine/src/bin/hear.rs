@@ -11,19 +11,25 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut ears, mut file, mut device) = (PathBuf::from("assets/stt"), None, "cpu".to_string());
+    let (mut ears, mut file, mut device, mut repeat_after) = (PathBuf::from("assets/stt"), None, "cpu".to_string(), 0usize);
     while let Some(a) = args.next() {
         let value = args.next().with_context(|| format!("{a} needs a value"))?;
         match a.as_str() {
             "--ears" => ears = value.into(),
             "--wav" => file = Some(value),
             "--device" => device = value,
+            "--repeat-after" => repeat_after = value.parse()?,
             _ => bail!("unknown option {a}"),
         }
     }
     let file = file.context("--wav FILE is needed")?;
-    let mut sound = wav(&std::fs::read(&file).with_context(|| format!("reading {file}"))?)?;
-    let spoken = sound.len() as f64 / RATE as f64;
+    let clip = wav(&std::fs::read(&file).with_context(|| format!("reading {file}"))?)?;
+    let spoken = clip.len() as f64 / RATE as f64;
+    let mut sound = clip.clone();
+    if repeat_after > 0 {
+        sound.resize(sound.len() + repeat_after * RATE, 0.0);
+        sound.extend_from_slice(&clip);
+    }
     // Quiet afterwards, as a microphone would go on giving.
     sound.resize(sound.len() + 3 * RATE, 0.0);
     let start = Instant::now();

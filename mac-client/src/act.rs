@@ -1,0 +1,311 @@
+//! Executes `engine::action::Action` on macOS via CoreGraphics `CGEvent`s.
+//! Requires Accessibility permission in System Settings > Privacy & Security > Accessibility.
+
+use anyhow::{Result, bail};
+use engine::action::Action;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::thread::sleep;
+use std::time::Duration;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+
+const HID_TAP: u32 = 0;
+const LEFT_DOWN: u32 = 1;
+const LEFT_UP: u32 = 2;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
+const MOUSE_MOVED: u32 = 5;
+const LEFT_DRAGGED: u32 = 6;
+const BTN_LEFT: u32 = 0;
+const BTN_RIGHT: u32 = 1;
+const FIELD_CLICK_STATE: u32 = 1;
+const SCROLL_UNIT_LINE: u32 = 1;
+
+const FLAG_SHIFT: u64 = 1 << 17;
+const FLAG_CTRL: u64 = 1 << 18;
+const FLAG_ALT: u64 = 1 << 19;
+const FLAG_CMD: u64 = 1 << 20;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventCreateMouseEvent(source: CGEventSourceRef, kind: u32, pos: CGPoint, button: u32) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, down: bool) -> CGEventRef;
+    fn CGEventKeyboardSetUnicodeString(event: CGEventRef, len: usize, chars: *const u16);
+    fn CGEventCreateScrollWheelEvent(source: CGEventSourceRef, units: u32, wheel_count: u32, wheel1: i32) -> CGEventRef;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+/// Verifies macOS Accessibility permission so `CGEventPost` is allowed to drive mouse & keyboard.
+pub fn check_access() -> Result<()> {
+    // Safety: read-only system trust query.
+    if !unsafe { AXIsProcessTrusted() } {
+        bail!("no Accessibility permission. Allow it in System Settings > Privacy & Security > Accessibility, for the app/terminal this was started from");
+    }
+    Ok(())
+}
+
+fn post_mouse(kind: u32, pos: CGPoint, button: u32, clicks: Option<i64>) -> Result<()> {
+    // Safety: creates, posts, and releases a standalone CoreGraphics mouse event.
+    unsafe {
+        let ev = CGEventCreateMouseEvent(null_mut(), kind, pos, button);
+        if ev.is_null() {
+            bail!("CGEventCreateMouseEvent returned null");
+        }
+        if let Some(c) = clicks {
+            CGEventSetIntegerValueField(ev, FIELD_CLICK_STATE, c);
+        }
+        CGEventPost(HID_TAP, ev);
+        CFRelease(ev);
+    }
+    Ok(())
+}
+
+fn post_key(keycode: u16, down: bool, flags: u64) -> Result<()> {
+    // Safety: creates, posts, and releases a standalone CoreGraphics keyboard event.
+    unsafe {
+        let ev = CGEventCreateKeyboardEvent(null_mut(), keycode, down);
+        if ev.is_null() {
+            bail!("CGEventCreateKeyboardEvent returned null");
+        }
+        CGEventSetFlags(ev, flags);
+        CGEventPost(HID_TAP, ev);
+        CFRelease(ev);
+    }
+    Ok(())
+}
+
+fn post_unicode(chunk: &[u16]) -> Result<()> {
+    // Safety: creates, attaches valid UTF-16 slice (<=16 units), posts, and releases keyboard events.
+    unsafe {
+        for down in [true, false] {
+            let ev = CGEventCreateKeyboardEvent(null_mut(), 0, down);
+            if ev.is_null() {
+                bail!("CGEventCreateKeyboardEvent returned null");
+            }
+            CGEventKeyboardSetUnicodeString(ev, chunk.len(), chunk.as_ptr());
+            CGEventPost(HID_TAP, ev);
+            CFRelease(ev);
+        }
+    }
+    Ok(())
+}
+
+fn post_scroll(lines: i32) -> Result<()> {
+    // Safety: creates, posts, and releases a vertical scroll wheel event.
+    unsafe {
+        let ev = CGEventCreateScrollWheelEvent(null_mut(), SCROLL_UNIT_LINE, 1, lines);
+        if ev.is_null() {
+            bail!("CGEventCreateScrollWheelEvent returned null");
+        }
+        CGEventPost(HID_TAP, ev);
+        CFRelease(ev);
+    }
+    Ok(())
+}
+
+/// Maps one normalized `0..=1000` coordinate from the `UNIT`-padded picture (`0..pic`) through the active captured
+/// region (`0..cap`) onto logical macOS screen points (`0..log`).
+pub fn map_axis(p: u16, pic: usize, cap: usize, log: usize) -> f64 {
+    if log == 0 {
+        return 0.0;
+    }
+    let px = (p as f64 / 1000.0) * pic.max(1).saturating_sub(1) as f64;
+    let pt = px * (log as f64 / cap.max(1) as f64);
+    pt.clamp(0.0, log.saturating_sub(1) as f64)
+}
+
+/// Maps normalized `0..=1000` `(x, y)` coordinates onto logical macOS screen points `(x, y)`.
+pub fn map_point(p: (u16, u16), picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> (f64, f64) {
+    (map_axis(p.0, picture.0, capture.0, logical.0), map_axis(p.1, picture.1, capture.1, logical.1))
+}
+
+/// Executes `action` on the live macOS desktop, mapping normalized `0..1000` coordinates through the padded picture
+/// and active capture dimensions to logical screen points.
+pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> Result<()> {
+    let coord = |p: (u16, u16)| {
+        let (x, y) = map_point(p, picture, capture, logical);
+        CGPoint { x, y }
+    };
+    match action {
+        Action::Click(p) => {
+            let pt = coord(*p);
+            post_mouse(MOUSE_MOVED, pt, BTN_LEFT, None)?;
+            sleep(Duration::from_millis(50));
+            post_mouse(LEFT_DOWN, pt, BTN_LEFT, Some(1))?;
+            sleep(Duration::from_millis(20));
+            post_mouse(LEFT_UP, pt, BTN_LEFT, Some(1))?;
+            sleep(Duration::from_millis(120));
+        }
+        Action::Double(p) => {
+            let pt = coord(*p);
+            post_mouse(MOUSE_MOVED, pt, BTN_LEFT, None)?;
+            sleep(Duration::from_millis(50));
+            for n in [1i64, 2] {
+                post_mouse(LEFT_DOWN, pt, BTN_LEFT, Some(n))?;
+                sleep(Duration::from_millis(15));
+                post_mouse(LEFT_UP, pt, BTN_LEFT, Some(n))?;
+                sleep(Duration::from_millis(30));
+            }
+            sleep(Duration::from_millis(120));
+        }
+        Action::Right(p) => {
+            let pt = coord(*p);
+            post_mouse(MOUSE_MOVED, pt, BTN_RIGHT, None)?;
+            sleep(Duration::from_millis(50));
+            post_mouse(RIGHT_DOWN, pt, BTN_RIGHT, Some(1))?;
+            sleep(Duration::from_millis(20));
+            post_mouse(RIGHT_UP, pt, BTN_RIGHT, Some(1))?;
+            sleep(Duration::from_millis(120));
+        }
+        Action::Drag(a, b) => {
+            let (pa, pb) = (coord(*a), coord(*b));
+            post_mouse(MOUSE_MOVED, pa, BTN_LEFT, None)?;
+            sleep(Duration::from_millis(50));
+            post_mouse(LEFT_DOWN, pa, BTN_LEFT, Some(1))?;
+            sleep(Duration::from_millis(20));
+            let steps = 12;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let pt = CGPoint { x: pa.x + (pb.x - pa.x) * t, y: pa.y + (pb.y - pa.y) * t };
+                post_mouse(LEFT_DRAGGED, pt, BTN_LEFT, None)?;
+                sleep(Duration::from_millis(10));
+            }
+            post_mouse(LEFT_UP, pb, BTN_LEFT, Some(1))?;
+            sleep(Duration::from_millis(120));
+        }
+        Action::Scroll(p, amount) => {
+            let pt = coord(*p);
+            post_mouse(MOUSE_MOVED, pt, BTN_LEFT, None)?;
+            sleep(Duration::from_millis(50));
+            // Action::Scroll positive = scroll down; macOS wheel positive = scroll up.
+            post_scroll(amount.saturating_mul(-3))?;
+        }
+        Action::Type(text) => {
+            let mut buf: Vec<u16> = Vec::with_capacity(16);
+            let flush = |b: &mut Vec<u16>| -> Result<()> {
+                if !b.is_empty() {
+                    post_unicode(b)?;
+                    b.clear();
+                    sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            };
+            for ch in text.chars() {
+                match ch {
+                    '\n' => {
+                        flush(&mut buf)?;
+                        post_key(0x24, true, 0)?;
+                        sleep(Duration::from_millis(10));
+                        post_key(0x24, false, 0)?;
+                    }
+                    '\t' => {
+                        flush(&mut buf)?;
+                        post_key(0x30, true, 0)?;
+                        sleep(Duration::from_millis(10));
+                        post_key(0x30, false, 0)?;
+                    }
+                    _ => {
+                        let mut enc = [0u16; 2];
+                        let s = ch.encode_utf16(&mut enc);
+                        if buf.len() + s.len() > 16 {
+                            flush(&mut buf)?;
+                        }
+                        buf.extend_from_slice(s);
+                    }
+                }
+            }
+            flush(&mut buf)?;
+        }
+        Action::Key(keys) => {
+            let mut flags = 0u64;
+            let mut main_keys = vec![];
+            for k in keys {
+                match k.as_str() {
+                    "cmd" | "command" | "meta" | "super" => flags |= FLAG_CMD,
+                    "ctrl" | "control" => flags |= FLAG_CTRL,
+                    "alt" | "opt" | "option" => flags |= FLAG_ALT,
+                    "shift" => flags |= FLAG_SHIFT,
+                    other => main_keys.push(keycode(other)?),
+                }
+            }
+            if main_keys.is_empty() {
+                bail!("key combo {keys:?} has only modifiers");
+            }
+            for code in main_keys {
+                post_key(code, true, flags)?;
+                sleep(Duration::from_millis(20));
+                post_key(code, false, flags)?;
+            }
+            sleep(Duration::from_millis(120));
+        }
+    }
+    Ok(())
+}
+
+/// US ANSI macOS virtual keycodes (`<HIToolbox/Events.h>`).
+fn keycode(name: &str) -> Result<u16> {
+    Ok(match name {
+        "a" => 0x00, "s" => 0x01, "d" => 0x02, "f" => 0x03, "h" => 0x04, "g" => 0x05, "z" => 0x06,
+        "x" => 0x07, "c" => 0x08, "v" => 0x09, "b" => 0x0B, "q" => 0x0C, "w" => 0x0D, "e" => 0x0E,
+        "r" => 0x0F, "y" => 0x10, "t" => 0x11, "1" => 0x12, "2" => 0x13, "3" => 0x14, "4" => 0x15,
+        "6" => 0x16, "5" => 0x17, "=" | "equal" => 0x18, "9" => 0x19, "7" => 0x1A, "-" | "minus" => 0x1B,
+        "8" => 0x1C, "0" => 0x1D, "]" => 0x1E, "o" => 0x1F, "u" => 0x20, "[" => 0x21, "i" => 0x22,
+        "p" => 0x23, "return" | "enter" => 0x24, "l" => 0x25, "j" => 0x26, "'" => 0x27, "k" => 0x28,
+        ";" => 0x29, "\\" => 0x2A, "," | "comma" => 0x2B, "/" | "slash" => 0x2C, "n" => 0x2D,
+        "m" => 0x2E, "." | "period" => 0x2F, "tab" => 0x30, "space" | " " => 0x31, "`" => 0x32,
+        "backspace" | "delete" => 0x33, "escape" | "esc" => 0x35,
+        "f1" => 0x7A, "f2" => 0x78, "f3" => 0x63, "f4" => 0x76, "f5" => 0x60, "f6" => 0x61,
+        "f7" => 0x62, "f8" => 0x64, "f9" => 0x65, "f10" => 0x6D, "f11" => 0x67, "f12" => 0x6F,
+        "forwarddelete" | "del" => 0x75, "home" => 0x73, "end" => 0x77,
+        "pageup" | "pgup" => 0x74, "pagedown" | "pgdn" => 0x79,
+        "left" | "arrowleft" => 0x7B, "right" | "arrowright" => 0x7C,
+        "down" | "arrowdown" => 0x7D, "up" | "arrowup" => 0x7E,
+        other => bail!("unknown key name {other:?}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_point_handles_native_and_downscaled_padded_displays() {
+        // Native 1920x1080 padded to 1920x1088.
+        let (x, y) = map_point((500, 500), (1920, 1088), (1920, 1080), (1920, 1080));
+        assert!((x - 959.5).abs() < 0.5 && (y - 543.5).abs() < 0.5, "{x}, {y}");
+
+        // Downscaled 1280x720 padded to 1280x736 on 1920x1080 logical display.
+        let (x, y) = map_point((500, 500), (1280, 736), (1280, 720), (1920, 1080));
+        assert!((x - 959.25).abs() < 1.0, "center x off: {x}");
+        // Bottom Dock item at logical y = 1050 -> capture y = 700 -> norm = 700 / 735 * 1000 = 952.
+        let (_, dock_y) = map_point((500, 952), (1280, 736), (1280, 720), (1920, 1080));
+        assert!((dock_y - 1050.0).abs() < 1.5, "dock y off: {dock_y}");
+        assert!((y - 551.25).abs() < 1.0, "mid y off: {y}");
+
+        // Boundaries & padding clamp.
+        assert_eq!(map_point((0, 0), (1280, 736), (1280, 720), (1920, 1080)), (0.0, 0.0));
+        assert_eq!(map_point((1000, 1000), (1280, 736), (1280, 720), (1920, 1080)), (1918.5, 1079.0));
+        assert_eq!(map_point((1000, 995), (1280, 736), (1280, 720), (1920, 1080)).1, 1079.0);
+    }
+}

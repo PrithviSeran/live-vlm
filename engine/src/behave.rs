@@ -17,10 +17,10 @@
 //! Nothing here changes the engine: the control and the taking-back are a wrapper round the model, outside `stream`.
 
 use crate::action::Action;
-use crate::patches::UNIT;
+use crate::patches::{Rect, UNIT};
 use crate::session::{Encoded, Session};
 use crate::standin::{Real, Scripted};
-use crate::stream::{Event, Frame, Mind, Out, Part, Settings, Stream};
+use crate::stream::{Event, Frame, FrameMode, Mind, Out, Part, Settings, Stream};
 use crate::tokenizer::Tokenizer;
 use crate::model::{Positions, text_positions};
 use crate::vision::{Image, some_positions};
@@ -102,8 +102,25 @@ impl Expect {
 
     /// The same as tokens, with the end of the turn.
     pub fn tokens(&self, tok: &Tokenizer, width: usize, height: usize) -> Vec<u32> {
+        self.tokens_in(tok, width, height, &[], false)
+    }
+
+    /// Ground-truth tokens for multi-step history. When `use_local` is true (region-crop Variant B) and a click/scroll
+    /// target falls inside the most recent active non-full crop region, formats the call with `region = id` and
+    /// crop-local coordinates so subsequent steps see consistent in-context examples.
+    pub fn tokens_in(&self, tok: &Tokenizer, width: usize, height: usize, regions: &[Option<Rect>], use_local: bool) -> Vec<u32> {
         let mut ids = match (self, self.action(width, height)) {
-            (_, Some(action)) => action.tokens(tok),
+            (_, Some(action)) => {
+                if use_local {
+                    if let Some((local, region)) = localize_action(&action, regions) {
+                        local.tokens_in(tok, Some(region))
+                    } else {
+                        action.tokens_in(tok, Some(0))
+                    }
+                } else {
+                    action.tokens(tok)
+                }
+            }
             (Expect::Speaks(words), _) => tok.text(words),
             _ => vec![],
         };
@@ -134,7 +151,12 @@ impl Expect {
     /// Whether what the model wrote is right. Of its actions only the first counts: that is the one that would fire
     /// first.
     pub fn met(&self, answer: &str, width: usize, height: usize) -> bool {
-        let (words, calls) = parts(answer);
+        self.met_in(answer, width, height, &[])
+    }
+
+    /// Same as [`Expect::met`], resolving any `region` parameter against `regions`.
+    pub fn met_in(&self, answer: &str, width: usize, height: usize, regions: &[Option<Rect>]) -> bool {
+        let (words, calls) = parts_in(answer, regions);
         let pixel = |p: u16, size: usize| p as usize * (size - 1) / 1000;
         match (self, calls.first()) {
             (Expect::Quiet, _) => answer.trim().is_empty(),
@@ -149,17 +171,49 @@ impl Expect {
     }
 }
 
+/// If `action` targets a point inside an active non-full crop region (newest first), returns `(crop_local_action, id)`.
+fn localize_action(action: &Action, regions: &[Option<Rect>]) -> Option<(Action, usize)> {
+    let find = |p: (u16, u16)| {
+        regions.iter().enumerate().skip(1).rev().find_map(|(id, rect)| {
+            let r = (*rect)?;
+            if r == Rect::FULL {
+                return None;
+            }
+            r.unmap(p).map(|local| (local, id))
+        })
+    };
+    match *action {
+        Action::Click(p) => find(p).map(|(lp, id)| (Action::Click(lp), id)),
+        Action::Double(p) => find(p).map(|(lp, id)| (Action::Double(lp), id)),
+        Action::Right(p) => find(p).map(|(lp, id)| (Action::Right(lp), id)),
+        Action::Scroll(p, n) => find(p).map(|(lp, id)| (Action::Scroll(lp, n), id)),
+        _ => None,
+    }
+}
+
 /// What the model wrote, taken apart: its words up to the first call, and each call it made, or nothing in place of
 /// one that cannot be read.
 pub fn parts(answer: &str) -> (String, Vec<Option<Action>>) {
+    parts_in(answer, &[])
+}
+
+pub fn parts_in(answer: &str, regions: &[Option<Rect>]) -> (String, Vec<Option<Action>>) {
     let mut pieces = answer.split("<tool_call>");
     let words = pieces.next().unwrap_or("").to_string();
-    (words, pieces.map(|p| Action::parse(p.split("</tool_call>").next().unwrap_or(p))).collect())
+    let resolve = |p: &str| {
+        let raw = p.split("</tool_call>").next().unwrap_or(p);
+        Action::parse_with_region(raw).and_then(|(a, r)| a.resolve(r, regions))
+    };
+    (words, pieces.map(resolve).collect())
 }
 
 /// What the model wrote, in one short line for people to read.
 pub fn brief(answer: &str) -> String {
-    let (words, calls) = parts(answer);
+    brief_in(answer, &[])
+}
+
+pub fn brief_in(answer: &str, regions: &[Option<Rect>]) -> String {
+    let (words, calls) = parts_in(answer, regions);
     let mut out: Vec<String> = vec![];
     if !words.trim().is_empty() {
         out.push(format!("says {:?}", words.trim().chars().take(60).collect::<String>()));
@@ -171,7 +225,11 @@ pub fn brief(answer: &str) -> String {
 /// Whether two answers come to the same thing. Two clicks count as the same within 15 of the 1000 units, about the
 /// size of a small button. Without an action, both spoke or both kept quiet.
 pub fn same(a: &str, b: &str) -> bool {
-    let ((said_a, calls_a), (said_b, calls_b)) = (parts(a), parts(b));
+    same_in(a, &[], b, &[])
+}
+
+pub fn same_in(a: &str, a_regions: &[Option<Rect>], b: &str, b_regions: &[Option<Rect>]) -> bool {
+    let ((said_a, calls_a), (said_b, calls_b)) = (parts_in(a, a_regions), parts_in(b, b_regions));
     match (calls_a.first(), calls_b.first()) {
         (Some(Some(Action::Click(p))), Some(Some(Action::Click(q)))) => p.0.abs_diff(q.0) <= 15 && p.1.abs_diff(q.1) <= 15,
         (Some(Some(a)), Some(Some(b))) => a == b,
@@ -233,7 +291,7 @@ impl Given for Real {
 
 impl Given for Scripted {
     fn given(&mut self, token: u32) -> Result<()> {
-        self.log.push(token);
+        self.push_given(token);
         Ok(())
     }
 
@@ -251,6 +309,10 @@ pub enum Shown {
     Whole,
     /// The squares that changed, with the values the encoder gives them when it is given the whole screen.
     Placed,
+    /// Tight padded rectangular crops prefixed with `[x0, y0, x1, y1]` bboxes; full-screen click coordinates (Variant A).
+    RegionsAbsolute,
+    /// Tight padded rectangular crops prefixed with region ID + bbox; optional `region=N` local click coordinates (Variant B).
+    Regions,
 }
 
 /// What the model did at one moment.
@@ -258,6 +320,9 @@ pub enum Shown {
 pub struct Answer {
     /// What it wrote after its thought, up to the end of its turn, before that was taken back.
     pub text: String,
+    /// Active regions at the moment this answer was produced (empty outside region-crop modes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Option<Rect>>,
     /// How many squares of the screen it was given before answering, and how many tokens it wrote.
     pub squares: usize,
     pub wrote: usize,
@@ -298,19 +363,19 @@ struct Notes {
 struct Forced<M: Given> {
     inner: M,
     tok: Arc<Tokenizer>,
-    /// The right answer for each step, as the model would write it, with the end of its turn.
-    right: Vec<Vec<u32>>,
+    /// Ground-truth expectations for each step and screen size (formatted dynamically when region-local is active).
+    expects: Vec<Expect>,
+    size: (usize, usize),
     notes: Arc<Mutex<Notes>>,
+    regions_now: Arc<Mutex<Vec<Option<Rect>>>>,
     /// Whatever squares the engine asks for, what the model is shown of them.
     shown: Shown,
     pending: VecDeque<u32>,
     /// Each place the loop may go back to, with how long the record was then.
     marks: Vec<(M::Mark, usize)>,
     thinking: bool,
-    /// The case's screens, to say which one a picture is of, and what the model was last shown: which screen, and
-    /// which squares.
+    /// The case's screens, to say which one a picture is of.
     screens: Vec<Arc<Image>>,
-    shown_last: (usize, Vec<usize>),
     /// How long the record was when the model's turn was opened.
     began: usize,
     open: Vec<u32>,
@@ -323,28 +388,45 @@ pub const LONGEST: usize = 128;
 
 impl<M: Given> Mind for Forced<M> {
     type Mark = M::Mark;
-    type Picture = M::Picture;
+    type Picture = (M::Picture, usize, Vec<usize>);
 
-    fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<M::Picture> {
+    fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
         let all: Vec<usize> = (0..(image.width / UNIT) * (image.height / UNIT)).collect();
         let start = Instant::now();
         let (picture, given) = match self.shown {
-            Shown::Squares => (self.inner.encode(image, squares)?, squares.to_vec()),
+            Shown::Squares | Shown::Regions | Shown::RegionsAbsolute => (self.inner.encode(image, squares)?, squares.to_vec()),
             Shown::Whole => (self.inner.encode(image, &all)?, all),
             Shown::Placed => {
                 let whole = self.inner.encode(image, &all)?;
                 (self.inner.keep(whole, squares)?, squares.to_vec())
             }
         };
+        self.inner.sync_picture(&picture)?;
         self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
         let screen = self.screens.iter().position(|s| **s == *image).context("the model was shown a picture that is not one of the case's screens")?;
-        self.shown_last = (screen, given);
-        Ok(picture)
+        Ok((picture, screen, given))
     }
 
-    fn read(&mut self, parts: &[Part<M::Picture>]) -> Result<()> {
+    fn encode_full(&mut self, image: &Image) -> Result<Self::Picture> {
         let start = Instant::now();
-        self.inner.read(parts)?;
+        let picture = self.inner.encode_full(image)?;
+        self.inner.sync_picture(&picture)?;
+        self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
+        let n = (image.width / UNIT) * (image.height / UNIT);
+        let screen = self.screens.iter().position(|s| **s == *image).unwrap_or(0);
+        Ok((picture, screen, (0..n).collect()))
+    }
+
+    fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()> {
+        let start = Instant::now();
+        let inner_parts: Vec<Part<M::Picture>> = parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(ids) => Part::Text(ids.clone()),
+                Part::Picture((pic, _, _)) => Part::Picture(pic),
+            })
+            .collect();
+        self.inner.read(&inner_parts)?;
         // The loop has gone on. Whatever was left of a forced answer is not wanted.
         self.pending.clear();
         let mut notes = self.notes.lock().unwrap();
@@ -353,17 +435,22 @@ impl<M: Given> Mind for Forced<M> {
             match part {
                 Part::Text(ids) => {
                     notes.log.extend(ids.iter().map(|&t| Item::Token(t)));
-                    // The loop opens every turn with a thought, and closes one that ran too long.
-                    if ids.ends_with(&self.open) {
+                    // The loop opens a turn either with `<think>` (adaptive/auto) or `<think></think>` (`ThinkMode::Off`
+                    // / `Adaptive { followup_max: 0 }`).
+                    let closed_len = self.open.len() + 1;
+                    if ids.len() >= closed_len && ids[ids.len() - closed_len..ids.len() - 1] == self.open[..] && ids[ids.len() - 1] == self.close {
+                        self.thinking = false;
+                        self.began = notes.log.len();
+                    } else if ids.ends_with(&self.open) {
                         self.thinking = true;
                         self.began = notes.log.len();
                     } else if ids.last() == Some(&self.close) {
                         self.thinking = false;
                     }
                 }
-                Part::Picture(_) => {
-                    notes.log.push(Item::Picture { screen: self.shown_last.0, squares: self.shown_last.1.clone() });
-                    notes.next.squares += self.shown_last.1.len();
+                Part::Picture((_, screen, squares)) => {
+                    notes.next.squares += squares.len();
+                    notes.log.push(Item::Picture { screen: *screen, squares: squares.clone() });
                 }
             }
         }
@@ -407,10 +494,20 @@ impl<M: Given> Mind for Forced<M> {
             let mut notes = self.notes.lock().unwrap();
             let step = notes.answers.len();
             let mut answer = std::mem::take(&mut notes.next);
+            let active_regions = self.regions_now.lock().unwrap().clone();
             (answer.text, answer.wrote, answer.write_s) = (self.tok.decode(&own), own.len(), start.elapsed().as_secs_f64());
+            if self.shown == Shown::Regions {
+                answer.regions = active_regions.clone();
+            }
             answer.before = notes.log[..self.began].to_vec();
             notes.answers.push(answer);
-            self.pending = self.right.get(step).cloned().unwrap_or_else(|| vec![self.end]).into();
+            let use_local = self.shown == Shown::Regions;
+            self.pending = self
+                .expects
+                .get(step)
+                .map(|e| e.tokens_in(&self.tok, self.size.0, self.size.1, &active_regions, use_local))
+                .unwrap_or_else(|| vec![self.end])
+                .into();
         }
         let t = self.pending.pop_front().unwrap();
         self.inner.given(t)?;
@@ -464,19 +561,24 @@ pub struct Outcome {
 /// What is said comes as speech does: a word every 0.3 seconds, and the pause noticed 0.6 seconds after the last one.
 /// A screen that changes on a step where something is said changes halfway through the phrase, so the model is given
 /// some words, then squares, then the rest of the words, all in one turn.
-pub fn run<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings, case: &Case, screens: &[Arc<Image>], shown: Shown) -> Result<Outcome> {
+pub fn run<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], mut set: Settings, case: &Case, screens: &[Arc<Image>], shown: Shown) -> Result<Outcome> {
     let (width, height) = (screens[0].width, screens[0].height);
+    if matches!(shown, Shown::Regions | Shown::RegionsAbsolute) {
+        set.frame_mode = FrameMode::Regions;
+    }
     let notes = Arc::new(Mutex::new(Notes::default()));
+    let regions_now = Arc::new(Mutex::new(vec![Some(Rect::FULL)]));
     let forced = Forced {
         inner: mind,
-        right: case.steps.iter().map(|s| s.expect.tokens(&tok, width, height)).collect(),
+        expects: case.steps.iter().map(|s| s.expect.clone()).collect(),
+        size: (width, height),
         notes: notes.clone(),
+        regions_now: regions_now.clone(),
         shown,
         pending: VecDeque::new(),
         marks: vec![],
         thinking: false,
         screens: screens.to_vec(),
-        shown_last: (0, vec![]),
         began: 0,
         open: tok.scaffold("<think>"),
         close: tok.control("</think>")?,
@@ -511,6 +613,7 @@ pub fn run<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings
         }
         let answered = stream.openings.len();
         let (worked, out) = stream.step(now)?;
+        *regions_now.lock().unwrap() = stream.regions().to_vec();
         for o in &out {
             match o {
                 Out::Act { id, .. } => events.push((now + 0.03, Event::Performed { id: *id, at: now + 0.03 })),
@@ -619,8 +722,12 @@ pub fn knows(case: &Case, screens: &[Arc<Image>]) -> crate::standin::Script {
     }
     Box::new(move |context: &str| {
         // The instructions are not part of what happened, and neither is the turn being opened.
+        let already_closed = context.ends_with("<|im_start|>assistant\n<think></think>");
         let given = context.split_once("<|im_start|>user\n").map_or("", |c| c.1);
-        let given = given.strip_suffix("<|im_start|>assistant\n<think>").unwrap_or(given);
+        let given = given
+            .strip_suffix("<|im_start|>assistant\n<think></think>")
+            .or_else(|| given.strip_suffix("<|im_start|>assistant\n<think>"))
+            .unwrap_or(given);
         // Where each picture ends, and each word that was heard, with where it ends.
         let seen: Vec<usize> = given.match_indices("<|vision_end|>").map(|m| m.0).collect();
         let mut heard = vec![];
@@ -658,10 +765,11 @@ pub fn knows(case: &Case, screens: &[Arc<Image>]) -> crate::standin::Script {
             }
             now = Some((n, at));
         }
+        let prefix = if already_closed { "" } else { "</think>" };
         match now {
             // A turn of its own since then is its answer, whatever became of it.
-            Some((n, at)) if !given[at..].contains("<|im_start|>assistant") => format!("</think>{}<|im_end|>", moments[n].3),
-            _ => "</think><|im_end|>".into(),
+            Some((n, at)) if !given[at..].contains("<|im_start|>assistant") => format!("{prefix}{}<|im_end|>", moments[n].3),
+            _ => format!("{prefix}<|im_end|>"),
         }
     })
 }
@@ -697,9 +805,9 @@ pub fn compare(case: &Case, screens: &[Arc<Image>], whole: &Outcome, squares: &O
                 screen: step.screen.clone(),
                 expect: step.expect.line(width, height),
                 kind: step.expect.kind(),
-                whole_right: step.expect.met(&w.text, width, height),
-                squares_right: step.expect.met(&s.text, width, height),
-                same: same(&w.text, &s.text),
+                whole_right: step.expect.met_in(&w.text, width, height, &w.regions),
+                squares_right: step.expect.met_in(&s.text, width, height, &s.regions),
+                same: same_in(&w.text, &w.regions, &s.text, &s.regions),
                 whole: w,
                 squares: s,
             }
@@ -722,12 +830,12 @@ fn later_steps(steps: &[StepReport]) -> Vec<usize> {
 /// little. If it is as wrong as the engine's way, the language model cannot read part of a picture.
 pub fn three_ways(squares: &[StepReport], placed: &[StepReport]) -> String {
     let mark = |ok: bool| if ok { "right" } else { "WRONG" };
-    let short = |s: &str| brief(s).chars().take(26).collect::<String>();
+    let short = |s: &str| s.chars().take(26).collect::<String>();
     let mut out = format!("{:<22} {:>4}  {:<5} {:<26} {:<5} {:<26} {:<5} {}\n", "case", "step", "", "whole screen", "", "squares alone", "", "squares, encoded in the whole screen");
     for (s, p) in squares.iter().zip(placed) {
         out += &format!(
             "{:<22} {:>4}  {:<5} {:<26} {:<5} {:<26} {:<5} {}\n",
-            s.case, s.step, mark(s.whole_right), short(&s.whole.text), mark(s.squares_right), short(&s.squares.text), mark(p.squares_right), short(&p.squares.text)
+            s.case, s.step, mark(s.whole_right), short(&brief_in(&s.whole.text, &s.whole.regions)), mark(s.squares_right), short(&brief_in(&s.squares.text, &s.squares.regions)), mark(p.squares_right), short(&brief_in(&p.squares.text, &p.squares.regions))
         );
     }
     let later = later_steps(squares);
@@ -760,7 +868,7 @@ pub fn summary(steps: &[StepReport]) -> String {
     for s in steps {
         out += &format!(
             "{:<22} {:>4}  {:<24} {:<5} {:<30} {:<5} {:<30} {}\n",
-            s.case, s.step, short(&s.expect, 24), mark(s.whole_right), short(&brief(&s.whole.text), 30), mark(s.squares_right), short(&brief(&s.squares.text), 30),
+            s.case, s.step, short(&s.expect, 24), mark(s.whole_right), short(&brief_in(&s.whole.text, &s.whole.regions), 30), mark(s.squares_right), short(&brief_in(&s.squares.text, &s.squares.regions), 30),
             if s.same { "same" } else { "DIFFERENT" }
         );
     }

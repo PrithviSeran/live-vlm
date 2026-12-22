@@ -147,3 +147,37 @@ fn a_new_task_starts_from_the_saved_prompt() {
     b.add_text(&s.ids[..50]).unwrap();
     identical(&a, &b);
 }
+
+/// Verifies `Rows` aliasing safety across KV buffer reallocation (>256 tokens), interleaved images, nested snapshots,
+/// rollbacks, and multiple `restart()` compaction cycles: state must match the post-`set_base()` reference bit-for-bit.
+#[test]
+fn restart_is_bit_exact_across_rows_reallocation_and_repeated_cycles() {
+    let s = setup();
+    let (mut a, mut b) = (s.session(), s.session());
+    a.add_text(&s.ids[..50]).unwrap();
+    a.set_base().unwrap();
+    b.add_text(&s.ids[..50]).unwrap();
+
+    for cycle in 0..3 {
+        // Push past the initial 256-row capacity of `Rows` with both text and images so reallocation occurs.
+        a.add(&[Piece::Image(&s.picture(6, 6, cycle as f32)), Piece::Text(&s.ids[50..300])]).unwrap();
+        let snap = a.snapshot();
+        a.add_text(&s.ids[..180]).unwrap();
+        let _ = a.write(Pick::Best).unwrap();
+        a.rollback(snap).unwrap();
+        a.add(&[Piece::Image(&s.picture(5, 5, cycle as f32 + 10.0)), Piece::Text(&s.ids[..100])]).unwrap();
+        assert!(a.tokens() > 350, "cycle {cycle}: expected reallocation past 256 rows, got {}", a.tokens());
+
+        a.restart().unwrap();
+        assert_eq!(a.tokens(), 50);
+        assert!(a.rollback(snap).is_err(), "stale snapshot must be cleared by restart()");
+        identical(&a, &b);
+    }
+
+    // Subsequent generation after repeated restarts must match the untouched reference session token-for-token.
+    a.add_text(&s.ids[50..80]).unwrap();
+    b.add_text(&s.ids[50..80]).unwrap();
+    let (ga, gb): (Vec<_>, Vec<_>) = (0..12).map(|_| (a.write(Pick::Best).unwrap(), b.write(Pick::Best).unwrap())).unzip();
+    assert_eq!(ga, gb);
+    identical(&a, &b);
+}

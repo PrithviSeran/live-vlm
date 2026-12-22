@@ -35,6 +35,10 @@ pub struct Scripted {
     /// Lets time pass: moves a simulated clock, or really waits.
     pass: Box<dyn FnMut(f64) + Send>,
     pub log: Vec<u32>,
+    /// Cumulative token count (including picture tokens) at each prefix length of `log`.
+    cum_tokens: Vec<usize>,
+    /// Saved `log.len()` after system prompt for `restart()`.
+    base: Option<usize>,
     /// Where the model's current turn starts writing.
     turn: usize,
     reply: Option<Vec<u32>>,
@@ -43,11 +47,22 @@ pub struct Scripted {
 
 impl Scripted {
     pub fn new(tok: Arc<Tokenizer>, script: Script, speeds: Speeds, pass: Box<dyn FnMut(f64) + Send>) -> Result<Self> {
-        Ok(Self { end: tok.control("<|im_end|>")?, tok, script, speeds, pass, log: vec![], turn: 0, reply: None })
+        Ok(Self { end: tok.control("<|im_end|>")?, tok, script, speeds, pass, log: vec![], cum_tokens: vec![0], base: None, turn: 0, reply: None })
     }
 
     pub fn transcript(&self) -> String {
         self.tok.decode(&self.log)
+    }
+
+    /// Appends one forced token to `log`, keeping token-count accounting in sync.
+    pub fn push_given(&mut self, token: u32) {
+        self.push_entry(token, 1);
+    }
+
+    fn push_entry(&mut self, token: u32, cost: usize) {
+        let next = self.cum_tokens.last().copied().unwrap_or(0) + cost;
+        self.log.push(token);
+        self.cum_tokens.push(next);
     }
 }
 
@@ -63,18 +78,27 @@ impl Mind for Scripted {
         Ok(n)
     }
 
+    fn encode_full(&mut self, image: &Image) -> Result<usize> {
+        let n = (image.width / crate::patches::UNIT) * (image.height / crate::patches::UNIT);
+        (self.pass)(n as f64 / self.speeds.encode);
+        Ok(n)
+    }
+
     fn read(&mut self, parts: &[Part<usize>]) -> Result<()> {
         let mut n = 0;
         for p in parts {
             match p {
                 Part::Text(t) => {
                     n += t.len();
-                    self.log.extend(t);
+                    for &id in t {
+                        self.push_entry(id, 1);
+                    }
                 }
                 Part::Picture(size) => {
                     n += **size;
                     // One marker is enough to show in the transcript that a picture was here.
-                    self.log.push(self.tok.control("<|image_pad|>")?);
+                    let pad = self.tok.control("<|image_pad|>")?;
+                    self.push_entry(pad, **size);
                 }
             }
         }
@@ -91,7 +115,7 @@ impl Mind for Scripted {
         }
         let at = self.log.len() - self.turn;
         let t = self.reply.as_ref().and_then(|r| r.get(at)).copied().unwrap_or(self.end);
-        self.log.push(t);
+        self.push_entry(t, 1);
         Ok(t)
     }
 
@@ -112,7 +136,25 @@ impl Mind for Scripted {
 
     fn back(&mut self, (len, turn): (usize, usize)) -> Result<()> {
         self.log.truncate(len);
+        self.cum_tokens.truncate(len + 1);
         (self.turn, self.reply) = (turn, None);
+        Ok(())
+    }
+
+    fn context_tokens(&self) -> usize {
+        self.cum_tokens.last().copied().unwrap_or(0)
+    }
+
+    fn set_base(&mut self) -> Result<()> {
+        self.base = Some(self.log.len());
+        Ok(())
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        let base = self.base.ok_or_else(|| anyhow::anyhow!("no starting point was set"))?;
+        self.log.truncate(base);
+        self.cum_tokens.truncate(base + 1);
+        (self.turn, self.reply) = (base, None);
         Ok(())
     }
 }
@@ -132,6 +174,15 @@ impl Mind for Real {
     /// Whether that reads as well as the whole screen does is not known until the real model is tried.
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Encoded> {
         self.session.encode(&self.vision.prepare_only(image, squares)?)
+    }
+
+    fn encode_full(&mut self, image: &Image) -> Result<Encoded> {
+        self.session.encode(&self.vision.prepare(image)?)
+    }
+
+    fn sync_picture(&self, picture: &Encoded) -> Result<()> {
+        picture.tokens.device().synchronize()?;
+        Ok(())
     }
 
     fn read(&mut self, parts: &[Part<Encoded>]) -> Result<()> {
@@ -159,5 +210,17 @@ impl Mind for Real {
 
     fn back(&mut self, to: SnapshotId) -> Result<()> {
         self.session.rollback(to)
+    }
+
+    fn context_tokens(&self) -> usize {
+        self.session.tokens()
+    }
+
+    fn set_base(&mut self) -> Result<()> {
+        self.session.set_base()
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.session.restart()
     }
 }

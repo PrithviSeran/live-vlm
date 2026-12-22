@@ -1308,3 +1308,323 @@ fn speeds() {
         );
     }
 }
+
+#[test]
+fn region_crops_resolve_and_supersede_on_full_switch() {
+    let c = Clock::default();
+    let base = Image::new(256, 256, vec![20; 256 * 256 * 3]).unwrap();
+    // Small local change in square (col 5, row 5): pixels 160..192 x 160..192 -> padded 4..7 x 4..7 = [500, 500, 875, 875].
+    let mut local_change = base.clone();
+    for y in 160..192 {
+        for x in 160..192 {
+            local_change.rgb[(y * 256 + x) * 3..][..3].fill(220);
+        }
+    }
+    // Full screen switch (>50% changed).
+    let full_switch = Image::new(256, 256, vec![180; 256 * 256 * 3]).unwrap();
+
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let seen = after_system(ctx);
+        if seen.contains("Full screen (region 2") {
+            // Try stale region 1 (must be refused!) then valid region 2 and default region 0.
+            let stale = format!("<tool_call>{}</tool_call>", Action::Click((500, 500)).call_in(Some(1)));
+            let ok2 = format!("<tool_call>{}</tool_call>", Action::Click((200, 300)).call_in(Some(2)));
+            let ok0 = Action::Click((400, 500)).written();
+            format!("</think>{stale}{ok2}{ok0}<|im_end|>")
+        } else if seen.contains("Changed region 1 [500, 500, 875, 875]:") {
+            // Click center [500, 500] inside region 1 -> resolves to full-screen [688, 688].
+            format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(1)))
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() };
+    let sys = engine::prompt::tokens_for(&TOK, engine::prompt::PromptMode::RegionsLocal);
+    let mut stream = engine::stream::Stream::new(mind, TOK.clone(), &sys, set, None).unwrap();
+    let deliver_and_drain = |s: &mut engine::stream::Stream<_>, t0: f64, img: Image, out: &mut Vec<Out>| {
+        s.deliver(Event::Frame(Frame { at: t0, image: Arc::new(img) }), t0).unwrap();
+        let mut t = t0;
+        for _ in 0..500 {
+            let (worked, step_out) = s.step(t).unwrap();
+            for o in step_out {
+                if let Out::Act { id, .. } = &o {
+                    s.deliver(Event::Performed { id: *id, at: t + 0.01 }, t + 0.01).unwrap();
+                }
+                out.push(o);
+            }
+            if !worked {
+                break;
+            }
+            t += 0.02;
+        }
+    };
+    let mut out = vec![];
+    deliver_and_drain(&mut stream, 0.0, base, &mut out);
+    deliver_and_drain(&mut stream, 1.0, local_change, &mut out);
+    assert_eq!(stream.regions().len(), 2);
+    deliver_and_drain(&mut stream, 3.0, full_switch, &mut out);
+    // Region 1 must be superseded (None), region 2 is Full.
+    assert_eq!(stream.regions()[1], None);
+    assert_eq!(stream.regions()[2], Some(engine::patches::Rect::FULL));
+
+    let acts: Vec<Action> = out.into_iter().filter_map(|o| match o { Out::Act { action, .. } => Some(action), _ => None }).collect();
+    assert_eq!(acts, vec![Action::Click((688, 688)), Action::Click((200, 300)), Action::Click((400, 500))]);
+    // Stale region 1 call on full_switch was counted as unread.
+    assert!(stream.openings.last().unwrap().unread == 1);
+    check_format(&stream.mind.transcript());
+}
+
+#[test]
+fn live_holds_frames_while_speaking_and_stays_quiet_when_idle() {
+    let c = Clock::default();
+    let mut events = vec![
+        frame(0.0, &[]),
+        // Background motion while idle must neither be read nor trigger an opening.
+        frame(0.4, &[(100, 100, 120)]),
+        frame(0.8, &[(200, 200, 160)]),
+        // Background motion mid-sentence must be held until Pause, leaving speech unbroken.
+        frame(2.2, &[(300, 300, 200)]),
+        frame(2.6, &[(350, 350, 240)]),
+    ];
+    events.extend(spoken(2.0, "Check the weather please."));
+    // More background motion after the model answers without a tool call must stay quiet.
+    events.push(frame(6.0, &[(800, 800, 220)]));
+
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        if after_system(ctx).contains("Heard: Check the weather please.") {
+            "</think>Sunny tomorrow.<|im_end|>".into()
+        } else {
+            "</think>Unprompted!<|im_end|>".into()
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    // Before speech starts: baseline Frame 0 warmed, idle motion ignored, zero openings.
+    r.until(1.9);
+    assert_eq!(r.stream.openings.len(), 0, "opened while idle: {:?}", r.out);
+    assert_eq!(r.reads.len(), 1, "read idle frames beyond baseline Frame 0");
+
+    // After speech + pause + answer + post-answer background motion: exactly 1 opening, unbroken speech, 2 frames read.
+    r.until(8.0);
+    assert_eq!(r.stream.openings.len(), 1, "unexpected extra opening on idle motion: {:?}", r.out);
+    assert_eq!(r.reads.len(), 2, "expected baseline Frame 0 + 1 fresh frame after Pause");
+    assert_eq!(r.reads[1].1.held, Some(Hold::Hearing));
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Heard: Check the weather please.\nChanged region 1"), "speech split or missing fresh crop: {t}");
+    assert_eq!(r.sent().0, "Sunny tomorrow.");
+    check_format(&t);
+}
+
+#[test]
+fn live_repeat_guard_nudges_then_stops_degenerate_loop() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[]), typed(0.5, "Open Safari.")];
+    // Stubborn greedy model ignores everything and repeats Click(500, 500) every turn.
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        format!("{pre}Clicking.<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(0)))
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(20.0);
+
+    // Allowed twice (max_repeats = 2), nudged on 3rd (tool refusal), stopped on 4th.
+    assert_eq!(r.acts(), vec![Action::Click((500, 500)), Action::Click((500, 500))]);
+    assert_eq!(r.stream.openings.len(), 4, "loop did not terminate after nudge + stop");
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Not carried out: you already ran click 500 500 2 times in a row."), "{t}");
+    check_format(&t);
+}
+
+#[test]
+fn live_diff_threshold_ignores_faint_global_vibrancy_jitter() {
+    let c = Clock::default();
+    let base = screen(&[]);
+    // Shift every pixel on the entire screen by +2 (like macOS vibrancy/focus tint), plus one real UI change.
+    let mut jittered = (*base).clone();
+    for v in &mut jittered.rgb {
+        *v = v.saturating_add(2);
+    }
+    for y in 64..96 {
+        for x in 128..256 {
+            jittered.rgb[(y * jittered.width + x) * 3..][..3].fill(230);
+        }
+    }
+    let events = vec![shows(0.0, base), typed(0.5, "What changed?"), shows(0.4, Arc::new(jittered))];
+    let mind = scripted(&c, Speeds::TARGET, |_| "</think>A small bar appeared.<|im_end|>".into());
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    r.until(4.0);
+
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Changed region 1"), "expected tight crop instead of full screen: {t}");
+    assert!(!t.contains("Full screen (region 1"), "global +2 tint falsely triggered Full screen: {t}");
+    assert!(r.reads[1].1.squares < 40, "expected small crop, got {} squares", r.reads[1].1.squares);
+    check_format(&t);
+}
+
+#[test]
+fn compaction_tier1_idle_resets_regions_preserves_followup_and_stays_quiet() {
+    let c = Clock::default();
+    // Base frame (570 squares) + system (~1250 tok) + changed region + 2 turns -> crosses 1900-token idle limit.
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Find the blue button."),
+        frame(1.5, &[(200, 200, 220)]),
+        typed(3.0, "Open the second one."),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Open the second one.") {
+            // Must still remember prior exchange via the injected compaction recap!
+            assert!(body.contains("Context compacted (older screenshots cleared)."), "missing recap: {body}");
+            assert!(body.contains("Find the blue button."), "missing prior user request in recap: {body}");
+            assert!(body.contains("Found two buttons."), "missing prior assistant reply in recap: {body}");
+            assert!(body.contains("Region 0 [0, 0, 1000, 1000]:"), "missing fresh Region 0 after compaction: {body}");
+            "</think>Opening the second button.<|im_end|>".into()
+        } else if body.contains("Find the blue button.") {
+            "</think>Found two buttons.<|im_end|>".into()
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = SYSTEM.len() + 500;
+    set.compact_hard_tokens = 10_000;
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    r.until(2.5);
+    assert_eq!(r.stream.compactions, 1, "expected 1 idle compaction after first turn finished");
+    assert_eq!(r.stream.openings.len(), 1, "idle compaction must not trigger an unprompted turn");
+    assert_eq!(r.stream.regions().len(), 1, "regions must reset back to [FULL] after compaction");
+
+    r.until(5.0);
+    assert_eq!(r.stream.openings.len(), 2);
+    assert!(r.sent().0.contains("Opening the second button."), "{:?}", r.sent());
+    check_format(&r.stream.mind.transcript());
+}
+
+#[test]
+fn compaction_tier2_mid_task_preserves_goal_and_fresh_frame_without_looping() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[]), typed(0.5, "Complete the checkout.")];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Context compacted mid-task") {
+            assert!(body.contains("Current goal: Complete the checkout."), "missing goal: {body}");
+            assert!(body.contains("Action: click 500 500"), "missing prior action: {body}");
+            assert!(body.contains("Region 0 [0, 0, 1000, 1000]:"), "missing fresh Region 0: {body}");
+            format!("{pre}Checkout complete.<|im_end|>")
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(0)))
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = 10_000;
+    // Crosses hard limit right after the first tool turn + result -> triggers Tier 2 mid-task before second turn.
+    set.compact_hard_tokens = SYSTEM.len() + 500;
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(6.0);
+
+    assert_eq!(r.stream.compactions, 1, "expected exactly 1 mid-task compaction without looping");
+    assert_eq!(r.acts(), vec![Action::Click((500, 500))]);
+    assert!(r.sent().0.contains("Checkout complete."), "{:?}", r.sent());
+    check_format(&r.stream.mind.transcript());
+}
+
+#[test]
+fn think_mode_off_and_adaptive_match_qwen4_template() {
+    use engine::stream::ThinkMode;
+
+    // 1. ThinkMode::Off prefills `<think></think>` (no newline) and generates 0 thought tokens.
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        assert!(ctx.ends_with("<|im_start|>assistant\n<think></think>"), "unexpected opener: {ctx}");
+        if after_system(ctx).contains("Hello?") { "Direct answer.<|im_end|>".into() } else { "<|im_end|>".into() }
+    });
+    let set = Settings { think_mode: ThinkMode::Off, ..Settings::default() };
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Hello?")], None, set).with_a_client();
+    r.until(2.0);
+    assert_eq!(r.stream.openings.len(), 2);
+    assert!(r.stream.openings.iter().all(|o| o.thought == 0));
+    assert_eq!(r.sent().0, "Direct answer.");
+    check_format(&r.stream.mind.transcript());
+
+    // 2. ThinkMode::Adaptive { followup_max: 0 }: user turn opens `<think>` and thinks; follow-up tool turn prefills `<think></think>`.
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        if !after_system(ctx).contains("Click center.") {
+            return if ctx.ends_with("<think></think>") { "<|im_end|>".into() } else { "</think><|im_end|>".into() };
+        }
+        if ctx.ends_with("<|im_start|>assistant\n<think></think>") {
+            "Done clicking.<|im_end|>".into()
+        } else {
+            format!("plan step</think>{}<|im_end|>", Action::Click((500, 500)).written())
+        }
+    });
+    let set = Settings { think_mode: ThinkMode::Adaptive { followup_max: 0 }, ..Settings::default() };
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Click center.")], None, set).with_screen_that_reacts();
+    r.until(4.0);
+    let kept: Vec<_> = r.stream.openings.iter().filter(|o| o.kept).collect();
+    assert_eq!(kept.len(), 2);
+    assert!(kept[0].thought > 0, "user turn should think");
+    assert_eq!(kept[1].thought, 0, "follow-up tool turn should skip thinking");
+    assert_eq!(r.sent().0, "Done clicking.");
+    check_format(&r.stream.mind.transcript());
+
+    // 3. ThinkMode::Adaptive { followup_max: 4 }: follow-up tool turn caps thinking at 4 tokens.
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        if !after_system(ctx).contains("Click center.") {
+            return "</think><|im_end|>".into();
+        }
+        if ctx.ends_with("</think>") {
+            "Finished.<|im_end|>".into()
+        } else if after_system(ctx).contains("<|im_start|>tool") {
+            "one two three four five six seven eight nine ten".into()
+        } else {
+            format!("initial plan</think>{}<|im_end|>", Action::Click((500, 500)).written())
+        }
+    });
+    let set = Settings { think_mode: ThinkMode::Adaptive { followup_max: 4 }, ..Settings::default() };
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Click center.")], None, set).with_screen_that_reacts();
+    r.until(4.0);
+    let kept: Vec<_> = r.stream.openings.iter().filter(|o| o.kept).collect();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[1].thought, 4, "follow-up turn must be capped at followup_max=4");
+    assert_eq!(r.sent().0, "Finished.");
+    check_format(&r.stream.mind.transcript());
+}
+
+/// Regression test for adversarial HIGH #1: compaction must NEVER fire while an action is pending or while a
+/// freshly-read user utterance is waiting to be answered (prevents orphaned `<|im_start|>tool` and lost prompts).
+#[test]
+fn compaction_waits_for_pending_actions_and_unanswered_user_prompts() {
+    let c = Clock::default();
+    let long_prompt = "Please remember this exact verbatim identifier: TOKEN_ALPHA_99887766554433221100 and also ".repeat(4) + "TAIL_MARKER_XYZ.";
+    let prompt_for_script = long_prompt.clone();
+    let events = vec![frame(0.0, &[]), typed(0.2, "Start action."), typed(1.0, &long_prompt)];
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("TAIL_MARKER_XYZ.") {
+            // Verbatim prompt (>240 chars) MUST be visible in full before any compaction wipes it!
+            assert!(body.contains(&prompt_for_script), "verbatim user prompt was compacted away before answering: {body}");
+            "</think>Got your verbatim identifier.<|im_end|>".into()
+        } else {
+            format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(0)))
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = SYSTEM.len() + 500;
+    set.compact_hard_tokens = SYSTEM.len() + 500;
+    let mut r = Run::set(mind, &c, events, None, set);
+    // Hold action 0 in-flight until t = 2.5 (after user types long_prompt at t = 1.0).
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id: 0, .. } => vec![(now + 2.0, Event::Performed { id: 0, at: now + 2.0 })],
+        _ => vec![],
+    });
+    r.until(5.0);
+    assert!(r.sent().0.contains("Got your verbatim identifier."), "{:?}", r.sent());
+    // Compaction may run cleanly AFTER the pending action resolves and the turn finishes, never before.
+    check_format(&r.stream.mind.transcript());
+}

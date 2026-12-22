@@ -9,28 +9,34 @@ use screencapturekit::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// `(timestamp_s, padded_image, active_capture_dims)` kept together so readers never see torn dimensions.
+pub type Captured = (f64, Image, (usize, usize));
+
 pub trait Source {
-    /// In points, the units mouse positions use.
+    /// Logical display size in points, the units CoreGraphics mouse events use.
     fn size(&self) -> (usize, usize);
-    /// The newest picture not yet taken, with the time it was on screen. Waits a little for one. Every pixel is as it
-    /// was captured: nothing is scaled, and the picture is filled out to a whole number of squares.
-    fn newest(&self, wait: Duration) -> Option<(f64, Image)>;
+    /// Initial active captured pixel dimensions before `UNIT` black padding (equals `size()` unless downscaled).
+    fn capture_size(&self) -> (usize, usize) {
+        self.size()
+    }
+    /// The newest picture not yet taken, with the time it was on screen and its exact active `(cap_w, cap_h)`.
+    fn newest(&self, wait: Duration) -> Option<Captured>;
 }
 
-/// Holds one picture. A newer one replaces it, so nothing queues up.
+/// Holds one picture and its active capture dimensions together so readers never observe torn dimensions.
 #[derive(Default)]
 struct Slot {
-    newest: Mutex<Option<(f64, Image)>>,
+    newest: Mutex<Option<Captured>>,
     arrived: Condvar,
 }
 
 impl Slot {
-    fn put(&self, at: f64, image: Image) {
-        *self.newest.lock().unwrap() = Some((at, image));
+    fn put(&self, at: f64, image: Image, capture: (usize, usize)) {
+        *self.newest.lock().unwrap() = Some((at, image, capture));
         self.arrived.notify_one();
     }
 
-    fn take(&self, wait: Duration) -> Option<(f64, Image)> {
+    fn take(&self, wait: Duration) -> Option<Captured> {
         self.arrived.wait_timeout_while(self.newest.lock().unwrap(), wait, |n| n.is_none()).unwrap().0.take()
     }
 }
@@ -40,6 +46,7 @@ impl Slot {
 pub struct Screen {
     slot: Arc<Slot>,
     size: (usize, usize),
+    capture: (usize, usize),
     stream: SCStream,
 }
 
@@ -78,6 +85,9 @@ impl SCStreamOutputTrait for Receiver {
         let Some(buffer) = sample.pixel_buffer() else { return };
         let Ok(pixels) = buffer.lock(CVPixelBufferLockFlags::READ_ONLY) else { return };
         let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
+        if w == 0 || h == 0 {
+            return;
+        }
         // Safety: the buffer stays locked for reading for as long as `pixels` lives.
         let Some(data) = (unsafe { pixels.as_slice() }) else { return };
         // A screen is seldom a whole number of squares. The picture is filled out with black at the right and the
@@ -91,12 +101,13 @@ impl SCStreamOutputTrait for Receiver {
         rgb.resize(wide * high * 3, 0);
         let age = sample.display_time().map_or(0.0, seconds_since);
         if let Ok(image) = Image::new(wide, high, rgb) {
-            self.slot.put(self.start.elapsed().as_secs_f64() - age, image);
+            self.slot.put(self.start.elapsed().as_secs_f64() - age, image, (w, h));
         }
     }
 }
 
-/// Brings sound at any rate down to the engine's: each sample sent is the average of the ones it stands for.
+/// Resamples mono audio from `from` Hz to `to` Hz (supports both downsampling, e.g. 48->24 kHz, and upsampling,
+/// e.g. 16 kHz Bluetooth HFP -> 24 kHz).
 pub struct Slower {
     from: usize,
     to: usize,
@@ -107,7 +118,7 @@ pub struct Slower {
 
 impl Slower {
     pub fn new(from: usize, to: usize) -> Self {
-        Self { from, to, owed: 0, sum: 0.0, count: 0 }
+        Self { from: from.max(1), to, owed: 0, sum: 0.0, count: 0 }
     }
 
     pub fn take(&mut self, samples: impl Iterator<Item = f32>) -> Vec<f32> {
@@ -115,8 +126,12 @@ impl Slower {
         for s in samples {
             (self.sum, self.count, self.owed) = (self.sum + s, self.count + 1, self.owed + self.to);
             if self.owed >= self.from {
-                out.push(self.sum / self.count as f32);
-                (self.sum, self.count, self.owed) = (0.0, 0, self.owed - self.from);
+                let value = self.sum / self.count as f32;
+                while self.owed >= self.from {
+                    out.push(value);
+                    self.owed -= self.from;
+                }
+                (self.sum, self.count) = (0.0, 0);
             }
         }
         out
@@ -144,8 +159,11 @@ impl SCStreamOutputTrait for Microphone {
             _ => return,
         };
         let mut to = self.to.lock().unwrap();
-        let slower = to.1.get_or_insert_with(|| Slower::new(rate as usize, engine::hear::RATE));
-        let sound = slower.take(samples.into_iter());
+        let rate = rate as usize;
+        if to.1.as_ref().is_none_or(|s| s.from != rate) {
+            to.1 = Some(Slower::new(rate, engine::hear::RATE));
+        }
+        let sound = to.1.as_mut().unwrap().take(samples.into_iter());
         let _ = to.0.send(sound);
     }
 }
@@ -163,8 +181,9 @@ fn settings((w, h): (usize, usize)) -> Result<SCStreamConfiguration> {
 
 impl Screen {
     /// `index` picks one of several displays, in the order the system lists them. With `sound`, the microphone is
-    /// captured too, and what it picks up is sent there.
-    pub fn start(start: Instant, index: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
+    /// captured too, and what it picks up is sent there. When `max_width > 0`, ScreenCaptureKit downscales frames on
+    /// the Apple GPU while preserving aspect ratio.
+    pub fn start(start: Instant, index: usize, max_width: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
         // Safety: takes no arguments and only reports a setting. It does not show a prompt.
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             bail!("no Screen Recording permission. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, for the app this was started from");
@@ -174,16 +193,22 @@ impl Screen {
         let sizes: Vec<String> = displays.iter().map(|d| format!("{} x {}", d.width(), d.height())).collect();
         let display = displays.into_iter().nth(index).with_context(|| format!("no display {index}; found {sizes:?}"))?;
         let size = (display.width() as usize, display.height() as usize);
+        let cap = if max_width > 0 && size.0 > max_width {
+            let h = ((size.1 as f64 * max_width as f64 / size.0 as f64).round() as usize).max(1);
+            (max_width, h)
+        } else {
+            size
+        };
         let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build()?;
         let slot = Arc::new(Slot::default());
-        let settings = settings(size)?.with_fps(30).with_captures_microphone(sound.is_some())?;
+        let settings = settings(cap)?.with_fps(30).with_captures_microphone(sound.is_some())?;
         let mut stream = SCStream::new(&filter, &settings)?;
         stream.add_output_handler(Receiver { slot: slot.clone(), start }, SCStreamOutputType::Screen)?;
         if let Some(to) = sound {
             stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
         }
         stream.start_capture()?;
-        Ok(Self { slot, size, stream })
+        Ok(Self { slot, size, capture: cap, stream })
     }
 }
 
@@ -198,7 +223,11 @@ impl Source for Screen {
         self.size
     }
 
-    fn newest(&self, wait: Duration) -> Option<(f64, Image)> {
+    fn capture_size(&self) -> (usize, usize) {
+        self.capture
+    }
+
+    fn newest(&self, wait: Duration) -> Option<(f64, Image, (usize, usize))> {
         self.slot.take(wait)
     }
 }
@@ -270,9 +299,10 @@ impl TestScreen {
         let slot = Arc::new(Slot::default());
         let s = slot.clone();
         std::thread::spawn(move || {
+            let dim = fit(SIZE.0, SIZE.1, 1.0, UNIT);
             while Arc::strong_count(&s) > 1 {
                 let at = start.elapsed().as_secs_f64();
-                s.put(at, draw(at, fit(SIZE.0, SIZE.1, 1.0, UNIT), kind));
+                s.put(at, draw(at, dim, kind), dim);
                 std::thread::sleep(Duration::from_millis(33));
             }
         });
@@ -285,7 +315,25 @@ impl Source for TestScreen {
         SIZE
     }
 
-    fn newest(&self, wait: Duration) -> Option<(f64, Image)> {
+    fn newest(&self, wait: Duration) -> Option<(f64, Image, (usize, usize))> {
         self.slot.take(wait)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slower_handles_both_downsampling_and_bluetooth_upsampling() {
+        let mut down = Slower::new(48_000, 24_000);
+        let out = down.take((0..480).map(|i| if i % 2 == 0 { 0.2 } else { 0.6 }));
+        assert_eq!(out.len(), 240);
+        assert!(out.iter().all(|&v| (v - 0.4).abs() < 1e-6));
+
+        let mut up = Slower::new(16_000, 24_000);
+        let out = up.take((0..160).map(|_| 0.5));
+        assert_eq!(out.len(), 240);
+        assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-6));
     }
 }

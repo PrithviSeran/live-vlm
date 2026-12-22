@@ -23,6 +23,7 @@
 //!
 //! `--measure FILE` needs no engine. It tries the difference function on the screen by itself: see `measure`.
 
+mod act;
 mod measure;
 mod source;
 
@@ -35,7 +36,6 @@ use engine::wire::{Sender, ToEngine, receive, send};
 use source::{Made, Screen, Source, TestScreen};
 use std::io::{BufRead, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,13 @@ fn main() -> Result<()> {
     let mut samples: Option<String> = None;
     let mut every = 4.0;
     let (mut sound, mut sound_at): (Option<String>, f64) = (None, 2.0);
+    let mut execute = false;
+    let mut max_width = 0usize;
     while let Some(a) = args.next() {
+        if a == "--act" {
+            execute = true;
+            continue;
+        }
         let value = args.next().with_context(|| format!("{a} needs a value"))?;
         match a.as_str() {
             "--source" => kind = value,
@@ -63,6 +69,7 @@ fn main() -> Result<()> {
             "--every" => every = value.parse()?,
             "--sound" => sound = Some(value),
             "--sound-at" => sound_at = value.parse()?,
+            "--max-width" => max_width = value.parse()?,
             _ => bail!("unknown option {a}"),
         }
     }
@@ -80,18 +87,33 @@ fn main() -> Result<()> {
         "test" => Box::new(TestScreen::start(start, Made::Quiet)),
         "busy" => Box::new(TestScreen::start(start, Made::Busy)),
         "scroll" => Box::new(TestScreen::start(start, Made::Scroll)),
-        "screen" => Box::new(Screen::start(start, display, microphone.then(|| to_engine.clone()))?),
+        "screen" => Box::new(Screen::start(start, display, max_width, microphone.then(|| to_engine.clone()))?),
         other => bail!("unknown source {other}"),
     };
     if let Some(file) = measure {
         return measure::run(source.as_ref(), UNIT, seconds, fps, &file, samples.as_deref().map(|folder| (folder, every)), start);
     }
+    if execute {
+        act::check_access()?;
+    }
     let stream = TcpStream::connect(("127.0.0.1", port)).context("the engine is not running")?;
     stream.set_nodelay(true)?;
     let (width, height) = source.size();
-    println!("screen of {width} x {height} points; actions are logged, not performed");
+    let cap_init = source.capture_size();
+    println!(
+        "screen of {width} x {height} points (capture {} x {}); {}",
+        cap_init.0,
+        cap_init.1,
+        if execute { "LIVE CONTROL ENABLED (--act): actions will be performed!" } else { "actions are logged, not performed (pass --act for real mouse/keyboard control)" }
+    );
 
-    let line = Line { stream: Mutex::new(stream.try_clone()?), open: Mutex::new(""), start, picture: Default::default() };
+    let line = Line {
+        stream: Mutex::new(stream.try_clone()?),
+        open: Mutex::new(""),
+        start,
+        dims: Mutex::new(((cap_init.0.next_multiple_of(UNIT), cap_init.1.next_multiple_of(UNIT)), cap_init)),
+        execute,
+    };
     let line = Arc::new(line);
     // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
     // this says what ours shows, so that it can tell when our pictures were taken.
@@ -164,9 +186,8 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_secs_f64(next - now));
         }
         // Whatever piled up while sending the last frame is already gone: the source only keeps the newest.
-        let Some((at, image)) = source.newest(Duration::from_millis(50)) else { continue };
-        line.picture[0].store(image.width, Ordering::Relaxed);
-        line.picture[1].store(image.height, Ordering::Relaxed);
+        let Some((at, image, cap)) = source.newest(Duration::from_millis(50)) else { continue };
+        *line.dims.lock().unwrap() = ((image.width, image.height), cap);
         let t = Instant::now();
         // Nothing is sent for a picture the engine already has.
         let Some((update, size)) = sender.frame(&mut *line.stream.lock().unwrap(), at, &image)? else { continue };
@@ -215,8 +236,10 @@ struct Line {
     /// The line being printed as the model writes it: its words, its thinking, or none.
     open: Mutex<&'static str>,
     start: Instant,
-    /// The size of the pictures being sent, in pixels. The model's positions are shares of this.
-    picture: [AtomicUsize; 2],
+    /// Atomic `(picture, capture)` dimensions in pixels (padded picture size + active capture size) so mouse clicks
+    /// never read mismatched dimensions across a display resize.
+    dims: Mutex<((usize, usize), (usize, usize))>,
+    execute: bool,
 }
 
 impl Line {
@@ -263,9 +286,20 @@ impl Line {
         }
         match out {
             Out::Act { id, action } => {
-                let picture = (self.picture[0].load(Ordering::Relaxed), self.picture[1].load(Ordering::Relaxed));
-                println!("[{now:7.2}] would {}", describe(&action, picture, (width, height)));
-                send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now }, &[])?;
+                let (picture, capture) = *self.dims.lock().unwrap();
+                if self.execute {
+                    println!("[{now:7.2}] ACT: {}", describe(&action, picture, capture, (width, height)));
+                    match act::perform(&action, picture, capture, (width, height)) {
+                        Ok(()) => send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now() }, &[])?,
+                        Err(e) => {
+                            println!("[{now:7.2}] ACT FAILED: {e:#}");
+                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                        }
+                    }
+                } else {
+                    println!("[{now:7.2}] would {}", describe(&action, picture, capture, (width, height)));
+                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now }, &[])?;
+                }
             }
             // The engine made out a word. It is shown, and what it means is left to the model.
             Out::Word(word) => println!("[{now:7.2}] heard: {word}"),
@@ -277,11 +311,13 @@ impl Line {
     }
 }
 
-/// In screen points, as a real client would use them. The model's positions are shares of the picture it was sent,
-/// which is the screen filled out to a whole number of squares, so a position in that edge is brought back on screen.
-fn describe(action: &Action, picture: (usize, usize), (width, height): (usize, usize)) -> String {
-    let point = |p: u16, picture: usize, screen: usize| (p as usize * picture.max(1).saturating_sub(1) / 1000).min(screen - 1);
-    let at = |p: &(u16, u16)| format!("{}, {}", point(p.0, picture.0, width), point(p.1, picture.1, height));
+/// In screen points, as a real client would use them. The model's positions are shares of the padded picture it was
+/// sent, scaled from the active capture dimensions onto the display's logical points.
+fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> String {
+    let at = |p: &(u16, u16)| {
+        let (x, y) = act::map_point(*p, picture, capture, logical);
+        format!("{:.0}, {:.0}", x, y)
+    };
     match action {
         Action::Click(p) => format!("click at {}", at(p)),
         Action::Double(p) => format!("double-click at {}", at(p)),

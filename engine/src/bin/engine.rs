@@ -21,11 +21,11 @@ use anyhow::{Context, Result, bail};
 use engine::config::Config;
 use engine::model::Model;
 use engine::ops::CandleOps;
-use engine::prompt;
+use engine::prompt::{self, PromptMode};
 use engine::recorder::{Recorder, replay};
 use engine::standin::{Real, Script, Scripted, Speeds};
 use engine::meter::Meter;
-use engine::stream::{Event, Frame, Hold, Mind, Out, Part, Settings, Stream, Timing};
+use engine::stream::{Event, Frame, FrameMode, Hold, Mind, Out, Part, Settings, Stream, ThinkMode, Timing};
 use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Vision};
 use engine::weights::{Weights, place};
@@ -40,11 +40,20 @@ use std::time::{Duration, Instant};
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut port, mut again) = (1.0, None, 7878, None);
-    let (mut model, mut device, mut dtype, mut set) = (None, "cpu".to_string(), "f32".to_string(), Settings::default());
-    let (mut ears, mut answers, mut once) = (None, None, false);
+    let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
+    let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
+    let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think) = (None, None, None, None, None);
     while let Some(a) = args.next() {
         if a == "--once" {
             once = true;
+            continue;
+        }
+        if a == "--regions" {
+            regions = true;
+            continue;
+        }
+        if a == "--live" {
+            live = true;
             continue;
         }
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
@@ -58,13 +67,39 @@ fn main() -> Result<()> {
             "--answers" => answers = Some(PathBuf::from(value()?)),
             "--device" => device = value()?,
             "--dtype" => dtype = value()?,
-            "--max-thought" => set.max_thought = value()?.parse()?,
+            "--max-thought" => max_thought = Some(value()?.parse()?),
+            "--diff-threshold" => diff_threshold = Some(value()?.parse()?),
+            "--compact-idle" => compact_idle = Some(value()?.parse()?),
+            "--compact-hard" => compact_hard = Some(value()?.parse()?),
+            "--think" => think = Some(parse_think(&value()?)?),
             _ => bail!("unknown option {a}"),
         }
     }
+    let mut set = if live { Settings::default().with_live() } else { Settings::default() };
+    if regions {
+        set.frame_mode = FrameMode::Regions;
+    }
+    if let Some(v) = max_thought {
+        set.max_thought = v;
+    }
+    if let Some(v) = diff_threshold {
+        set.diff_threshold = v;
+    }
+    if let Some(v) = compact_idle {
+        set.compact_idle_tokens = v;
+    }
+    if let Some(v) = compact_hard {
+        set.compact_hard_tokens = v;
+    }
+    if let Some(v) = think {
+        set.think_mode = v;
+    }
     let tok = Arc::new(Tokenizer::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/qwen4"))?);
     if let Some(folder) = again {
-        println!("identical: {} log lines", replay(&folder, tok.clone(), &prompt::tokens(&tok), Settings::default())?);
+        let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
+        let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+        let system = prompt::tokens_with_effort(&tok, pmode, effort);
+        println!("identical: {} log lines", replay(&folder, tok.clone(), &system, set)?);
         return Ok(());
     }
 
@@ -133,10 +168,26 @@ impl Mind for Shown {
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
         let start = Instant::now();
         let picture = self.inner.encode(image, squares)?;
+        self.inner.sync_picture(&picture)?;
         let took = start.elapsed().as_secs_f64();
         self.encode = (self.encode.0 + squares.len(), self.encode.1 + took);
         print!("\n[{} squares, encoded in {:.0} ms] ", squares.len(), took * 1000.0);
         Ok(picture)
+    }
+
+    fn encode_full(&mut self, image: &Image) -> Result<Self::Picture> {
+        let start = Instant::now();
+        let picture = self.inner.encode_full(image)?;
+        self.inner.sync_picture(&picture)?;
+        let took = start.elapsed().as_secs_f64();
+        let n = (image.width / engine::patches::UNIT) * (image.height / engine::patches::UNIT);
+        self.encode = (self.encode.0 + n, self.encode.1 + took);
+        print!("\n[{} squares crop, encoded in {:.0} ms] ", n, took * 1000.0);
+        Ok(picture)
+    }
+
+    fn sync_picture(&self, picture: &Self::Picture) -> Result<()> {
+        self.inner.sync_picture(picture)
     }
 
     fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()> {
@@ -191,6 +242,23 @@ impl Mind for Shown {
         print!(" [taken back] ");
         self.inner.back(to)
     }
+
+    fn context_tokens(&self) -> usize {
+        self.inner.context_tokens()
+    }
+
+    fn set_base(&mut self) -> Result<()> {
+        self.inner.set_base()
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        let before = self.inner.context_tokens();
+        self.inner.restart()?;
+        let after = self.inner.context_tokens();
+        print!("\n[context compacted: {before} -> {after} tokens]\n");
+        std::io::stdout().flush()?;
+        Ok(())
+    }
 }
 
 impl Drop for Shown {
@@ -229,6 +297,8 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let mut client = None;
         // Sound taken in and seconds of work, to say how the ears kept up.
         let (mut heard, mut worked) = (0usize, 0.0);
+        // Tracks continuous exact-zero microphone audio so a silently muted/dropped mic is immediately visible.
+        let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
                 Sound::Client { events, back, start } => {
@@ -238,10 +308,24 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked) = (Some((events, back, start)), 0, 0.0);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
                     let Some((events, back, start)) = &client else { continue };
+                    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                    if peak == 0.0 {
+                        zero_samples += samples.len();
+                        if !warned_muted && zero_samples >= 5 * engine::hear::RATE {
+                            println!("\n[{:7.2}] [ears warning] 5 s of exact-zero audio received (mic muted or capture dropped)", start.elapsed().as_secs_f64());
+                            warned_muted = true;
+                        }
+                    } else {
+                        if warned_muted {
+                            println!("\n[{:7.2}] [ears] non-zero microphone audio resumed", start.elapsed().as_secs_f64());
+                            warned_muted = false;
+                        }
+                        zero_samples = 0;
+                    }
                     let before = Instant::now();
                     let made_out = match ears.hear(&samples) {
                         Ok(events) => events,
@@ -318,7 +402,9 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
         left.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
-    let system = prompt::tokens(&tok);
+    let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
+    let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+    let system = prompt::tokens_with_effort(&tok, pmode, effort);
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;
     let mut meter = Meter::default();
     let mut reads: Vec<(f64, Timing)> = vec![];
@@ -362,7 +448,10 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
         }
     }
     let seconds = now();
-    println!("\nran {seconds:.0} s: {received} frames received, {} read, {} skipped because a newer one came first, {} actions", reads.len(), stream.dropped_frames, meter.acts);
+    println!(
+        "\nran {seconds:.0} s: {received} frames received, {} read, {} skipped because a newer one came first, {} actions, {} compactions (final context {} tokens)",
+        reads.len(), stream.dropped_frames, meter.acts, stream.compactions, stream.mind.context_tokens()
+    );
     print!("{}", meter.report(&stream.openings));
     if reads.is_empty() {
         return Ok(());
@@ -392,7 +481,12 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
             println!("    {when}: {}", lag(&v));
         }
     }
-    for (why, name) in [(Hold::Writing, "while the model was writing"), (Hold::AfterAction, "until the last action had happened")] {
+    for (why, name) in [
+        (Hold::Writing, "while the model was writing"),
+        (Hold::AfterAction, "until the last action had happened"),
+        (Hold::Hearing, "while the user was speaking"),
+        (Hold::Idle, "while idle waiting for the user"),
+    ] {
         let held: Vec<f64> = v.iter().filter(|r| r.1.held == Some(why)).map(|r| r.1.free - r.1.arrived).collect();
         if !held.is_empty() {
             println!("  held on purpose {name}: {} frames, for {}", held.len(), spread(held.into_iter()));
@@ -416,11 +510,29 @@ fn spread(seconds: impl Iterator<Item = f64>) -> String {
     format!("median {:.0} ms, 90% {:.0} ms, longest {:.0} ms", at(0.5), at(0.9), at(1.0))
 }
 
+fn parse_think(s: &str) -> Result<ThinkMode> {
+    match s {
+        "auto" => Ok(ThinkMode::Auto),
+        "off" => Ok(ThinkMode::Off),
+        other => {
+            if let Some(n) = other.strip_prefix("adaptive:") {
+                Ok(ThinkMode::Adaptive { followup_max: n.parse().with_context(|| format!("bad --think value {s:?}"))? })
+            } else {
+                bail!("unknown --think {s:?} (use auto, off, or adaptive:N)")
+            }
+        }
+    }
+}
+
 /// Stands in for the model with no case to follow. It answers whatever is typed or said, clicks somewhere when only
 /// the screen changed, about one time in four, and otherwise keeps quiet.
 fn script(context: &str) -> String {
     // What it has been given since its last turn.
-    let context = context.strip_suffix("<|im_start|>assistant\n<think>").unwrap_or(context);
+    let closed = context.ends_with("<|im_start|>assistant\n<think></think>");
+    let context = context
+        .strip_suffix("<|im_start|>assistant\n<think></think>")
+        .or_else(|| context.strip_suffix("<|im_start|>assistant\n<think>"))
+        .unwrap_or(context);
     let given = match context.rsplit_once("<|im_start|>assistant") {
         Some((_, last)) => last.split_once("<|im_end|>\n").map_or("", |g| g.1),
         None => context.find("<|im_start|>user\n").map_or("", |from| &context[from..]),
@@ -430,11 +542,13 @@ fn script(context: &str) -> String {
     let click = engine::action::Action::Click(((n % 1000) as u16, (n / 7 % 1000) as u16)).written();
     let words: String = given.split("<|vision_start|>").map(|p| p.split_once("<|vision_end|>").map_or(p, |q| q.1)).collect();
     let words = words.replace("<|im_start|>user\n", "").replace("<|im_start|>tool\n", "").replace("<|im_end|>", "");
+    let pre = if closed { "" } else { "</think>" };
     if !words.trim().is_empty() && given.contains("<|im_start|>user") {
-        return format!("This is a stand-in for the model, so there is nothing to think about.</think>I am only a stand-in. I was given: {}<|im_end|>", words.trim().replace('\n', " "));
+        let thought = if closed { "" } else { "This is a stand-in for the model, so there is nothing to think about.</think>" };
+        return format!("{thought}I am only a stand-in. I was given: {}<|im_end|>", words.trim().replace('\n', " "));
     }
     match n % 4 {
-        0 if given.contains("<|vision_start|>") => format!("</think>{click}<|im_end|>"),
-        _ => "</think><|im_end|>".into(),
+        0 if given.contains("<|vision_start|>") => format!("{pre}{click}<|im_end|>"),
+        _ => format!("{pre}<|im_end|>"),
     }
 }

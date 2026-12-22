@@ -13,17 +13,57 @@ Words after \"Heard:\" were spoken nearby and may not be meant for you.
 What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
 All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; give [x, y] directly in 0..1000 and never divide by or convert from pixel dimensions.";
 
+pub const INSTRUCTIONS_REGIONS_ABSOLUTE: &str = "\
+You are a real-time assistant. You see live visual frames as they change, hear speech marked \"Heard:\", and read typed messages, all as they arrive.
+The initial frame is the full screen: Region 0 [0, 0, 1000, 1000]. Later screen updates arrive either as a fresh Full screen (region N [0, 0, 1000, 1000]) or as one or more cropped Changed region N [x0, y0, x1, y1] showing only the rectangular area of the screen that changed (with [x0, y0, x1, y1] giving that crop's top-left and bottom-right on the full 0..1000 screen); everything outside changed regions stays as before.
+Words after \"Heard:\" were spoken nearby and may not be meant for you.
+What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
+All coordinates [x, y] in tool calls are normalized to 0..1000 on the full screen from top-left to bottom-right; give [x, y] directly in 0..1000 and never divide by or convert from pixel dimensions. When clicking something inside Changed region N [x0, y0, x1, y1], map its position inside that crop onto [x0..x1, y0..y1] on the full 0..1000 screen.";
+
+pub const INSTRUCTIONS_REGIONS_LOCAL: &str = "\
+You are a real-time assistant. You see live visual frames as they change, hear speech marked \"Heard:\", and read typed messages, all as they arrive.
+The initial frame is the full screen: Region 0 [0, 0, 1000, 1000]. Later screen updates arrive either as a fresh Full screen (region N [0, 0, 1000, 1000]) or as cropped Changed region N [x0, y0, x1, y1] showing only the rectangular area that changed; everything outside changed regions stays as before.
+Words after \"Heard:\" were spoken nearby and may not be meant for you.
+What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
+All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000]). Whenever you click something unchanged on the full screen, pass `region` = 0 and give full-screen [x, y] in 0..1000.";
+
+/// Which framing of screen updates and tools the prompt describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptMode {
+    #[default]
+    Squares,
+    /// Bbox-headed rectangular crops; model outputs full-screen `[x, y]` coordinates.
+    RegionsAbsolute,
+    /// Bbox-headed rectangular crops; model passes `region=N` with crop-local `[x, y]` coordinates.
+    RegionsLocal,
+}
+
 /// How much the model thinks is its own choice, within this level: each of its turns opens with a thought it may close
 /// at once.
 pub const EFFORT: &str = "Reasoning effort is set to low.";
+/// Official Qwen4 non-thinking reasoning effort instruction (matches `encoding_qwen4.py`).
+pub const EFFORT_OFF: &str = "Reasoning effort is set to off.";
 
 /// Each tool as Qwen4 is shown it: one line of JSON, spaced the way the official code writes it.
 pub fn tools() -> Vec<String> {
+    tools_for(PromptMode::Squares)
+}
+
+pub fn tools_for(mode: PromptMode) -> Vec<String> {
+    let with_region = mode == PromptMode::RegionsLocal;
     TOOLS
         .iter()
         .map(|t| {
-            let properties: Vec<String> = t.params.iter().map(|(key, kind)| format!("\"{key}\": {}", kind.schema())).collect();
-            let required: Vec<String> = t.params.iter().map(|(key, _)| format!("\"{key}\"")).collect();
+            let mut properties: Vec<String> = vec![];
+            let mut required: Vec<String> = vec![];
+            if with_region && t.uses_region {
+                properties.push("\"region\": {\"type\": \"integer\", \"description\": \"Region ID containing the target (0 = full screen, N = Changed region N)\"}".into());
+                required.push("\"region\"".into());
+            }
+            for (key, kind) in t.params {
+                properties.push(format!("\"{key}\": {}", kind.schema()));
+                required.push(format!("\"{key}\""));
+            }
             format!(
                 "{{\"type\": \"function\", \"function\": {{\"name\": \"{}\", \"description\": \"{}\", \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
                 t.name,
@@ -37,14 +77,19 @@ pub fn tools() -> Vec<String> {
 
 /// The start of every conversation, in the pieces the official code makes of it: each with whether the engine's own
 /// markers are read in it. The pieces are turned into tokens one by one, as the official code does.
-fn pieces() -> Vec<(bool, String)> {
+fn pieces_with_effort(mode: PromptMode, effort: &str) -> Vec<(bool, String)> {
+    let instructions = match mode {
+        PromptMode::Squares => INSTRUCTIONS,
+        PromptMode::RegionsAbsolute => INSTRUCTIONS_REGIONS_ABSOLUTE,
+        PromptMode::RegionsLocal => INSTRUCTIONS_REGIONS_LOCAL,
+    };
     let mut p = vec![
         (true, "<|im_start|>system\n".to_string()),
-        (false, EFFORT.into()),
+        (false, effort.into()),
         (true, "\n\n".into()),
         (true, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n".into()),
     ];
-    for tool in tools() {
+    for tool in tools_for(mode) {
         p.push((false, tool));
         p.push((true, "\n".into()));
     }
@@ -55,7 +100,7 @@ fn pieces() -> Vec<(bool, String)> {
         (true, "</tool_call>".into()),
         (true, "<|im_end|>\n".into()),
         (true, "<|im_start|>system\n".into()),
-        (false, INSTRUCTIONS.into()),
+        (false, instructions.into()),
         (true, "<|im_end|>\n".into()),
     ]);
     p
@@ -63,10 +108,26 @@ fn pieces() -> Vec<(bool, String)> {
 
 /// The start of every conversation, as text.
 pub fn system() -> String {
-    pieces().into_iter().map(|p| p.1).collect()
+    system_for(PromptMode::Squares)
+}
+
+pub fn system_for(mode: PromptMode) -> String {
+    system_with_effort(mode, EFFORT)
+}
+
+pub fn system_with_effort(mode: PromptMode, effort: &str) -> String {
+    pieces_with_effort(mode, effort).into_iter().map(|p| p.1).collect()
 }
 
 /// The start of every conversation, as the model reads it.
 pub fn tokens(tok: &Tokenizer) -> Vec<u32> {
-    pieces().iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
+    tokens_for(tok, PromptMode::Squares)
+}
+
+pub fn tokens_for(tok: &Tokenizer, mode: PromptMode) -> Vec<u32> {
+    tokens_with_effort(tok, mode, EFFORT)
+}
+
+pub fn tokens_with_effort(tok: &Tokenizer, mode: PromptMode, effort: &str) -> Vec<u32> {
+    pieces_with_effort(mode, effort).iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
 }

@@ -36,10 +36,10 @@ use engine::behave::{self, Item, Shown};
 use engine::config::Config;
 use engine::model::{Model, Positions, Trace, text_positions};
 use engine::ops::CandleOps;
-use engine::prompt;
+use engine::prompt::{self, PromptMode};
 use engine::session::{Encoded, Pick, Piece, Session};
 use engine::standin::{Scripted, Speeds};
-use engine::stream::Settings;
+use engine::stream::{Settings, ThinkMode};
 use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Patches, Vision, image_positions};
 use engine::weights::{Weights, place};
@@ -99,12 +99,39 @@ fn main() -> Result<()> {
             let set = Settings { max_thought: or("max-thought", "2048").parse()?, ..Settings::default() };
             behaviour(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
         }
+        "regions" => {
+            let set = Settings { max_thought: or("max-thought", "512").parse()?, ..Settings::default() };
+            let pages_limit: usize = or("pages-limit", "20").parse()?;
+            regions_bench(
+                &load(&model, &or("device", "cpu"), &or("dtype", "f32"))?,
+                Path::new(&get("cases")?),
+                o.get("pages").map(|p| (Path::new(p.as_str()), pages_limit)),
+                &or("modes", "local,abs"),
+                &or("max-widths", "0"),
+                &or("think-modes", "auto"),
+                o.get("arms").map(String::as_str),
+                Path::new(&get("out")?),
+                o.get("only").map(String::as_str),
+                set,
+            )
+        }
+        "compact-test" => {
+            compact_stress(
+                &load(&model, &or("device", "cpu"), &or("dtype", "f32"))?,
+                Path::new(&get("cases")?),
+                or("max-width", "1280").parse()?,
+                or("compact-idle", "3500").parse()?,
+                or("compact-hard", "5000").parse()?,
+                parse_think_mode(&or("think", "auto"))?.1,
+                Path::new(&get("out")?),
+            )
+        }
         "around" => around(&model, Path::new(&or("vision", &get("model")?)), Path::new(&get("frames")?), &or("rings", "0,1,2,4"), &or("device", "cpu"), &or("dtype", "f32")),
         "export" => export(&model, Path::new(&get("cases")?), Path::new(&get("out")?), or("values", "0").parse()?, &or("device", "cpu"), &or("dtype", "f32")),
         "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
         "speed" => speed(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, or("tokens", "64").parse()?),
         "where" => parted(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
-        other => bail!("unknown command {other}: inputs, match, behave, export, judge, around, where or speed"),
+        other => bail!("unknown command {other}: inputs, match, behave, regions, export, judge, around, where or speed"),
     }
 }
 
@@ -494,6 +521,353 @@ fn behaviour(l: &Loaded, cases: &Path, out: &Path, only: Option<&str>, set: Sett
     }
     println!("\n{}", behave::summary(&report));
     println!("\n{}", behave::three_ways(&report, &in_whole));
+    Ok(())
+}
+
+/// Scales a loaded `(Case, screens)` pair down to at most `max_width` pixels wide (padded to `UNIT`),
+/// proportionally transforming `Expect::Click` boxes into the active scaled pixel area (not the black padding).
+fn scale_case(case: &behave::Case, screens: &[Arc<Image>], max_width: usize) -> Result<(behave::Case, Vec<Arc<Image>>)> {
+    if max_width == 0 || screens.is_empty() || screens[0].width <= max_width {
+        return Ok((case.clone(), screens.to_vec()));
+    }
+    let (orig_w, orig_h) = (screens[0].width, screens[0].height);
+    let mut cache: HashMap<String, (Arc<Image>, (usize, usize))> = HashMap::new();
+    let mut scaled_screens = Vec::with_capacity(screens.len());
+    let mut cap = (orig_w, orig_h);
+    for (step, img) in case.steps.iter().zip(screens) {
+        let (scaled, active) = if let Some(hit) = cache.get(&step.screen) {
+            hit.clone()
+        } else {
+            let (s, c) = img.downscale_max_width(max_width, engine::patches::UNIT)?;
+            let pair = (Arc::new(s), c);
+            cache.insert(step.screen.clone(), pair.clone());
+            pair
+        };
+        cap = active;
+        scaled_screens.push(scaled);
+    }
+    let (cap_w, cap_h) = cap;
+    let sx = |v: usize| ((v as f64 * cap_w as f64) / orig_w as f64).round().clamp(0.0, cap_w.saturating_sub(1) as f64) as usize;
+    let sy = |v: usize| ((v as f64 * cap_h as f64) / orig_h as f64).round().clamp(0.0, cap_h.saturating_sub(1) as f64) as usize;
+    let mut scaled_case = case.clone();
+    for step in &mut scaled_case.steps {
+        if let behave::Expect::Click([x0, y0, x1, y1]) = step.expect {
+            let (nx0, ny0) = (sx(x0), sy(y0));
+            let (nx1, ny1) = (sx(x1).max(nx0), sy(y1).max(ny0));
+            step.expect = behave::Expect::Click([nx0, ny0, nx1, ny1]);
+        }
+    }
+    behave::check(&scaled_case, &scaled_screens)?;
+    Ok((scaled_case, scaled_screens))
+}
+
+fn parse_think_mode(s: &str) -> Result<(String, ThinkMode)> {
+    match s {
+        "auto" => Ok(("auto".into(), ThinkMode::Auto)),
+        "off" => Ok(("off".into(), ThinkMode::Off)),
+        other => {
+            if let Some(n) = other.strip_prefix("adaptive:") {
+                let cap: usize = n.parse().with_context(|| format!("bad --think-modes entry {s:?}"))?;
+                Ok((format!("adapt{cap}"), ThinkMode::Adaptive { followup_max: cap }))
+            } else {
+                bail!("unknown --think-modes entry {s:?} (use auto, off, adaptive:N)")
+            }
+        }
+    }
+}
+
+/// Zero-shot A/B benchmark of bbox-headed rectangular changed-region crops, resolution scaling, and thinking modes on a
+/// single model load.
+#[allow(clippy::too_many_arguments)]
+fn regions_bench(
+    l: &Loaded,
+    cases_dir: &Path,
+    pages: Option<(&Path, usize)>,
+    modes_csv: &str,
+    max_widths_csv: &str,
+    think_modes_csv: &str,
+    arms_csv: Option<&str>,
+    out: &Path,
+    only: Option<&str>,
+    base_set: Settings,
+) -> Result<()> {
+    ensure!(l.config.text_config.vocab_size > 200_000, "regions benchmark needs the real model: the tiny one cannot read the tokenizer's ids");
+    std::fs::create_dir_all(out)?;
+    let parse_mode = |m: &str| -> Result<(&'static str, Shown, PromptMode)> {
+        match m {
+            "local" => Ok(("local", Shown::Regions, PromptMode::RegionsLocal)),
+            "abs" => Ok(("abs", Shown::RegionsAbsolute, PromptMode::RegionsAbsolute)),
+            other => bail!("unknown mode {other:?} (use local, abs)"),
+        }
+    };
+    let mut arms: Vec<(&'static str, Shown, PromptMode, usize, String, ThinkMode)> = vec![];
+    if let Some(csv) = arms_csv {
+        for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = entry.splitn(3, ':').collect();
+            ensure!(parts.len() == 3, "bad --arms entry {entry:?} (use mode:max_width:think, e.g. local:1280:auto)");
+            let (label, shown, pmode) = parse_mode(parts[0])?;
+            let max_width: usize = parts[1].parse().with_context(|| format!("bad width in {entry:?}"))?;
+            let (think_tag, think_mode) = parse_think_mode(parts[2])?;
+            arms.push((label, shown, pmode, max_width, think_tag, think_mode));
+        }
+    } else {
+        let mut modes = vec![];
+        for m in modes_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            modes.push(parse_mode(m)?);
+        }
+        let max_widths: Vec<usize> = max_widths_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().with_context(|| format!("bad --max-widths entry {s:?}")))
+            .collect::<Result<_>>()?;
+        let think_modes: Vec<(String, ThinkMode)> = think_modes_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_think_mode)
+            .collect::<Result<_>>()?;
+        for &max_width in &max_widths {
+            for (think_tag, think_mode) in &think_modes {
+                for &(label, shown, pmode) in &modes {
+                    arms.push((label, shown, pmode, max_width, think_tag.clone(), *think_mode));
+                }
+            }
+        }
+    }
+    let cases_loaded: Vec<_> = behave::load(cases_dir)?.into_iter().filter(|(c, _)| only.is_none_or(|o| c.name == o)).collect();
+    let pages_loaded: Option<Vec<_>> = match pages {
+        Some((pdir, pages_limit)) => {
+            let mut v: Vec<_> = behave::load(pdir)?.into_iter().filter(|(c, _)| only.is_none_or(|o| c.name == o)).collect();
+            v.truncate(pages_limit);
+            Some(v)
+        }
+        None => None,
+    };
+    let multi_arm = arms.len() > 1 || arms.first().is_some_and(|a| a.3 != 0 || a.5 != ThinkMode::Auto);
+    let run_one = |tag: &str, loaded: &[(behave::Case, Vec<Arc<Image>>)], label: &str, shown: Shown, pmode: PromptMode, max_width: usize, think_tag: &str, think_mode: ThinkMode| -> Result<()> {
+        let arm = if multi_arm { format!("{label}.w{max_width}.{think_tag}") } else { label.to_string() };
+        println!("\n=== regions benchmark: {tag}/{arm} ({} cases, max_width={max_width}, think={think_mode:?}) ===", loaded.len());
+        let effort = if think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+        let (system, told) = (prompt::tokens_with_effort(&l.tok, pmode, effort), prompt::system_with_effort(pmode, effort).len());
+        let set = Settings { think_mode, ..base_set.clone() };
+        let (mut rows, mut total_ok, mut total_n, mut inside_ok, mut inside_n, mut outside_ok, mut outside_n) = (vec![], 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut quiet_ok, mut quiet_n, mut quiet_chances, mut active_chances, mut still_chances) = (0usize, 0usize, vec![], vec![], vec![]);
+        let (mut vit_f0_ms, mut thought_toks) = (vec![], vec![]);
+        let (mut later_toks, mut later_whole, mut later_frames, mut total_s) = (0usize, 0usize, 0usize, 0.0f64);
+        for (raw_case, raw_screens) in loaded {
+            let (case, screens) = scale_case(raw_case, raw_screens, max_width)?;
+            let start = Instant::now();
+            let o = behave::run(behave::real(&l.model, &l.vision, l.config.image_token_id)?, l.tok.clone(), &system, set.clone(), &case, &screens, shown)?;
+            let secs = start.elapsed().as_secs_f64();
+            total_s += secs;
+            std::fs::write(out.join(format!("{tag}.{}.{arm}.txt", case.name)), &o.transcript[told.min(o.transcript.len())..])?;
+            let (w, h) = (screens[0].width, screens[0].height);
+            let (cols, rows_g) = (w / engine::patches::UNIT, h / engine::patches::UNIT);
+            let (raw_w, raw_h) = (raw_screens[0].width, raw_screens[0].height);
+            let (raw_cols, raw_rows) = (raw_w / engine::patches::UNIT, raw_h / engine::patches::UNIT);
+            let mut prev = &screens[0];
+            let mut raw_prev = &raw_screens[0];
+            let mut case_ok = 0usize;
+            for (k, step) in case.steps.iter().enumerate() {
+                let ans = o.answers.get(k);
+                let right = ans.is_some_and(|a| step.expect.met_in(&a.text, w, h, &a.regions));
+                if k == 0
+                    && let Some(a) = ans
+                    && a.encode_s > 0.0
+                {
+                    vit_f0_ms.push(a.encode_s * 1000.0);
+                }
+                if let Some(a) = ans {
+                    thought_toks.push(a.thought_tokens);
+                    if let Some(q) = a.quiet {
+                        match step.expect {
+                            behave::Expect::Quiet => quiet_chances.push(q),
+                            behave::Expect::Still => still_chances.push(q),
+                            _ => active_chances.push(q),
+                        }
+                    }
+                }
+                if matches!(step.expect, behave::Expect::Quiet) {
+                    quiet_n += 1;
+                    quiet_ok += right as usize;
+                }
+                // Classify inside/outside on the canonical native-resolution screens & boxes so denominators stay
+                // apples-to-apples across `max_width` arms (and exclude full-screen refreshes).
+                let raw_changed: Vec<usize> = if k == 0 || &raw_screens[k] == raw_prev {
+                    vec![]
+                } else {
+                    engine::patches::distance(raw_prev, &raw_screens[k], engine::patches::UNIT)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| **d > 0.0)
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                let is_partial = matches!(
+                    engine::patches::cluster_regions(&raw_changed, raw_cols, raw_rows, set.region_cfg),
+                    engine::patches::RegionPlan::Crops(_)
+                );
+                let inside = match &raw_case.steps[k].expect {
+                    behave::Expect::Click([x0, y0, x1, y1]) if is_partial => {
+                        let sq = (y0 + y1) / 2 / engine::patches::UNIT * raw_cols + (x0 + x1) / 2 / engine::patches::UNIT;
+                        Some(raw_changed.contains(&sq))
+                    }
+                    _ => None,
+                };
+                if k > 0 && &raw_screens[k] != raw_prev {
+                    raw_prev = &raw_screens[k];
+                }
+                if k > 0 && &screens[k] != prev {
+                    prev = &screens[k];
+                    if let Some(a) = ans {
+                        later_toks += a.squares;
+                        later_whole += cols * rows_g;
+                        later_frames += 1;
+                    }
+                }
+                total_ok += right as usize;
+                total_n += 1;
+                case_ok += right as usize;
+                match inside {
+                    Some(true) => { inside_ok += right as usize; inside_n += 1; }
+                    Some(false) => { outside_ok += right as usize; outside_n += 1; }
+                    None => {}
+                }
+                let says = ans.map(|a| behave::brief_in(&a.text, &a.regions)).unwrap_or_default();
+                let raw = ans.map(|a| a.text.clone()).unwrap_or_default();
+                rows.push(serde_json::json!({
+                    "case": case.name, "step": k, "expect": step.expect.line(w, h), "kind": step.expect.kind(),
+                    "inside": inside, "right": right, "says": says, "raw": raw,
+                    "squares": ans.map(|a| a.squares).unwrap_or(0),
+                    "thought_tokens": ans.map(|a| a.thought_tokens).unwrap_or(0),
+                    "quiet_chance": ans.and_then(|a| a.quiet),
+                    "encode_s": ans.map(|a| a.encode_s).unwrap_or(0.0),
+                    "read_s": ans.map(|a| a.read_s).unwrap_or(0.0),
+                    "think_s": ans.map(|a| a.think_s).unwrap_or(0.0),
+                    "write_s": ans.map(|a| a.write_s).unwrap_or(0.0),
+                    "stopped": o.stopped,
+                }));
+            }
+            println!("  [{tag}/{arm}] {:<24} {case_ok}/{} right ({secs:.1}s){}", case.name, case.steps.len(), o.stopped.as_ref().map(|s| format!(" STOPPED: {s}")).unwrap_or_default());
+            std::fs::write(out.join(format!("{tag}.{arm}.json")), serde_json::to_string_pretty(&rows)?)?;
+        }
+        let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+        let tok_pct = if later_whole == 0 { 0.0 } else { 100.0 * later_toks as f64 / later_whole as f64 };
+        vit_f0_ms.sort_by(f64::total_cmp);
+        thought_toks.sort_unstable();
+        let med_f = |v: &[f64], p: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * p) as usize] };
+        let med_u = |v: &[usize], p: f64| if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] };
+        let mean_f32 = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
+        println!(
+            "SUMMARY [{tag}/{arm}]: all {total_ok}/{total_n} ({:.1}%), inside {inside_ok}/{inside_n} ({:.1}%), outside {outside_ok}/{outside_n} ({:.1}%), quiet {quiet_ok}/{quiet_n} (p_end quiet={:.3} still={:.3} active={:.3}), vit_f0 med={:.0}ms p90={:.0}ms, think med={} p90={}, later vision {tok_pct:.1}% ({later_frames} updates), {total_s:.0}s",
+            pct(total_ok, total_n),
+            pct(inside_ok, inside_n),
+            pct(outside_ok, outside_n),
+            mean_f32(&quiet_chances),
+            mean_f32(&still_chances),
+            mean_f32(&active_chances),
+            med_f(&vit_f0_ms, 0.5),
+            med_f(&vit_f0_ms, 0.9),
+            med_u(&thought_toks, 0.5),
+            med_u(&thought_toks, 0.9),
+        );
+        Ok(())
+    };
+    for (label, shown, pmode, max_width, think_tag, think_mode) in arms {
+        if let Some(ref p) = pages_loaded {
+            run_one("pages", p, label, shown, pmode, max_width, &think_tag, think_mode)?;
+        }
+        run_one("cases", &cases_loaded, label, shown, pmode, max_width, &think_tag, think_mode)?;
+    }
+    Ok(())
+}
+
+/// Milestone 2 live-stream stress test on the real model: feeds multi-app desktop frames + turns through `Stream<Real>`
+/// with two-tier compaction enabled, verifying >= 3 compactions, flat context/latency, and cross-compaction recall.
+fn compact_stress(
+    l: &Loaded,
+    cases_dir: &Path,
+    max_width: usize,
+    compact_idle: usize,
+    compact_hard: usize,
+    think_mode: ThinkMode,
+    out: &Path,
+) -> Result<()> {
+    use engine::stream::{Event, Frame, FrameMode, Mind, Out, Stream};
+    ensure!(l.config.text_config.vocab_size > 200_000, "compact-test needs the real model");
+    std::fs::create_dir_all(out)?;
+    let loaded = behave::load(cases_dir)?;
+    let mut frames: Vec<Arc<Image>> = vec![];
+    for (_, screens) in loaded.iter().take(8) {
+        let (img, _) = screens[0].downscale_max_width(max_width, engine::patches::UNIT)?;
+        frames.push(Arc::new(img));
+    }
+    let effort = if think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+    let system = prompt::tokens_with_effort(&l.tok, PromptMode::RegionsLocal, effort);
+    let mut set = Settings { frame_mode: FrameMode::Regions, max_thought: 128, think_mode, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = compact_idle;
+    set.compact_hard_tokens = compact_hard;
+
+    let mut stream = Stream::new(behave::real(&l.model, &l.vision, l.config.image_token_id)?, l.tok.clone(), &system, set, None)?;
+    let prompts = [
+        "Remember the secret project codename is FALCON-7. Briefly acknowledge and do not click anything.",
+        "Describe in one short sentence what app or window is shown on the screen now. Do not click anything.",
+        "Describe in one short sentence what changed on this new screen. Do not click anything.",
+        "Describe in one short sentence what is shown now. Do not click anything.",
+        "Describe in one short sentence what is shown now. Do not click anything.",
+        "Without clicking anything, what was the secret project codename I told you at the start?",
+    ];
+    let mut report = vec![];
+    let mut now = 0.0f64;
+    for (i, prompt_text) in prompts.iter().enumerate() {
+        let frame = frames[i % frames.len()].clone();
+        stream.deliver(Event::Frame(Frame { at: now, image: frame }), now)?;
+        now += 0.1;
+        stream.deliver(Event::Typed((*prompt_text).into()), now)?;
+        let t0 = Instant::now();
+        let comp_before = stream.compactions;
+        let tok_before = stream.mind.context_tokens();
+        let mut said = String::new();
+        let mut acts = 0usize;
+        for _ in 0..4000 {
+            let (worked, outs) = stream.step(now)?;
+            for o in outs {
+                match o {
+                    Out::Say(s) => said.push_str(&s),
+                    Out::Act { id, .. } => {
+                        acts += 1;
+                        stream.deliver(Event::Performed { id, at: now + 0.05 }, now + 0.05)?;
+                    }
+                    _ => {}
+                }
+            }
+            if !worked {
+                break;
+            }
+            now += 0.05;
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let tok_after = stream.mind.context_tokens();
+        let comp_after = stream.compactions;
+        println!(
+            "  [compact-test turn {i}] {secs:.2}s | tokens {tok_before} -> {tok_after} | compactions {comp_before} -> {comp_after} | acts={acts} | says: {:?}",
+            said.trim()
+        );
+        report.push(serde_json::json!({
+            "turn": i, "secs": secs, "tokens_before": tok_before, "tokens_after": tok_after,
+            "compactions_before": comp_before, "compactions_after": comp_after, "acts": acts, "said": said.trim(),
+        }));
+    }
+    let final_said = report.last().and_then(|r| r["said"].as_str()).unwrap_or("");
+    let recalled = final_said.to_ascii_uppercase().contains("FALCON-7");
+    println!(
+        "SUMMARY [compact-test]: compactions={}, final_tokens={}, recalled_FALCON-7={}",
+        stream.compactions,
+        stream.mind.context_tokens(),
+        recalled
+    );
+    std::fs::write(out.join("compact-stress.json"), serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }
 

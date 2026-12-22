@@ -113,29 +113,56 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image> {
 
 // ---------------------------------------------------------------- replay
 
-/// Stands in for the model during a replay: writes the recorded tokens.
+/// Stands in for the model during a replay: writes the recorded tokens and tracks token count for compaction replay.
 struct Playback {
     wrote: VecDeque<u32>,
     chances: VecDeque<f32>,
+    tokens: usize,
+    base: usize,
 }
 
 impl Mind for Playback {
-    type Mark = ();
-    type Picture = ();
-    fn encode(&mut self, _: &Image, _: &[usize]) -> Result<()> {
-        Ok(())
+    type Mark = usize;
+    type Picture = usize;
+    fn encode(&mut self, _: &Image, squares: &[usize]) -> Result<usize> {
+        Ok(squares.len())
     }
-    fn read(&mut self, _: &[Part<()>]) -> Result<()> {
+    fn encode_full(&mut self, image: &Image) -> Result<usize> {
+        Ok((image.width / crate::patches::UNIT) * (image.height / crate::patches::UNIT))
+    }
+    fn read(&mut self, parts: &[Part<usize>]) -> Result<()> {
+        for p in parts {
+            match p {
+                Part::Text(t) => self.tokens += t.len(),
+                Part::Picture(n) => self.tokens += **n,
+            }
+        }
         Ok(())
     }
     fn write(&mut self) -> Result<u32> {
-        self.wrote.pop_front().context("the replay wrote more than the recording")
+        let t = self.wrote.pop_front().context("the replay wrote more than the recording")?;
+        self.tokens += 1;
+        Ok(t)
     }
     fn chance(&mut self, _: u32) -> Result<f32> {
         self.chances.pop_front().context("the replay asked for more chances than the recording")
     }
-    fn mark(&mut self) {}
-    fn back(&mut self, _: ()) -> Result<()> {
+    fn mark(&mut self) -> usize {
+        self.tokens
+    }
+    fn back(&mut self, to: usize) -> Result<()> {
+        self.tokens = to;
+        Ok(())
+    }
+    fn context_tokens(&self) -> usize {
+        self.tokens
+    }
+    fn set_base(&mut self) -> Result<()> {
+        self.base = self.tokens;
+        Ok(())
+    }
+    fn restart(&mut self) -> Result<()> {
+        self.tokens = self.base;
         Ok(())
     }
 }
@@ -149,7 +176,7 @@ pub fn replay(folder: &Path, tok: Arc<Tokenizer>, system: &[u32], set: Settings)
     let wrote = values.iter().filter_map(|v| Some(v.get("wrote")?.as_u64()? as u32)).collect();
     let chances = values.iter().filter_map(|v| Some(v.get("chance")?.as_f64()? as f32)).collect();
     let (recorder, log) = Recorder::memory();
-    let mut s = Stream::new(Playback { wrote, chances }, tok, system, set, Some(recorder))?;
+    let mut s = Stream::new(Playback { wrote, chances, tokens: 0, base: 0 }, tok, system, set, Some(recorder))?;
     for v in &values {
         if let Some(now) = v.get("step").and_then(Value::as_f64) {
             s.step(now)?;

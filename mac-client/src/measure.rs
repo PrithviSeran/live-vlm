@@ -72,7 +72,7 @@ pub fn run(source: &dyn Source, unit: usize, seconds: f64, fps: f64, file: &str,
             std::thread::sleep(Duration::from_secs_f64(next - now));
         }
         // macOS sends no picture while nothing on the screen changes, and then nothing is sent on either.
-        let Some((at, image)) = source.newest(Duration::from_millis(50)) else { continue };
+        let Some((at, image, _)) = source.newest(Duration::from_millis(50)) else { continue };
         next = start.elapsed().as_secs_f64() + 1.0 / fps;
         write!(log, "{:.3} {}", began + at, image.width / unit * (image.height / unit))?;
         let mut chosen = vec![];

@@ -78,6 +78,16 @@ case "${1:-}" in
   behave)
     $REAL behave --model "$MODEL" --cases assets/cases --out results/behave --device cuda --dtype "$DTYPE" | tee results/behave.txt
     ;;
+  regions)
+    T="${OUT:-results/regions}"; T="${T%/}"
+    mkdir -p "$(dirname "$T")" "$T"
+    $REAL regions --model "$MODEL" --cases assets/cases --pages assets/tune/unseen --pages-limit "${PAGES_LIMIT:-20}" --modes "${MODES:-local,abs}" --max-widths "${MAX_WIDTHS:-0}" --think-modes "${THINK_MODES:-auto}" ${ARMS:+--arms "$ARMS"} --max-thought "${MAX_THOUGHT:-512}" --out "$T" --device "$DEVICE" --dtype "$DTYPE" ${ONLY:+--only "$ONLY"} | tee "$T.txt"
+    ;;
+  compact-test)
+    T="${OUT:-results/m2-compaction}"; T="${T%/}"
+    mkdir -p "$T"
+    $REAL compact-test --model "$MODEL" --cases assets/cases --max-width "${MAX_WIDTH:-1280}" --compact-idle "${COMPACT_IDLE:-2500}" --compact-hard "${COMPACT_HARD:-3200}" --think "${THINK:-auto}" --out "$T" --device "$DEVICE" --dtype "$DTYPE" | tee "$T/compact-test.txt"
+    ;;
   play)
     # The engine as `serve` starts it, and the scripted client beside it. The client waits while the model loads.
     target/release/engine --model "$MODEL" --ears assets/stt --device cuda --dtype "$DTYPE" --port 7878 ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"} > results/play-engine.txt 2>&1 &
@@ -85,7 +95,7 @@ case "${1:-}" in
     target/release/play --cases assets/cases --wait 900 --limit "${LIMIT:-90}" --out results/play.json | tee results/play.txt
     ;;
   serve)
-    target/release/engine --model "$MODEL" --ears assets/stt --device cuda --dtype "$DTYPE" --port 7878 ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"}
+    target/release/engine --model "$MODEL" --ears assets/stt --device cuda --dtype "$DTYPE" --port 7878 ${REGIONS:+--regions} ${LIVE:+--live} ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"} ${THINK:+--think "$THINK"} ${COMPACT_IDLE:+--compact-idle "$COMPACT_IDLE"} ${COMPACT_HARD:+--compact-hard "$COMPACT_HARD"} ${DIFF_THRESHOLD:+--diff-threshold "$DIFF_THRESHOLD"}
     ;;
   where)
     # The check at the start of `learn` found the engine and the official code picking another next token at 11 of
@@ -241,6 +251,6 @@ JOBS
     $PY reference/tune.py many --model "$MODEL" --device "$DEVICE" --dtype "$DTYPE" --rank "${RANK:-16}" ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"} --jobs $T/jobs-v2.json 2>&1 | grep --line-buffered -v "Loading weights" | tee -a $T/log-v2.txt
     ;;
   *)
-    echo "say which stage: tiny, match, speed, one, behave, play, serve, where, learn or learn-v2"; exit 1
+    echo "say which stage: tiny, match, speed, one, behave, regions, play, serve, where, learn or learn-v2"; exit 1
     ;;
 esac
