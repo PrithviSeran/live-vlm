@@ -47,6 +47,15 @@ impl RmsNorm {
 
     /// Normalises the last dimension.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+            return crate::cuda::rmsnorm(x, &self.scale, self.groups, self.eps);
+        }
+        self.forward_candle(x)
+    }
+
+    /// Reference Candle implementation kept for CPU/Metal and CUDA parity tests.
+    pub fn forward_candle(&self, x: &Tensor) -> Result<Tensor> {
         let dtype = x.dtype();
         let wide = x.to_dtype(DType::F32)?;
         let y = if self.groups == 1 {

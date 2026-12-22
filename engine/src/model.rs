@@ -334,7 +334,8 @@ struct Moe {
 impl Moe {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
         let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
-        let stack = |n: &str| -> Result<Tensor> { Ok(w.get(&format!("{name}.experts.{n}"))?.transpose(1, 2)?.contiguous()?) };
+        // Keep native safetensors `[E, out, in]` layout for coalesced CUDA GEMV and faster cold load.
+        let stack = |n: &str| -> Result<Tensor> { w.get(&format!("{name}.experts.{n}")) };
         let experts = Experts { gate_up: stack("gate_up_proj")?, down: stack("down_proj")? };
         ensure!(experts.gate_up.dim(0)? == c.num_experts, "{name}: wrong number of experts");
         Ok(Self {
@@ -648,11 +649,17 @@ impl Model {
             // Under its one name for comparing with the official code, and by its kind for the time it took.
             note(if timed { kind } else { "mixer" }, Some(i), &y)?;
             h = add_back(&h, &y, &back.expect("layers feed back"))?;
+            if timed {
+                note("add_back", Some(i), &h)?;
+            }
             let (input, back) = layer.moe_in.forward(&h)?;
+            if timed {
+                note("moe_in", Some(i), &input)?;
+            }
             let y = layer.moe.forward(&input, ops)?;
             note("mlp", Some(i), &y)?;
             h = add_back(&h, &y, &back.expect("layers feed back"))?;
-            note("layer", Some(i), &h)?;
+            note(if timed { "add_back" } else { "layer" }, Some(i), &h)?;
         }
         state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
         state.tokens += t;

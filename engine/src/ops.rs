@@ -18,11 +18,11 @@ pub struct DeltaInput {
     pub beta: Tensor,
 }
 
-/// The experts' stacked weights.
+/// The experts' stacked weights, kept in native safetensors `[experts, out, in]` orientation for coalesced CUDA GEMV.
 pub struct Experts {
-    /// `[experts, hidden, 2 * inner]`
+    /// `[experts, 2 * inner, hidden]`
     pub gate_up: Tensor,
-    /// `[experts, inner, hidden]`
+    /// `[experts, hidden, inner]`
     pub down: Tensor,
 }
 
@@ -176,9 +176,9 @@ impl Ops for CandleOps {
             let k = best.len();
             let idx = Tensor::from_vec(best.iter().map(|&e| e as u32).collect(), k, dev)?;
             let weights = Tensor::from_vec(best.iter().map(|&e| row[e] / sum).collect(), (k, 1), dev)?.to_dtype(x.dtype())?;
-            let y = x.unsqueeze(0)?.repeat((k, 1, 1))?.matmul(&experts.gate_up.index_select(&idx, 0)?)?;
+            let y = x.unsqueeze(0)?.repeat((k, 1, 1))?.matmul(&experts.gate_up.index_select(&idx, 0)?.transpose(1, 2)?)?;
             let parts = y.chunk(2, D::Minus1)?;
-            let y = (parts[0].silu()? * &parts[1])?.matmul(&experts.down.index_select(&idx, 0)?)?.squeeze(1)?;
+            let y = (parts[0].silu()? * &parts[1])?.matmul(&experts.down.index_select(&idx, 0)?.transpose(1, 2)?)?.squeeze(1)?;
             return Ok(y.broadcast_mul(&weights)?.sum_keepdim(0)?);
         }
         let rows: Vec<Vec<f32>> = probs.to_device(&Device::Cpu)?.to_vec2()?;
@@ -197,9 +197,9 @@ impl Ops for CandleOps {
             let n = tokens.len();
             let tokens = Tensor::from_vec(tokens, n, dev)?;
             let weights = Tensor::from_vec(weights, (n, 1), dev)?.to_dtype(x.dtype())?;
-            let y = x.index_select(&tokens, 0)?.matmul(&experts.gate_up.get(e)?)?;
+            let y = x.index_select(&tokens, 0)?.matmul(&experts.gate_up.get(e)?.t()?)?;
             let parts = y.chunk(2, D::Minus1)?;
-            let y = (parts[0].silu()? * &parts[1])?.matmul(&experts.down.get(e)?)?;
+            let y = (parts[0].silu()? * &parts[1])?.matmul(&experts.down.get(e)?.t()?)?;
             out = out.index_add(&tokens, &y.broadcast_mul(&weights)?, 0)?;
         }
         Ok(out)

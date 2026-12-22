@@ -1,0 +1,12 @@
+GPU: NVIDIA H200 (sm_90, 132 SMs, peak 4814.3 GB/s) | dtype=BF16 | iters=200 (128 MB L2 flush between calls)
+  kernel                                 us/call      GB/s    % peak  H200 proj    vs Candle
+  rmsnorm StreamMix [1, 4x2048]          12.16us      5.4      0.1%    12.20us       3.61x
+  rmsnorm StreamMix [1024, 4x2048]       32.42us   1036.1     21.5%    32.51us      16.61x
+  rmsnorm Attn Q [16, 1x256]              6.08us      2.9      0.1%     6.10us       7.37x
+  rmsnorm Prefill Q [16384, 1x256]       29.38us    571.2     11.9%    29.46us       9.50x
+  vit layernorm [3680, 1152]             24.19us    701.3     14.6%    24.26us            -
+  vit qkv_rope_split [3680, 3x16x72]     43.23us   1225.8     25.5%    43.36us            -
+  vit softmax_scale [16x3680, 3680]     303.39us   2856.7     59.3%   304.30us            -
+  vit heads_to_tokens [16, 3680, 72]     40.99us    413.7      8.6%    41.11us            -
+
+ViT 1280 (3,680 patches, 27 blocks): CUDA 51.1 ms (1.89 ms/blk) vs Candle 407.8 ms (15.10 ms/blk) -> 7.99x faster

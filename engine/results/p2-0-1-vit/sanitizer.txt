@@ -1,0 +1,33 @@
+--- compute-sanitizer --tool memcheck (target/release/build/engine/aefa19766a3cadad/out/cuda_p2-aefa19766a3cadad) ---
+========= COMPUTE-SANITIZER
+
+running 3 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+
+========= ERROR SUMMARY: 0 errors
+--- compute-sanitizer --tool racecheck (target/release/build/engine/aefa19766a3cadad/out/cuda_p2-aefa19766a3cadad) ---
+========= COMPUTE-SANITIZER
+
+running 3 tests
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.83s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+--- compute-sanitizer --tool synccheck (target/release/build/engine/aefa19766a3cadad/out/cuda_p2-aefa19766a3cadad) ---
+========= COMPUTE-SANITIZER
+
+running 3 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
+========= ERROR SUMMARY: 0 errors

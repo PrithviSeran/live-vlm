@@ -6,6 +6,8 @@ pub mod hear;
 pub mod meter;
 pub mod chat;
 pub mod config;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 pub mod model;
 pub mod nn;
 pub mod ops;

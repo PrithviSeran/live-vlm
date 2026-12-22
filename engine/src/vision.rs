@@ -166,6 +166,10 @@ impl LayerNorm {
     /// The averages are taken in 32-bit whatever the model's number format is. A 16-bit number holds three digits,
     /// and adding up a thousand of them in 16-bit loses most of that.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+            return crate::cuda::layernorm(x, &self.scale, &self.shift, 1e-6);
+        }
         let wide = x.to_dtype(DType::F32)?;
         let wide = wide.broadcast_sub(&wide.mean_keepdim(D::Minus1)?)?;
         let y = crate::nn::rms(&wide, 1e-6)?.broadcast_mul(&self.scale)?.broadcast_add(&self.shift)?;
@@ -323,24 +327,72 @@ impl Vision {
         let x = Tensor::from_slice(&p.values, (n, p.values.len() / n), &self.device)?.to_dtype(self.dtype)?;
         let mut x = (self.embed.forward(&x)? + self.place(p.rows, p.cols, &order)?)?;
         let (cos, sin) = self.rotation(&order)?;
+        let scale = (dim as f64).powf(-0.5);
         for b in &self.blocks {
-            let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?.reshape((n, 3, heads, dim))?;
-            let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
-            let turn = |t: Tensor| -> Result<Tensor> {
-                let t = t.to_dtype(DType::F32)?;
-                let t = (t.broadcast_mul(&cos)? + rotate_half(&t)?.broadcast_mul(&sin)?)?.to_dtype(self.dtype)?;
-                Ok(t.transpose(0, 1)?.contiguous()?)
+            #[cfg(feature = "cuda")]
+            let attn_out = if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
+                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?;
+                let (q, k, v) = crate::cuda::vit_qkv_rope_split(&qkv, &cos, &sin, heads, dim)?;
+                // Cap attention score buffer to <= 256M elems (512 MB BF16): all 16 heads run in 1 batched GEMM
+                // for N <= 4096 (1280 full screen + all crops), and chunk cleanly on larger native frames.
+                let max_elems = 256 * 1024 * 1024;
+                let chunk = (max_elems / (n * n).max(1)).clamp(1, heads);
+                let y = if chunk == heads {
+                    let w = q.matmul(&k.transpose(1, 2)?)?;
+                    crate::cuda::softmax_scale_inplace(&w, scale)?;
+                    w.matmul(&v)?
+                } else {
+                    let mut parts = Vec::with_capacity(heads.div_ceil(chunk));
+                    let mut h0 = 0;
+                    while h0 < heads {
+                        let len = (heads - h0).min(chunk);
+                        let (qh, kh, vh) = (q.narrow(0, h0, len)?, k.narrow(0, h0, len)?, v.narrow(0, h0, len)?);
+                        let w = qh.matmul(&kh.transpose(1, 2)?)?;
+                        crate::cuda::softmax_scale_inplace(&w, scale)?;
+                        parts.push(w.matmul(&vh)?);
+                        h0 += len;
+                    }
+                    Tensor::cat(&parts, 0)?
+                };
+                crate::cuda::vit_heads_to_tokens(&y)?
+            } else {
+                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?.reshape((n, 3, heads, dim))?;
+                let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
+                let turn = |t: Tensor| -> Result<Tensor> {
+                    let t = t.to_dtype(DType::F32)?;
+                    let t = (t.broadcast_mul(&cos)? + rotate_half(&t)?.broadcast_mul(&sin)?)?.to_dtype(self.dtype)?;
+                    Ok(t.transpose(0, 1)?.contiguous()?)
+                };
+                let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
+                // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
+                let ys = (0..heads)
+                    .map(|h| {
+                        let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
+                        Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&ys, 1)?
             };
-            let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
-            // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
-            let scale = (dim as f64).powf(-0.5);
-            let ys = (0..heads)
-                .map(|h| {
-                    let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
-                    Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            x = (x + b.proj.forward(&Tensor::cat(&ys, 1)?)?)?;
+            #[cfg(not(feature = "cuda"))]
+            let attn_out = {
+                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?.reshape((n, 3, heads, dim))?;
+                let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
+                let turn = |t: Tensor| -> Result<Tensor> {
+                    let t = t.to_dtype(DType::F32)?;
+                    let t = (t.broadcast_mul(&cos)? + rotate_half(&t)?.broadcast_mul(&sin)?)?.to_dtype(self.dtype)?;
+                    Ok(t.transpose(0, 1)?.contiguous()?)
+                };
+                let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
+                // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
+                let ys = (0..heads)
+                    .map(|h| {
+                        let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
+                        Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&ys, 1)?
+            };
+            x = (x + b.proj.forward(&attn_out)?)?;
             let y = b.fc1.forward(&b.norm2.forward(&x)?)?.gelu()?;
             x = (x + b.fc2.forward(&y)?)?;
         }
