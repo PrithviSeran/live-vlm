@@ -1,0 +1,29 @@
+<|im_start|>user
+Press Cancel All and confirm with Stop downloads.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[455, 352]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [133, 294, 683, 912]:
+<|vision_start|>[693 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[345, 293]
+</parameter>
+</function>
+</tool_call><|im_end|>

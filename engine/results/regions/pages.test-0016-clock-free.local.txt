@@ -1,0 +1,29 @@
+<|im_start|>user
+Click Reset All, then press Clear to confirm.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[490, 169]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [283, 118, 533, 382]:
+<|vision_start|>[135 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[796, 644]
+</parameter>
+</function>
+</tool_call><|im_end|>

@@ -1,0 +1,39 @@
+<|im_start|>user
+Change the language to French.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[380, 369]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: Sorry, I meant
+Changed region 1 [267, 294, 500, 647]:
+<|vision_start|>[168 squares]<|vision_end|> German, not French.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[485, 618]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [267, 294, 500, 647]:
+<|vision_start|>[168 squares]<|vision_end|>

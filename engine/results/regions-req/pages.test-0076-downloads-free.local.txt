@@ -1,0 +1,32 @@
+<|im_start|>user
+Open Start At and choose Off-peak hours.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[239, 110]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [0, 59, 517, 735]:
+<|vision_start|>[713 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[420, 325]
+</parameter>
+</function>
+</tool_call><|im_end|>

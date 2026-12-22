@@ -1,0 +1,29 @@
+<|im_start|>user
+Press Editor options, then enable Format on save.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[544, 94]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [233, 29, 600, 471]:
+<|vision_start|>[330 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[395, 597]
+</parameter>
+</function>
+</tool_call><|im_end|>

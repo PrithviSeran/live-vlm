@@ -1,0 +1,6 @@
+<|im_start|>user
+Heard: Hello,
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|> can you hear me?<|im_end|>
+<|im_start|>assistant
+<think>The user is asking "can you hear me?" — I'll respond with text.</think>Yes, I can hear you.<|im_end|>

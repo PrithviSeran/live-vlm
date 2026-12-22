@@ -1,0 +1,8 @@
+loaded /workspace/qwen4 in 162 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+  [compact-test turn 0] 2.98s | tokens 1234 -> 2230 | compactions 0 -> 0 | acts=0 | says: "Got it, codename FALCON-7 noted. I won't click anything."
+  [compact-test turn 1] 4.21s | tokens 2230 -> 2287 | compactions 0 -> 1 | acts=0 | says: "The screen shows the System Settings window on macOS, currently displaying the General settings pane."
+  [compact-test turn 2] 5.15s | tokens 2287 -> 2329 | compactions 1 -> 2 | acts=0 | says: "The screen now shows a Chrome window displaying \"The Weekly Brew\" newsletter subscription page."
+  [compact-test turn 3] 5.15s | tokens 2329 -> 2370 | compactions 2 -> 3 | acts=0 | says: "The screen shows a Chrome window displaying the \"Trackly\" project management website overview page."
+  [compact-test turn 4] 5.75s | tokens 2370 -> 2423 | compactions 3 -> 4 | acts=0 | says: "The screen shows a Chrome window displaying a product page for a \"Stoneware mug, 350 ml\" on the Northwind website."
+  [compact-test turn 5] 5.33s | tokens 2423 -> 2467 | compactions 4 -> 5 | acts=0 | says: "The secret project codename you told me at the start was FALCON-7."
+SUMMARY [compact-test]: compactions=5, final_tokens=2467, recalled_FALCON-7=true

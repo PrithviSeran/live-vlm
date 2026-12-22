@@ -1,0 +1,20 @@
+<|im_start|>user
+Close the notification.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[979, 58]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [767, 0, 1000, 206]:
+<|vision_start|>[98 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Notification closed.</think><|im_end|>

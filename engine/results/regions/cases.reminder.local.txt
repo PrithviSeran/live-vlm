@@ -1,0 +1,22 @@
+<|im_start|>user
+Mark the reminder "Call the dentist" as done.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[427, 313]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [667, 176, 717, 265]:
+<|vision_start|>[9 squares]<|vision_end|>
+Changed region 2 [367, 206, 517, 353]:
+<|vision_start|>[45 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Done — the reminder is checked off (strikethrough, count 5).</think><|im_end|>

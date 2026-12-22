@@ -1,0 +1,7 @@
+<|im_start|>user
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|>
+Changed region 1 [183, 147, 517, 265]:
+<|vision_start|>[80 squares]<|vision_end|>
+Changed region 2 [200, 147, 333, 265]:
+<|vision_start|>[32 squares]<|vision_end|>

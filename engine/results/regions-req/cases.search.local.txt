@@ -1,0 +1,58 @@
+<|im_start|>user
+Search this shop for wireless headphones.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to search for wireless headphones in this shop. I need to click on the search box and type "wireless headphones".</think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[353, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [183, 147, 517, 265]:
+<|vision_start|>[80 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The search box is now focused. I need to type "wireless headphones" into it.</think><tool_call>
+<function=type>
+<parameter=text>
+wireless headphones
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [200, 147, 333, 265]:
+<|vision_start|>[32 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>I've typed "wireless headphones" in the search box. Now I need to press Enter to submit the search.</think><tool_call>
+<function=key>
+<parameter=keys>
+["enter"]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 3 [150, 88, 850, 794]:
+<|vision_start|>[1008 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The search has been completed successfully. The page now shows "4 results for 'wireless headphones'" with the following products:
+
+1. Aria Pro wireless headphones - 4.6 stars, Free delivery, $129.00
+2. Pulse 2 wireless earbuds - 4.3 stars, Free delivery, $59.00
+3. Studio One over-ear, wireless - 4.8 stars, Free delivery, $249.00
+4. Kids wireless headphones - 4.1 stars, Free delivery, $35.00
+
+The task is complete. I should inform the user of the results.</think><|im_end|>

@@ -1,0 +1,32 @@
+<|im_start|>user
+Press Schedule, then select Off-peak hours.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[508, 162]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [383, 88, 833, 794]:
+<|vision_start|>[648 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[336, 266]
+</parameter>
+</function>
+</tool_call><|im_end|>

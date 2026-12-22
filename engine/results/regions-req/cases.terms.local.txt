@@ -1,0 +1,41 @@
+<|im_start|>user
+Accept the terms of service.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=scroll>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[500, 500]
+</parameter>
+<parameter=amount>
+5
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [283, 118, 883, 912]:
+<|vision_start|>[972 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[172, 626]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [283, 559, 717, 676]:
+<|vision_start|>[104 squares]<|vision_end|>

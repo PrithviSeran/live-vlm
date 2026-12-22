@@ -1,0 +1,32 @@
+<|im_start|>user
+Press Camera, then select No camera.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[441, 198]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [150, 147, 483, 441]:
+<|vision_start|>[200 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[366, 616]
+</parameter>
+</function>
+</tool_call><|im_end|>

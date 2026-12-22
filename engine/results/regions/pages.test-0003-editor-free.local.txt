@@ -1,0 +1,31 @@
+<|im_start|>user
+Open Run and start Start server.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to open "Run" and start "Start server". There's a Run button in the top-right of the window. Click it.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[819, 184]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [783, 118, 850, 235]:
+<|vision_start|>[16 squares]<|vision_end|>
+Changed region 2 [467, 147, 717, 500]:
+<|vision_start|>[180 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Select the "Start Server" radio button, then click "Done". Region 2 coordinates: the radio button is at [258,451] within the region → click there.</think><tool_call>
+<function=click>
+<parameter=region>
+2
+</parameter>
+<parameter=coordinate>
+[516, 450]
+</parameter>
+</function>
+</tool_call><|im_end|>

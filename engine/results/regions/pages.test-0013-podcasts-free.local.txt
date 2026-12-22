@@ -1,0 +1,31 @@
+<|im_start|>user
+Choose Unsubscribe and then click Stop following.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[615, 73]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [567, 0, 667, 147]:
+<|vision_start|>[30 squares]<|vision_end|>
+Changed region 2 [150, 29, 433, 324]:
+<|vision_start|>[170 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+2
+</parameter>
+<parameter=coordinate>
+[682, 549]
+</parameter>
+</function>
+</tool_call><|im_end|>

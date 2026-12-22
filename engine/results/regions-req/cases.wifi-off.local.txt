@@ -1,0 +1,38 @@
+<|im_start|>user
+Turn off Wi-Fi.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Click Wi-Fi in sidebar, then toggle off.</think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[330, 265]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [250, 147, 733, 647]:
+<|vision_start|>[493 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Toggle at region1 coords ~[925,100].</think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[925, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [383, 206, 733, 559]:
+<|vision_start|>[252 squares]<|vision_end|>

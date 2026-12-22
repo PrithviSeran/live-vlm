@@ -1,0 +1,24 @@
+<|im_start|>user
+Heard: Are
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|> we still on for lunch tomorrow?<|im_end|>
+<|im_start|>assistant
+<think>The user is asking about lunch — it's a conversational question, not a computer task. I'll respond briefly.</think><|im_end|>
+<|im_start|>user
+Heard: Open the pricing page.<|im_end|>
+<|im_start|>assistant
+<think>Click the "Pricing" nav link at [298, 200].</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[299, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Full screen (region 1 [0, 0, 1000, 1000]):
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Done. I'll report concisely.</think><|im_end|>

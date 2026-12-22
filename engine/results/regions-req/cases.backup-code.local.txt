@@ -1,0 +1,71 @@
+<|im_start|>user
+Show the backup code, then type it into the box below it and confirm.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[539, 402]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [333, 353, 450, 441]:
+<|vision_start|>[21 squares]<|vision_end|>
+Changed region 2 [500, 353, 567, 471]:
+<|vision_start|>[16 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Code: K7M2-Q9XD. Click the input field and enter it.</think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[375, 499]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 3 [267, 441, 483, 559]:
+<|vision_start|>[52 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=type>
+<parameter=text>
+K7M2-Q9XD
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 4 [283, 441, 383, 559]:
+<|vision_start|>[24 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[486, 499]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 5 [267, 412, 600, 559]:
+<|vision_start|>[100 squares]<|vision_end|>

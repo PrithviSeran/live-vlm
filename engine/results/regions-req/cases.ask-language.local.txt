@@ -1,0 +1,42 @@
+<|im_start|>user
+Change the language.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>The user wants to change the language. I need to click the Language dropdown and see the options. But which language? Not specified — I'll open the dropdown and pick... probably ask? Better to open the dropdown first.</think>Which language should I change it to?<|im_end|>
+<|im_start|>user
+Spanish<|im_end|>
+<|im_start|>assistant
+<think>Click the language dropdown.</think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[380, 369]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [267, 294, 500, 647]:
+<|vision_start|>[168 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[485, 431]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [267, 294, 500, 647]:
+<|vision_start|>[168 squares]<|vision_end|>

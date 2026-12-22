@@ -1,0 +1,38 @@
+<|im_start|>user
+Heard: Open
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|> the Wi-Fi settings.<|im_end|>
+<|im_start|>assistant
+<think>The user says "Open the Wi-Fi settings." Click Wi-Fi in the sidebar.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[330, 265]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: Now turn
+Changed region 1 [250, 147, 733, 647]:
+<|vision_start|>[493 squares]<|vision_end|> it off.<|im_end|>
+<|im_start|>assistant
+<think>The user wants to turn off Wi-Fi. Click the toggle switch. Region 1: the toggle is at approximately [925, 100] within the region.</think><tool_call>
+<function=click>
+<parameter=region>
+1
+</parameter>
+<parameter=coordinate>
+[925, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [383, 206, 733, 559]:
+<|vision_start|>[252 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Wi-Fi is off. Done.</think><|im_end|>

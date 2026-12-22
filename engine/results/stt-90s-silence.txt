@@ -1,0 +1,31 @@
+loaded in 17.8 s on cuda; words come out 0.5 s after they are said
+  1.12 s  Open
+  1.28 s  the
+  1.84 s  settings
+  2.00 s  and
+  2.24 s  turn
+  2.48 s  on
+  2.72 s  dark
+  2.80 s  mode.
+  2.80 s  (pause)
+  4.00 s  Wait,
+  4.40 s  stop,
+  5.04 s  don't send
+  5.20 s  that.
+  5.20 s  (pause)
+ 95.84 s  Open
+ 96.00 s  the
+ 96.56 s  settings
+ 96.72 s  and
+ 96.96 s  turn
+ 97.20 s  on
+ 97.28 s  dark
+ 97.28 s  (pause)
+ 97.36 s  mode.
+ 97.36 s  (pause)
+ 98.72 s  Wait,
+ 99.20 s  stop,
+ 99.76 s  don't send
+ 99.84 s  that.
+ 99.84 s  (pause)
+4.7 s of speech and 3 s of quiet: 7 ms of work for each 80 ms of sound on average, 55 ms at worst

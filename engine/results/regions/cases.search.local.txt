@@ -1,0 +1,46 @@
+<|im_start|>user
+Search this shop for wireless headphones.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>I'll click on the search box and enter "wireless headphones".</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[353, 200]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [183, 147, 517, 265]:
+<|vision_start|>[80 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Type and press Enter.</think><tool_call>
+<function=type>
+<parameter=text>
+wireless headphones
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [200, 147, 333, 265]:
+<|vision_start|>[32 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=key>
+<parameter=keys>
+["enter"]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 3 [150, 88, 850, 794]:
+<|vision_start|>[1008 squares]<|vision_end|>

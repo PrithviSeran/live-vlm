@@ -1,0 +1,29 @@
+[{"what": "check", "samples": "results/learn/test.json", "screens": "assets/changes/test", "values": "results/learn/test.values.safetensors", "least": 0.2, "pictures": 0.20},
+ {"what": "score", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "whole", "last_only": true, "name": "teacher, held out", "out": "results/learn/teacher-test.json"},
+ {"what": "judge", "samples": "results/learn/test.json", "answers": "results/learn/teacher-test.json", "out": "results/learn/teacher-test.judged.json"},
+ {"what": "score", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "squares", "thoughts": "results/learn/teacher-test.json", "name": "as it comes, squares, held out", "out": "results/learn/stock-test.json"},
+ {"what": "judge", "samples": "results/learn/test.json", "answers": "results/learn/stock-test.json", "out": "results/learn/stock-test.judged.json"},
+ {"what": "loss", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "whole", "states": true, "teacher": "results/learn/teacher-test.judged.json", "name": "whole pictures", "out": "results/learn/whole.loss.json"},
+ {"what": "loss", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "squares", "states": true, "teacher": "results/learn/teacher-test.judged.json", "name": "as it comes, squares", "out": "results/learn/stock.loss.json"},
+
+ {"what": "score", "samples": "results/learn/train.json", "screens": "assets/changes/train", "way": "whole", "last_only": true, "name": "teacher, lessons", "out": "results/learn/teacher-train.json"},
+ {"what": "judge", "samples": "results/learn/train.json", "answers": "results/learn/teacher-train.json", "out": "results/learn/teacher-train.judged.json"},
+
+ {"what": "train", "samples": "results/learn/train.json", "screens": "assets/changes/train", "teacher": "results/learn/teacher-train.judged.json", "rate": 0.0003, "least": 230, "passes": 2, "accum": 4, "warm": 16, "kl": 0.5, "states": true, "state_from": 0.5, "falls_by": 200, "out": "results/learn/adapter-v2.safetensors"},
+ {"what": "score", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "squares", "thoughts": "results/learn/teacher-test.json", "adapter": "results/learn/adapter-v2.safetensors", "name": "v2 dense lora+kl+jepa, squares, held out", "out": "results/learn/adapter-v2.test.json"},
+ {"what": "judge", "samples": "results/learn/test.json", "answers": "results/learn/adapter-v2.test.json", "out": "results/learn/adapter-v2.test.judged.json"},
+
+ {"what": "score", "samples": "results/learn/cases.json", "screens": "assets/cases", "every": 5, "way": "squares", "adapter": "results/learn/adapter-v2.safetensors", "name": "v2 dense lora+kl+jepa, squares, hand-written screens", "out": "results/learn/adapter-v2.cases-squares.json"},
+ {"what": "judge", "samples": "results/learn/cases.json", "answers": "results/learn/adapter-v2.cases-squares.json", "out": "results/learn/adapter-v2.cases-squares.judged.json"},
+
+ {"what": "score", "samples": "results/learn/cases.json", "screens": "assets/cases", "every": 5, "way": "whole", "adapter": "results/learn/adapter-v2.safetensors", "name": "v2 dense lora+kl+jepa, whole screens, hand-written screens", "out": "results/learn/adapter-v2.cases-whole.json"},
+ {"what": "judge", "samples": "results/learn/cases.json", "answers": "results/learn/adapter-v2.cases-whole.json", "out": "results/learn/adapter-v2.cases-whole.judged.json"},
+
+ {"what": "loss", "samples": "results/learn/test.json", "screens": "assets/changes/test", "way": "squares", "states": true, "teacher": "results/learn/teacher-test.judged.json", "adapter": "results/learn/adapter-v2.safetensors", "name": "v2 dense lora+kl+jepa, squares", "out": "results/learn/adapter-v2.loss.json"},
+
+ {"what": "score", "samples": "results/learn/pages.json", "screens": "assets/tune/unseen", "way": "whole", "last_only": true, "limit": 20, "name": "teacher, made-up pages", "out": "results/learn/teacher-pages.json"},
+ {"what": "judge", "samples": "results/learn/pages.json", "answers": "results/learn/teacher-pages.json", "out": "results/learn/teacher-pages.judged.json"},
+ {"what": "score", "samples": "results/learn/pages.json", "screens": "assets/tune/unseen", "way": "squares", "thoughts": "results/learn/teacher-pages.json", "limit": 20, "name": "as it comes, squares, made-up pages", "out": "results/learn/stock-pages.json"},
+ {"what": "judge", "samples": "results/learn/pages.json", "answers": "results/learn/stock-pages.json", "out": "results/learn/stock-pages.judged.json"},
+ {"what": "score", "samples": "results/learn/pages.json", "screens": "assets/tune/unseen", "way": "squares", "thoughts": "results/learn/teacher-pages.json", "adapter": "results/learn/adapter-v2.safetensors", "limit": 20, "name": "v2 dense lora+kl+jepa, squares, made-up pages", "out": "results/learn/adapter-v2.pages.json"},
+ {"what": "judge", "samples": "results/learn/pages.json", "answers": "results/learn/adapter-v2.pages.json", "out": "results/learn/adapter-v2.pages.judged.json"}]

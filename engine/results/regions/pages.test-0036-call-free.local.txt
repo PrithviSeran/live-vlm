@@ -1,0 +1,31 @@
+<|im_start|>user
+Press More options, then enable Hide self view.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[760, 454]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [700, 382, 817, 500]:
+<|vision_start|>[28 squares]<|vision_end|>
+Changed region 2 [450, 441, 683, 794]:
+<|vision_start|>[168 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+2
+</parameter>
+<parameter=coordinate>
+[489, 584]
+</parameter>
+</function>
+</tool_call><|im_end|>

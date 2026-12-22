@@ -1,0 +1,20 @@
+<|im_start|>user
+Open the email from Priya Shah.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=coordinate>
+[375, 279]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [250, 118, 833, 588]:
+<|vision_start|>[560 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Done.</think><|im_end|>

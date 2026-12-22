@@ -1,0 +1,34 @@
+<|im_start|>user
+Choose Cancel All and then click Stop them.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[732, 83]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [683, 29, 783, 147]:
+<|vision_start|>[24 squares]<|vision_end|>
+Changed region 2 [400, 176, 650, 441]:
+<|vision_start|>[135 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+2
+</parameter>
+<parameter=coordinate>
+[660, 521]
+</parameter>
+</function>
+</tool_call><|im_end|>

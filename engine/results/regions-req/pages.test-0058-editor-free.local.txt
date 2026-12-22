@@ -1,0 +1,34 @@
+<|im_start|>user
+Open Tasks and start Run tests.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[620, 204]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 1 [583, 147, 667, 265]:
+<|vision_start|>[20 squares]<|vision_end|>
+Changed region 2 [133, 176, 350, 441]:
+<|vision_start|>[117 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+2
+</parameter>
+<parameter=coordinate>
+[286, 562]
+</parameter>
+</function>
+</tool_call><|im_end|>

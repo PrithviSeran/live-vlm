@@ -1,0 +1,37 @@
+<|im_start|>user
+Set the quantity to 3.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Click + twice.</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[521, 513]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Actually 2 is enough. Add it to the basket.
+Changed region 1 [467, 471, 533, 618]:
+<|vision_start|>[20 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Quantity is already 2. Click "Add to basket".</think><tool_call>
+<function=click>
+<parameter=coordinate>
+[582, 513]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Changed region 2 [767, 147, 850, 265]:
+<|vision_start|>[20 squares]<|vision_end|>
+Changed region 3 [517, 441, 650, 588]:
+<|vision_start|>[40 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think>Done.</think><|im_end|>

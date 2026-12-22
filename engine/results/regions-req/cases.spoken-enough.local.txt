@@ -1,0 +1,24 @@
+<|im_start|>user
+Set the quantity to 3.
+Region 0 [0, 0, 1000, 1000]:
+<|vision_start|>[2040 squares]<|vision_end|><|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=click>
+<parameter=region>
+0
+</parameter>
+<parameter=coordinate>
+[521, 513]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+
+<|im_end|>
+<|im_start|>user
+Heard: Two is enough,
+Changed region 1 [467, 471, 533, 618]:
+<|vision_start|>[20 squares]<|vision_end|> leave it at two.<|im_end|>
+<|im_start|>assistant
+<think>User says leave at two. It's already 2. Done.</think><|im_end|>

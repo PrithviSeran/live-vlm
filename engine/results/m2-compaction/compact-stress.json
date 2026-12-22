@@ -1,0 +1,62 @@
+[
+  {
+    "acts": 0,
+    "compactions_after": 0,
+    "compactions_before": 0,
+    "said": "Got it, codename FALCON-7 noted. I won't click anything.",
+    "secs": 2.980050756,
+    "tokens_after": 2230,
+    "tokens_before": 1234,
+    "turn": 0
+  },
+  {
+    "acts": 0,
+    "compactions_after": 1,
+    "compactions_before": 0,
+    "said": "The screen shows the System Settings window on macOS, currently displaying the General settings pane.",
+    "secs": 4.213477312,
+    "tokens_after": 2287,
+    "tokens_before": 2230,
+    "turn": 1
+  },
+  {
+    "acts": 0,
+    "compactions_after": 2,
+    "compactions_before": 1,
+    "said": "The screen now shows a Chrome window displaying \"The Weekly Brew\" newsletter subscription page.",
+    "secs": 5.148108561,
+    "tokens_after": 2329,
+    "tokens_before": 2287,
+    "turn": 2
+  },
+  {
+    "acts": 0,
+    "compactions_after": 3,
+    "compactions_before": 2,
+    "said": "The screen shows a Chrome window displaying the \"Trackly\" project management website overview page.",
+    "secs": 5.148034363,
+    "tokens_after": 2370,
+    "tokens_before": 2329,
+    "turn": 3
+  },
+  {
+    "acts": 0,
+    "compactions_after": 4,
+    "compactions_before": 3,
+    "said": "The screen shows a Chrome window displaying a product page for a \"Stoneware mug, 350 ml\" on the Northwind website.",
+    "secs": 5.751554988,
+    "tokens_after": 2423,
+    "tokens_before": 2370,
+    "turn": 4
+  },
+  {
+    "acts": 0,
+    "compactions_after": 5,
+    "compactions_before": 4,
+    "said": "The secret project codename you told me at the start was FALCON-7.",
+    "secs": 5.330060415,
+    "tokens_after": 2467,
+    "tokens_before": 2423,
+    "turn": 5
+  }
+]
