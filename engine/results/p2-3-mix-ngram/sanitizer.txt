@@ -1,0 +1,39 @@
+--- memcheck ---
+========= COMPUTE-SANITIZER
+
+running 5 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+========= ERROR SUMMARY: 0 errors
+--- racecheck ---
+========= COMPUTE-SANITIZER
+
+running 5 tests
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 52.44s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+--- synccheck ---
+========= COMPUTE-SANITIZER
+
+running 5 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.88s
+
+========= ERROR SUMMARY: 0 errors

@@ -161,10 +161,24 @@ impl Session {
 
     /// Writes one token.
     pub fn write(&mut self, pick: Pick) -> Result<u32> {
-        let logits = self.logits()?;
         let token = match pick {
-            Pick::Best => logits.argmax(D::Minus1)?.to_scalar::<u32>()?,
+            Pick::Best => {
+                self.add(&[])?;
+                let last = self.live.last.as_ref().context("nothing has been read yet")?;
+                let raw = self.model.logits(last)?.squeeze(0)?;
+                #[cfg(feature = "cuda")]
+                if raw.device().is_cuda() && matches!(raw.dtype(), DType::F32 | DType::BF16) {
+                    crate::cuda::argmax_u32(&raw)?
+                } else {
+                    raw.to_dtype(DType::F32)?.argmax(D::Minus1)?.to_scalar::<u32>()?
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    raw.to_dtype(DType::F32)?.argmax(D::Minus1)?.to_scalar::<u32>()?
+                }
+            }
             Pick::Random { temperature, top_p } => {
+                let logits = self.logits()?;
                 let scores: Vec<f32> = logits.to_device(&Device::Cpu)?.to_vec1()?;
                 choose(&scores, temperature, top_p, random(&mut self.live.random))
             }

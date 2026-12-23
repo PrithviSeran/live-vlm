@@ -22,15 +22,20 @@ fn main() {
     let mut cu_files: Vec<PathBuf> = std::fs::read_dir(&cuda_dir)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", cuda_dir.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|ext| ext == "cu"))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+                && p.extension().is_some_and(|ext| ext == "cu")
+        })
         .collect();
     cu_files.sort();
     assert!(!cu_files.is_empty(), "no .cu files found in {}", cuda_dir.display());
 
-    // Track every file inside cuda/ (including .cuh headers) for rebuilds.
+    // Track every non-hidden file inside cuda/ (including .cuh headers) for rebuilds.
     if let Ok(entries) = std::fs::read_dir(&cuda_dir) {
         for entry in entries.flatten() {
-            println!("cargo:rerun-if-changed={}", entry.path().display());
+            if !entry.file_name().to_string_lossy().starts_with('.') {
+                println!("cargo:rerun-if-changed={}", entry.path().display());
+            }
         }
     }
 

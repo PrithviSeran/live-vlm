@@ -119,32 +119,69 @@ impl State {
 /// Mixes the four residual streams into one input, and decides how strongly the layer's output goes back into each.
 struct StreamMix {
     norm: RmsNorm,
-    down: Linear,
-    up: Linear,
-    back: Option<Linear>,
+    /// Native `[lowrank + (streams if has_back else 0), wide]` weight (`down` stacked with optional `back`).
+    down_and_back: Tensor,
+    /// Native `[wide, lowrank]` weight.
+    up: Tensor,
+    lowrank: usize,
+    has_back: bool,
     streams: usize,
 }
 
 impl StreamMix {
     fn load(w: &Weights, name: &str, c: &TextConfig, back: bool) -> Result<Self> {
+        let down = w.get(&format!("{name}.input_mix_weight_down.weight"))?;
+        let lowrank = down.dim(0)?;
+        let down_and_back = if back {
+            let b = w.get(&format!("{name}.block_inject_weight.weight"))?;
+            Tensor::cat(&[&down, &b], 0)?
+        } else {
+            down
+        };
+        let up = w.get(&format!("{name}.input_mix_weight_up.weight"))?;
         Ok(Self {
             norm: RmsNorm::load(w, &format!("{name}.hc_norm"), c.hc_count, c.rms_norm_eps)?,
-            down: Linear::load(w, &format!("{name}.input_mix_weight_down"), false)?,
-            up: Linear::load(w, &format!("{name}.input_mix_weight_up"), false)?,
-            back: if back { Some(Linear::load(w, &format!("{name}.block_inject_weight"), false)?) } else { None },
+            down_and_back,
+            up,
+            lowrank,
+            has_back: back,
             streams: c.hc_count,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let (t, wide) = x.dims2()?;
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+            if t == 1 {
+                return crate::cuda::stream_mix_decode(
+                    x,
+                    self.norm.scale(),
+                    &self.down_and_back,
+                    &self.up,
+                    self.streams,
+                    self.lowrank,
+                    self.has_back,
+                    self.norm.eps(),
+                );
+            }
+            let normed = crate::cuda::rmsnorm(x, self.norm.scale(), self.streams, self.norm.eps())?;
+            let db = normed.matmul(&self.down_and_back.t()?)?;
+            let (low, back) = crate::cuda::stream_mix_split_act(&db, self.lowrank, self.streams, self.has_back)?;
+            let up_out = low.matmul(&self.up.t()?)?;
+            let mixed = crate::cuda::stream_mix_sigmoid_mean(&up_out, &normed, self.streams)?;
+            return Ok((mixed, back));
+        }
         let n = self.streams as f64;
         let normed = self.norm.forward(x)?;
-        let weight = sigmoid(&self.up.forward(&(self.down.forward(&normed)? / n)?.silu()?)?)?;
+        let db = normed.matmul(&self.down_and_back.t()?)?;
+        let low = (db.narrow(1, 0, self.lowrank)? / n)?.silu()?;
+        let weight = sigmoid(&low.matmul(&self.up.t()?)?)?;
         let mixed = (weight * &normed)?.reshape((t, self.streams, wide / self.streams))?.mean(1)?;
-        let back = match &self.back {
-            Some(b) => Some((sigmoid(&(b.forward(&normed)? / n)?)? * 2.0)?),
-            None => None,
+        let back = if self.has_back {
+            Some((sigmoid(&(db.narrow(1, self.lowrank, self.streams)? / n)?)? * 2.0)?)
+        } else {
+            None
         };
         Ok((mixed, back))
     }
@@ -152,6 +189,10 @@ impl StreamMix {
 
 /// Adds a layer's output back into every stream.
 fn add_back(streams: &Tensor, out: &Tensor, back: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if streams.device().is_cuda() && matches!(streams.dtype(), DType::F32 | DType::BF16) {
+        return crate::cuda::add_back(streams, out, back);
+    }
     let spread = out.unsqueeze(1)?.broadcast_mul(&back.unsqueeze(2)?)?.flatten_from(1)?;
     Ok((streams + spread)?)
 }
@@ -482,8 +523,28 @@ impl Ngram {
     fn forward(&self, x: &Tensor, ids: &[u32], last: [u32; 2], past: &mut Tensor) -> Result<Tensor> {
         let (t, wide) = x.dims2()?;
         let hidden = wide / self.streams;
-        let shape = (t, self.streams, hidden);
         let e = self.lookup(&self.rows(ids, last), t, x)?;
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+            let k_raw = self.key.forward(&e)?;
+            let val = self.value.forward(&e)?;
+            let (out, new_past) = crate::cuda::ngram_fused(
+                x,
+                &k_raw,
+                &val,
+                self.key_norm.scale(),
+                self.query_norm.scale(),
+                self.conv_norm.scale(),
+                past,
+                &self.conv,
+                self.streams,
+                self.dilation,
+                self.key_norm.eps(),
+            )?;
+            *past = new_past;
+            return Ok(out);
+        }
+        let shape = (t, self.streams, hidden);
         let key = self.key_norm.forward(&self.key.forward(&e)?)?.reshape(shape)?;
         let query = self.query_norm.forward(x)?.reshape(shape)?;
         let match_ = ((key * query)?.sum_keepdim(D::Minus1)? / (hidden as f64).sqrt())?;

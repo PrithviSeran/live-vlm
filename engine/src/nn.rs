@@ -45,6 +45,14 @@ impl RmsNorm {
         Ok(Self { scale, groups, eps })
     }
 
+    pub fn scale(&self) -> &Tensor {
+        &self.scale
+    }
+
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// Normalises the last dimension.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]

@@ -1,0 +1,24 @@
+GPU: NVIDIA H200 (sm_90, 132 SMs, peak 4814.3 GB/s) | dtype=BF16 | iters=200 (128 MB L2 flush between calls)
+  kernel                                 us/call      GB/s    % peak  H200 proj    vs Candle
+  rmsnorm StreamMix [1, 4x2048]          12.16us      5.4      0.1%    12.20us       3.62x
+  rmsnorm StreamMix [1024, 4x2048]       32.32us   1039.2     21.6%    32.42us      16.67x
+  rmsnorm Attn Q [16, 1x256]              6.11us      2.8      0.1%     6.13us       7.31x
+  rmsnorm Prefill Q [16384, 1x256]       29.34us    571.8     11.9%    29.43us       9.55x
+  vit layernorm [3680, 1152]             23.90us    709.8     14.7%    23.98us            -
+  vit qkv_rope_split [3680, 3x16x72]     41.70us   1270.9     26.4%    41.82us            -
+  vit softmax_scale [16x3680, 3680]     303.58us   2854.9     59.3%   304.49us            -
+  vit heads_to_tokens [16, 3680, 72]     40.96us    414.0      8.6%    41.08us            -
+
+ViT 1280 (3,680 patches, 27 blocks): CUDA 51.2 ms (1.90 ms/blk) vs Candle 408.3 ms (15.12 ms/blk) -> 7.98x faster
+  moe decode fused [1, 8+1 exp]          59.81us    946.7     19.7%    59.99us            -
+  moe decode kernels only [1, 8+1]       57.41us    986.3     20.5%    57.58us            -
+  moe prefill [120 tok, 256 exp]       1580.00us   1019.4     21.2%  1584.71us            -
+  moe prefill [1024 tok, 256 exp]      10601.02us    151.9      3.2% 10632.61us            -
+
+MoE 40-layer H200 projection: decode 2.40 ms/tok (kernels 2.30 ms), prefill 120 tok 63.4 ms, prefill 1024 tok 425.3 ms
+  stream_mix decode [1, 4x2048]          19.46us    437.3      9.1%    19.51us            -
+  add_back decode [1, 4x2048]             5.86us      6.3      0.1%     5.87us            -
+  ngram fused [1, 4x2048]                22.37us     22.9      0.5%    22.43us            -
+  argmax_u32+D2H [248320]                22.78us     21.8      0.5%    22.85us            -
+
+P2.3 H200 projection: 81x StreamMix 1.58 ms + 80x add_back 0.47 ms + 1x Ngram 0.02 ms + 1x argmax 0.02 ms = 2.10 ms/tok
