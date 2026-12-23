@@ -1,0 +1,18 @@
+GPU: NVIDIA H200 (sm_90, 132 SMs, peak 4814.3 GB/s) | dtype=BF16 | iters=200 (128 MB L2 flush between calls)
+  kernel                                 us/call      GB/s    % peak  H200 proj    vs Candle
+  rmsnorm StreamMix [1, 4x2048]          12.16us      5.4      0.1%    12.20us       3.61x
+  rmsnorm StreamMix [1024, 4x2048]       32.42us   1036.1     21.5%    32.51us      16.54x
+  rmsnorm Attn Q [16, 1x256]              6.08us      2.9      0.1%     6.10us       7.31x
+  rmsnorm Prefill Q [16384, 1x256]       29.28us    573.0     11.9%    29.37us       9.47x
+  vit layernorm [3680, 1152]             23.97us    707.9     14.7%    24.04us            -
+  vit qkv_rope_split [3680, 3x16x72]     43.30us   1223.9     25.4%    43.43us            -
+  vit softmax_scale [16x3680, 3680]     301.34us   2876.2     59.7%   302.24us            -
+  vit heads_to_tokens [16, 3680, 72]     40.99us    413.7      8.6%    41.11us            -
+
+ViT 1280 (3,680 patches, 27 blocks): CUDA 50.9 ms (1.88 ms/blk) vs Candle 407.0 ms (15.08 ms/blk) -> 8.00x faster
+  moe decode fused [1, 8+1 exp]          61.15us    925.9     19.2%    61.33us            -
+  moe decode kernels only [1, 8+1]       57.82us    979.2     20.3%    58.00us            -
+  moe prefill [120 tok, 256 exp]       1580.74us   1018.9     21.2%  1585.45us            -
+  moe prefill [1024 tok, 256 exp]      10609.54us    151.8      3.2% 10641.15us            -
+
+MoE 40-layer H200 projection: decode 2.45 ms/tok (kernels 2.32 ms), prefill 120 tok 63.4 ms, prefill 1024 tok 425.6 ms

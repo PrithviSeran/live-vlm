@@ -4,6 +4,7 @@
 use crate::nn::softmax_last;
 use anyhow::Result;
 use candle_core::{D, DType, Device, Tensor};
+use std::sync::Arc;
 
 /// Inputs to the recurrent layer. Heads are already expanded to the number of value heads.
 pub struct DeltaInput {
@@ -37,10 +38,51 @@ pub trait Ops: Send + Sync {
 
     /// Sends each token of `x` (`[tokens, hidden]`) to its `top_k` experts. `probs` is `[tokens, experts]`.
     fn experts(&self, x: &Tensor, probs: &Tensor, experts: &Experts, top_k: usize) -> Result<Tensor>;
+
+    /// Whether `Moe::forward` may fuse router softmax + routed + shared experts into a single CUDA decode path.
+    fn use_fused_moe(&self) -> bool {
+        false
+    }
 }
 
 /// Phase 1: plain Candle. Correct and portable, not fast.
 pub struct CandleOps;
+
+/// Phase 2: custom CUDA kernels for heavy ops (falling back to `CandleOps` for stages not yet ported).
+#[cfg(feature = "cuda")]
+pub struct CudaOps;
+
+#[cfg(feature = "cuda")]
+impl Ops for CudaOps {
+    fn delta_rule(&self, x: &DeltaInput, state: &Tensor) -> Result<(Tensor, Tensor)> {
+        CandleOps.delta_rule(x, state)
+    }
+
+    fn sparse_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, scores: &Tensor, limit: usize, group: usize) -> Result<Tensor> {
+        CandleOps.sparse_attention(q, k, v, scores, limit, group)
+    }
+
+    fn experts(&self, x: &Tensor, probs: &Tensor, experts: &Experts, top_k: usize) -> Result<Tensor> {
+        if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+            return crate::cuda::moe_experts(x, probs, &experts.gate_up, &experts.down, top_k);
+        }
+        CandleOps.experts(x, probs, experts, top_k)
+    }
+
+    fn use_fused_moe(&self) -> bool {
+        true
+    }
+}
+
+/// Returns `CudaOps` on CUDA (unless `ENGINE_OPS=candle` is set for A/B debugging), otherwise `CandleOps`.
+pub fn default_ops(device: &Device) -> Arc<dyn Ops> {
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() && std::env::var("ENGINE_OPS").as_deref() != Ok("candle") {
+        return Arc::new(CudaOps);
+    }
+    let _ = device;
+    Arc::new(CandleOps)
+}
 
 /// The inverse of a batch of unit lower-triangular matrices, given their strictly lower part. Inverts the diagonal
 /// blocks of size 1, 2, 4 and so on, joining two at a time: Candle has no triangular solver.

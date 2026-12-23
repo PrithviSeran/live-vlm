@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use candle_core::{DType, Device, Tensor};
-use engine::{config::Config, model::Model, ops::CandleOps, weights::Weights};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use engine::{config::Config, model::Model, ops::default_ops, weights::Weights};
+use std::{collections::HashMap, path::PathBuf};
 
 pub fn assets(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join(name)
@@ -21,7 +21,7 @@ pub fn tiny() -> Tiny {
     let var = |name: &str, or: &str| std::env::var(name).unwrap_or(or.into());
     let (device, dtype) = engine::weights::place(&var("ENGINE_DEVICE", "cpu"), &var("ENGINE_DTYPE", "f32")).unwrap();
     let weights = Weights::open(&dir, &device, dtype).unwrap();
-    let model = Model::load(&config, &weights, Arc::new(CandleOps)).unwrap();
+    let model = Model::load(&config, &weights, default_ops(&device)).unwrap();
     let gold = candle_core::safetensors::load(dir.join("gold.safetensors"), &Device::Cpu).unwrap();
     Tiny { config, weights, model, gold }
 }

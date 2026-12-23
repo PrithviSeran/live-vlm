@@ -1,0 +1,31 @@
+loaded /workspace/qwen4 in 336 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+the prompt, 908 tokens, read in 0.78 s. That includes whatever the first use of the GPU costs.
+writing, 32 tokens one at a time: 27.9 ms a token, 35.9 tokens a second
+
+the same, each part waited for, which itself costs: 33.5 ms a token. Part by part:
+                                                                    ms  share   ms a layer
+  looking the token up                                            0.03     0%             
+  setting up: positions, and the copies the layers mix            0.04     0%             
+  the n-gram embedding                                            0.24     1%    0.238 x 1
+  mixing the copies, before the mixer                             5.25    16%   0.131 x 40
+  the recurrent mixer                                            12.30    37%   0.410 x 30
+  attention                                                       4.72    14%   0.472 x 10
+  mixing the copies, before the experts                           4.98    15%   0.124 x 40
+  the experts                                                     2.91     9%   0.073 x 40
+  adding back                                                     2.53     8%   0.032 x 80
+  the last mix                                                    0.09     0%             
+  scores for every token there is                                 0.25     1%             
+  choosing the next token                                         0.17     1%             
+
+reading, many tokens in one call:
+    tokens    ms a call     ms a token  tokens a second
+         1         27.5          27.51               36
+         4         50.2          12.55               80
+        16         59.1           3.69              271
+        64         92.7           1.45              690
+       256        204.9           0.80             1250
+      1024        941.9           0.92             1087
+
+writing as the loop does, through a session with a mark before each token: 27.0 ms a token, 37.0 tokens a second
+the context was 3856 tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.

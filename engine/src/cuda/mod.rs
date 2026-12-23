@@ -3,12 +3,14 @@
 
 use anyhow::{Result, bail, ensure};
 use candle_core::backend::{BackendDevice, BackendStorage};
-use candle_core::cuda_backend::CudaStorageSlice;
+use candle_core::cuda_backend::{CudaStorageSlice, DeviceId};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, SyncOnDrop};
 use candle_core::op::BackpropOp;
 use candle_core::{CpuStorage, CudaDevice, CudaStorage, DType, DeviceLocation, InplaceOp1, Layout, Storage, Tensor};
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 unsafe extern "C" {
     fn qwen4_cuda_set_device(device_id: c_int) -> c_int;
@@ -115,6 +117,130 @@ unsafe extern "C" {
         heads: c_int,
         n_tokens: c_int,
         dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_decode_probs_f32(
+        x: *const c_void,
+        probs: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        inter: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_decode_probs_bf16(
+        x: *const c_void,
+        probs: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        inter: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_decode_fused_f32(
+        x: *const c_void,
+        router_sg_logits: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        shared_gate_up: *const c_void,
+        shared_down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        shared_w: *mut f32,
+        inter: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_decode_fused_bf16(
+        x: *const c_void,
+        router_sg_logits: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        shared_gate_up: *const c_void,
+        shared_down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        shared_w: *mut f32,
+        inter: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_prefill_f32(
+        x: *const c_void,
+        probs: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        counts: *mut c_int,
+        cursors: *mut c_int,
+        tile_expert: *mut c_int,
+        tile_start: *mut c_int,
+        tile_count: *mut c_int,
+        d_num_tiles: *mut c_int,
+        sorted_tokens: *mut c_int,
+        token_slot: *mut c_int,
+        inter: *mut c_void,
+        down_out: *mut c_void,
+        tokens: c_int,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        max_tiles: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_moe_prefill_bf16(
+        x: *const c_void,
+        probs: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        out: *mut c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        counts: *mut c_int,
+        cursors: *mut c_int,
+        tile_expert: *mut c_int,
+        tile_start: *mut c_int,
+        tile_count: *mut c_int,
+        d_num_tiles: *mut c_int,
+        sorted_tokens: *mut c_int,
+        token_slot: *mut c_int,
+        inter: *mut c_void,
+        down_out: *mut c_void,
+        tokens: c_int,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        max_tiles: c_int,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -492,6 +618,379 @@ pub fn vit_heads_to_tokens(x: &Tensor) -> Result<Tensor> {
     }
     let storage = Storage::Cuda(CudaStorage { slice: out_slice, device: dev });
     Ok(Tensor::from_storage(storage, (n, heads * dim), BackpropOp::none(), false))
+}
+
+// ---------------------------------------------------------------- MoE scratch & kernels (Stage P2.2)
+
+struct MoeScratch {
+    top_idx: CudaSlice<u32>,
+    top_w: CudaSlice<f32>,
+    shared_w: CudaSlice<f32>,
+    counts: CudaSlice<i32>,
+    cursors: CudaSlice<i32>,
+    tile_expert: CudaSlice<i32>,
+    tile_start: CudaSlice<i32>,
+    tile_count: CudaSlice<i32>,
+    d_num_tiles: CudaSlice<i32>,
+    sorted_tokens: CudaSlice<i32>,
+    token_slot: CudaSlice<i32>,
+    inter_bytes: CudaSlice<u8>,
+    down_out_bytes: CudaSlice<u8>,
+}
+
+impl MoeScratch {
+    fn new(dev: &CudaDevice) -> Result<Self> {
+        Ok(Self {
+            top_idx: dev.alloc_zeros::<u32>(32)?,
+            top_w: dev.alloc_zeros::<f32>(32)?,
+            shared_w: dev.alloc_zeros::<f32>(1)?,
+            counts: dev.alloc_zeros::<i32>(256)?,
+            cursors: dev.alloc_zeros::<i32>(256)?,
+            tile_expert: dev.alloc_zeros::<i32>(256)?,
+            tile_start: dev.alloc_zeros::<i32>(256)?,
+            tile_count: dev.alloc_zeros::<i32>(256)?,
+            d_num_tiles: dev.alloc_zeros::<i32>(1)?,
+            sorted_tokens: dev.alloc_zeros::<i32>(32)?,
+            token_slot: dev.alloc_zeros::<i32>(32)?,
+            inter_bytes: dev.alloc_zeros::<u8>(64 * 1024)?,
+            down_out_bytes: dev.alloc_zeros::<u8>(64 * 1024)?,
+        })
+    }
+
+    fn ensure_decode(&mut self, dev: &CudaDevice, top_k: usize, inter_bytes: usize) -> Result<()> {
+        if self.top_idx.len() < top_k {
+            self.top_idx = dev.alloc_zeros::<u32>(top_k)?;
+        }
+        if self.top_w.len() < top_k {
+            self.top_w = dev.alloc_zeros::<f32>(top_k)?;
+        }
+        if self.inter_bytes.len() < inter_bytes {
+            self.inter_bytes = dev.alloc_zeros::<u8>(inter_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_prefill(
+        &mut self,
+        dev: &CudaDevice,
+        total_assigns: usize,
+        num_experts: usize,
+        max_tiles: usize,
+        inter_bytes: usize,
+        down_out_bytes: usize,
+    ) -> Result<()> {
+        if self.top_idx.len() < total_assigns {
+            self.top_idx = dev.alloc_zeros::<u32>(total_assigns)?;
+        }
+        if self.top_w.len() < total_assigns {
+            self.top_w = dev.alloc_zeros::<f32>(total_assigns)?;
+        }
+        if self.sorted_tokens.len() < total_assigns {
+            self.sorted_tokens = dev.alloc_zeros::<i32>(total_assigns)?;
+        }
+        if self.token_slot.len() < total_assigns {
+            self.token_slot = dev.alloc_zeros::<i32>(total_assigns)?;
+        }
+        if self.counts.len() < num_experts {
+            self.counts = dev.alloc_zeros::<i32>(num_experts)?;
+        }
+        if self.cursors.len() < num_experts {
+            self.cursors = dev.alloc_zeros::<i32>(num_experts)?;
+        }
+        if self.tile_expert.len() < max_tiles {
+            self.tile_expert = dev.alloc_zeros::<i32>(max_tiles)?;
+        }
+        if self.tile_start.len() < max_tiles {
+            self.tile_start = dev.alloc_zeros::<i32>(max_tiles)?;
+        }
+        if self.tile_count.len() < max_tiles {
+            self.tile_count = dev.alloc_zeros::<i32>(max_tiles)?;
+        }
+        if self.inter_bytes.len() < inter_bytes {
+            self.inter_bytes = dev.alloc_zeros::<u8>(inter_bytes)?;
+        }
+        if self.down_out_bytes.len() < down_out_bytes {
+            self.down_out_bytes = dev.alloc_zeros::<u8>(down_out_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+// Keyed by `(DeviceId, ThreadId)` so threads sharing a `CudaDevice` (which uses `CU_STREAM_PER_THREAD`) never alias scratch.
+static MOE_SCRATCH: OnceLock<Mutex<HashMap<(DeviceId, ThreadId), MoeScratch>>> = OnceLock::new();
+
+/// Fused CUDA MoE (`Ops::experts` implementation) supporting both `T = 1` decode and `T > 1` deterministic prefill.
+/// `gate_up` is `[E, 2 * inner, hidden]` and `down` is `[E, hidden, inner]`.
+pub fn moe_experts(x: &Tensor, probs: &Tensor, gate_up: &Tensor, down: &Tensor, top_k: usize) -> Result<Tensor> {
+    let x = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let probs = if probs.is_contiguous() { probs.clone() } else { probs.contiguous()? };
+    let gate_up = if gate_up.is_contiguous() { gate_up.clone() } else { gate_up.contiguous()? };
+    let down = if down.is_contiguous() { down.clone() } else { down.contiguous()? };
+
+    let dtype = x.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "moe_experts supports F32/BF16, got {dtype:?}");
+    ensure!(probs.dtype() == DType::F32, "moe_experts expects FP32 probs, got {:?}", probs.dtype());
+    ensure!(gate_up.dtype() == dtype && down.dtype() == dtype, "moe weight dtype mismatch");
+
+    let (tokens, hidden) = x.dims2()?;
+    let (p_tokens, num_experts) = probs.dims2()?;
+    let (e_gu, two_inner, gu_hidden) = gate_up.dims3()?;
+    let (e_dn, dn_hidden, inner) = down.dims3()?;
+    ensure!(
+        p_tokens == tokens && e_gu == num_experts && e_dn == num_experts && two_inner == 2 * inner && gu_hidden == hidden && dn_hidden == hidden,
+        "moe_experts shape mismatch: x={:?} probs={:?} gate_up={:?} down={:?}",
+        x.dims(), probs.dims(), gate_up.dims(), down.dims()
+    );
+    ensure!(top_k > 0 && top_k <= 32 && top_k <= num_experts, "invalid top_k={top_k} for num_experts={num_experts}");
+    ensure!(hidden > 0 && inner > 0, "moe hidden={hidden} and inner={inner} must be > 0");
+    ensure!(
+        i32::try_from(tokens.saturating_mul(top_k)).is_ok()
+            && i32::try_from(hidden).is_ok()
+            && i32::try_from(inner).is_ok()
+            && i32::try_from(num_experts).is_ok(),
+        "moe_experts dims overflow i32"
+    );
+
+    if tokens == 0 {
+        return Ok(x.clone());
+    }
+
+    let (xs, xl) = x.storage_and_layout();
+    let (ps, pl) = probs.storage_and_layout();
+    let (gus, gul) = gate_up.storage_and_layout();
+    let (dns, dnl) = down.storage_and_layout();
+    let (Storage::Cuda(xc), Storage::Cuda(pc), Storage::Cuda(guc), Storage::Cuda(dnc)) = (&*xs, &*ps, &*gus, &*dns) else {
+        bail!("moe_experts requires CUDA tensors");
+    };
+    let dev = xc.device.clone();
+    ensure!(
+        dev.same_device(&pc.device) && dev.same_device(&guc.device) && dev.same_device(&dnc.device),
+        "moe_experts tensors on different devices"
+    );
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, dtype, tokens * hidden)?;
+    let pool = MOE_SCRATCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard_map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = match guard_map.entry((dev.id(), std::thread::current().id())) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(MoeScratch::new(&dev)?),
+    };
+
+    if tokens == 1 {
+        let smem_gu = hidden * dtype.size_in_bytes();
+        let smem_dn = top_k * inner * dtype.size_in_bytes();
+        ensure!(smem_gu <= 48 * 1024 && smem_dn <= 48 * 1024, "moe_decode SMEM exceeds 48 KB: gu={smem_gu} dn={smem_dn}");
+        scratch.ensure_decode(&dev, top_k, smem_dn.max(16))?;
+
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (pp, _gp) = storage_const_ptr(pc, pl, &stream, DType::F32)?;
+        let (gup, _ggu) = storage_const_ptr(guc, gul, &stream, dtype)?;
+        let (dnp, _gdn) = storage_const_ptr(dnc, dnl, &stream, dtype)?;
+        let (outp, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let (idx_p, _gi) = scratch.top_idx.device_ptr_mut(&stream);
+        let (w_p, _gw) = scratch.top_w.device_ptr_mut(&stream);
+        let (inter_p, _gin) = scratch.inter_bytes.device_ptr_mut(&stream);
+        let raw_stream = stream_ptr(&stream);
+
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_moe_decode_probs_f32(
+                    xp, pp, gup, dnp, outp, idx_p as *mut u32, w_p as *mut f32, inter_p as *mut c_void,
+                    hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, raw_stream,
+                ),
+                DType::BF16 => qwen4_moe_decode_probs_bf16(
+                    xp, pp, gup, dnp, outp, idx_p as *mut u32, w_p as *mut f32, inter_p as *mut c_void,
+                    hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_moe_decode_probs")?;
+    } else {
+        let total_assigns = tokens * top_k;
+        let max_tiles = total_assigns / 16 + num_experts;
+        ensure!(i32::try_from(max_tiles).is_ok(), "moe_prefill max_tiles overflow");
+        let inter_bytes = total_assigns * inner * dtype.size_in_bytes();
+        let down_out_bytes = total_assigns * hidden * dtype.size_in_bytes();
+        scratch.ensure_prefill(&dev, total_assigns, num_experts, max_tiles, inter_bytes.max(16), down_out_bytes.max(16))?;
+
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (pp, _gp) = storage_const_ptr(pc, pl, &stream, DType::F32)?;
+        let (gup, _ggu) = storage_const_ptr(guc, gul, &stream, dtype)?;
+        let (dnp, _gdn) = storage_const_ptr(dnc, dnl, &stream, dtype)?;
+        let (outp, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let (idx_p, _g0) = scratch.top_idx.device_ptr_mut(&stream);
+        let (w_p, _g1) = scratch.top_w.device_ptr_mut(&stream);
+        let (cnt_p, _g2) = scratch.counts.device_ptr_mut(&stream);
+        let (cur_p, _g3) = scratch.cursors.device_ptr_mut(&stream);
+        let (te_p, _g4) = scratch.tile_expert.device_ptr_mut(&stream);
+        let (ts_p, _g5) = scratch.tile_start.device_ptr_mut(&stream);
+        let (tc_p, _g6) = scratch.tile_count.device_ptr_mut(&stream);
+        let (nt_p, _g7) = scratch.d_num_tiles.device_ptr_mut(&stream);
+        let (st_p, _g8) = scratch.sorted_tokens.device_ptr_mut(&stream);
+        let (sl_p, _g9) = scratch.token_slot.device_ptr_mut(&stream);
+        let (inter_p, _g10) = scratch.inter_bytes.device_ptr_mut(&stream);
+        let (dout_p, _g11) = scratch.down_out_bytes.device_ptr_mut(&stream);
+        let raw_stream = stream_ptr(&stream);
+
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_moe_prefill_f32(
+                    xp, pp, gup, dnp, outp,
+                    idx_p as *mut u32, w_p as *mut f32, cnt_p as *mut c_int, cur_p as *mut c_int,
+                    te_p as *mut c_int, ts_p as *mut c_int, tc_p as *mut c_int, nt_p as *mut c_int,
+                    st_p as *mut c_int, sl_p as *mut c_int, inter_p as *mut c_void, dout_p as *mut c_void,
+                    tokens as c_int, hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, max_tiles as c_int, raw_stream,
+                ),
+                DType::BF16 => qwen4_moe_prefill_bf16(
+                    xp, pp, gup, dnp, outp,
+                    idx_p as *mut u32, w_p as *mut f32, cnt_p as *mut c_int, cur_p as *mut c_int,
+                    te_p as *mut c_int, ts_p as *mut c_int, tc_p as *mut c_int, nt_p as *mut c_int,
+                    st_p as *mut c_int, sl_p as *mut c_int, inter_p as *mut c_void, dout_p as *mut c_void,
+                    tokens as c_int, hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, max_tiles as c_int, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_moe_prefill")?;
+    }
+
+    drop(guard_map);
+    let storage = Storage::Cuda(CudaStorage { slice: out_slice, device: dev });
+    Ok(Tensor::from_storage(storage, (tokens, hidden), BackpropOp::none(), false))
+}
+
+/// Fully fused `T = 1` MoE decode combining router softmax + top-k + 8 routed experts + shared expert in 3 kernels.
+/// `router_sg_logits` is `[1, E + 1]` (last column is the raw `shared_gate` logit).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_decode_fused(
+    x: &Tensor,
+    router_sg_logits: &Tensor,
+    gate_up: &Tensor,
+    down: &Tensor,
+    shared_gate_up: &Tensor,
+    shared_down: &Tensor,
+    top_k: usize,
+) -> Result<Tensor> {
+    let x = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let logits = if router_sg_logits.is_contiguous() { router_sg_logits.clone() } else { router_sg_logits.contiguous()? };
+    let gate_up = if gate_up.is_contiguous() { gate_up.clone() } else { gate_up.contiguous()? };
+    let down = if down.is_contiguous() { down.clone() } else { down.contiguous()? };
+    let sgu = if shared_gate_up.is_contiguous() { shared_gate_up.clone() } else { shared_gate_up.contiguous()? };
+    let sdn = if shared_down.is_contiguous() { shared_down.clone() } else { shared_down.contiguous()? };
+
+    let dtype = x.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "moe_decode_fused supports F32/BF16, got {dtype:?}");
+    ensure!(
+        logits.dtype() == dtype && gate_up.dtype() == dtype && down.dtype() == dtype && sgu.dtype() == dtype && sdn.dtype() == dtype,
+        "moe_decode_fused dtype mismatch"
+    );
+
+    let (tokens, hidden) = x.dims2()?;
+    ensure!(tokens == 1, "moe_decode_fused requires T == 1, got {tokens}");
+    let (ltok, lcols) = logits.dims2()?;
+    let (num_experts, two_inner, gu_h) = gate_up.dims3()?;
+    let (e_dn, dn_h, inner) = down.dims3()?;
+    let (s_two_inner, s_gu_h) = sgu.dims2()?;
+    let (s_dn_h, s_inner) = sdn.dims2()?;
+    ensure!(
+        ltok == 1
+            && lcols == num_experts + 1
+            && e_dn == num_experts
+            && two_inner == 2 * inner
+            && gu_h == hidden
+            && dn_h == hidden
+            && s_two_inner == 2 * inner
+            && s_gu_h == hidden
+            && s_dn_h == hidden
+            && s_inner == inner,
+        "moe_decode_fused shape mismatch"
+    );
+    ensure!(top_k > 0 && top_k <= 32 && top_k <= num_experts, "invalid top_k={top_k}");
+    ensure!(hidden > 0 && inner > 0, "moe_decode_fused hidden={hidden} and inner={inner} must be > 0");
+    ensure!(
+        i32::try_from(hidden).is_ok() && i32::try_from(inner).is_ok() && i32::try_from(num_experts).is_ok(),
+        "moe_decode_fused dims overflow i32"
+    );
+    let smem_gu = hidden * dtype.size_in_bytes();
+    let smem_dn = (top_k + 1) * inner * dtype.size_in_bytes();
+    ensure!(smem_gu <= 48 * 1024 && smem_dn <= 48 * 1024, "moe_decode_fused SMEM exceeds 48 KB");
+
+    let (xs, xl) = x.storage_and_layout();
+    let (ls, ll) = logits.storage_and_layout();
+    let (gus, gul) = gate_up.storage_and_layout();
+    let (dns, dnl) = down.storage_and_layout();
+    let (sgus, sgul) = sgu.storage_and_layout();
+    let (sdns, sdnl) = sdn.storage_and_layout();
+    let (
+        Storage::Cuda(xc),
+        Storage::Cuda(lc),
+        Storage::Cuda(guc),
+        Storage::Cuda(dnc),
+        Storage::Cuda(sguc),
+        Storage::Cuda(sdnc),
+    ) = (&*xs, &*ls, &*gus, &*dns, &*sgus, &*sdns)
+    else {
+        bail!("moe_decode_fused requires CUDA tensors");
+    };
+    let dev = xc.device.clone();
+    ensure!(
+        dev.same_device(&lc.device)
+            && dev.same_device(&guc.device)
+            && dev.same_device(&dnc.device)
+            && dev.same_device(&sguc.device)
+            && dev.same_device(&sdnc.device),
+        "moe_decode_fused tensors on different devices"
+    );
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, dtype, hidden)?;
+    let pool = MOE_SCRATCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard_map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = match guard_map.entry((dev.id(), std::thread::current().id())) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(MoeScratch::new(&dev)?),
+    };
+    scratch.ensure_decode(&dev, top_k, smem_dn.max(16))?;
+
+    {
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (lp, _gl) = storage_const_ptr(lc, ll, &stream, dtype)?;
+        let (gup, _ggu) = storage_const_ptr(guc, gul, &stream, dtype)?;
+        let (dnp, _gdn) = storage_const_ptr(dnc, dnl, &stream, dtype)?;
+        let (sgup, _gsgu) = storage_const_ptr(sguc, sgul, &stream, dtype)?;
+        let (sdnp, _gsdn) = storage_const_ptr(sdnc, sdnl, &stream, dtype)?;
+        let (outp, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let (idx_p, _gi) = scratch.top_idx.device_ptr_mut(&stream);
+        let (w_p, _gw) = scratch.top_w.device_ptr_mut(&stream);
+        let (sw_p, _gsw) = scratch.shared_w.device_ptr_mut(&stream);
+        let (inter_p, _gin) = scratch.inter_bytes.device_ptr_mut(&stream);
+        let raw_stream = stream_ptr(&stream);
+
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_moe_decode_fused_f32(
+                    xp, lp, gup, dnp, sgup, sdnp, outp,
+                    idx_p as *mut u32, w_p as *mut f32, sw_p as *mut f32, inter_p as *mut c_void,
+                    hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, raw_stream,
+                ),
+                DType::BF16 => qwen4_moe_decode_fused_bf16(
+                    xp, lp, gup, dnp, sgup, sdnp, outp,
+                    idx_p as *mut u32, w_p as *mut f32, sw_p as *mut f32, inter_p as *mut c_void,
+                    hidden as c_int, inner as c_int, num_experts as c_int, top_k as c_int, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_moe_decode_fused")?;
+    }
+
+    drop(guard_map);
+    let storage = Storage::Cuda(CudaStorage { slice: out_slice, device: dev });
+    Ok(Tensor::from_storage(storage, (1, hidden), BackpropOp::none(), false))
 }
 
 // ---------------------------------------------------------------- benchmark helpers

@@ -1,0 +1,31 @@
+loaded /workspace/qwen4 in 82 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+                                                 the engine    official, in pieces
+text: final values, distance                         5.7e-1                 5.8e-1
+text: scores for the next token, distance            3.4e-1                 5.1e-1
+text: most likely token at each place        552 of 808 (the official choice led by at most 5.062 where they differ)
+  the official code, in pieces               556 of 808 (the official choice led by at most 6.875 where they differ)
+text: read                                   1087 tokens a second
+
+The largest distance in each layer, at the last places of the text:
+the engine                                   1e-2 2e-2 4e-2 7e-2 6e-2 3e-2 1e-1 1e-1 2e-1 1e-1 1e-1 2e-1 2e-1 2e-1 1e-1 3e-1 2e-1 3e-1 2e-1 3e-1 3e-1 4e-1 3e-1 4e-1 3e-1 5e-1 4e-1 5e-1 6e-1 6e-1 6e-1 5e-1 5e-1 6e-1 6e-1 6e-1 5e-1 5e-1 4e-1 4e-1
+  the largest of all                         layers.33.mlp at 6.1e-1
+the official code, in pieces                 9e-3 1e-2 4e-2 1e-1 6e-2 2e-1 1e-1 1e-1 2e-1 2e-1 1e-1 2e-1 2e-1 2e-1 1e-1 3e-1 2e-1 2e-1 2e-1 3e-1 3e-1 3e-1 2e-1 3e-1 3e-1 5e-1 3e-1 5e-1 5e-1 5e-1 6e-1 5e-1 5e-1 6e-1 5e-1 5e-1 4e-1 5e-1 4e-1 4e-1
+  the largest of all                         layers.30.mlp at 5.6e-1
+the engine, each layer on official inputs    1e-2 5e-2 6e-2 7e-2 7e-3 1e-2 1e-2 1e-2 9e-3 9e-2 9e-3 1e-2 1e-2 9e-3 8e-3 2e-2 1e-2 1e-2 5e-2 2e-2 1e-2 1e-2 1e-2 2e-2 1e-1 1e-2 7e-2 7e-2 9e-2 4e-2 1e-1 1e-2 1e-2 1e-1 6e-2 1e-2 4e-2 5e-2 8e-3 2e-2
+  the largest of all                         layers.24.mlp at 1.4e-1
+A layer that is a mistake stands out in the last line. Rounding shows as the first line growing from layer to
+layer while the last stays small, and as the official code in pieces being about as far off.
+
+writing: tokens                              the first 33 of 48 are the same (at the first difference the official choice led by 0.375)
+writing                                      32.4 tokens a second
+  the engine wrote                           "I'll help you turn on Dark Mode. Let me first take a look at the current screen.<tool_call>\n<function=click>\n<parameter=x>\n-1\n</parameter>\n<parameter=y>\n-1\n"
+  the official code wrote                    "I'll help you turn on Dark Mode. Let me first take a look at the current screen.<tool_call>\n<function=click>\n<parameter=x>\n50\n</parameter>\n<parameter=y>\n50\n"
+screen: what the vision encoder makes, distance 6.7e-2
+screen: final values, distance               6.9e-1
+screen: scores for the next token, distance  5.0e-1
+screen: most likely token at each place      2218 of 2855 (the official choice led by at most 10.219 where they differ)
+screen                                       2040 squares in 0.20 s to encode, 2.37 s to read with 815 tokens of text
+
+The pass mark: the engine is about as far from the official code as the official code is from itself in pieces,
+and the tokens agree except where the official choice led by a hair.

@@ -35,7 +35,7 @@ use candle_core::{D, DType, Device, IndexOp, Tensor};
 use engine::behave::{self, Item, Shown};
 use engine::config::Config;
 use engine::model::{Model, Positions, Trace, text_positions};
-use engine::ops::CandleOps;
+use engine::ops::default_ops;
 use engine::prompt::{self, PromptMode};
 use engine::session::{Encoded, Pick, Piece, Session};
 use engine::standin::{Scripted, Speeds};
@@ -67,7 +67,7 @@ fn load(dir: &Path, device: &str, dtype: &str) -> Result<Loaded> {
     let (device, dtype) = place(device, dtype)?;
     let config = Config::load(dir)?;
     let weights = Weights::open(dir, &device, dtype)?;
-    let model = Arc::new(Model::load(&config, &weights, Arc::new(CandleOps))?);
+    let model = Arc::new(Model::load(&config, &weights, default_ops(&device))?);
     let vision = Arc::new(Vision::load(&config, &weights)?);
     let tok = Arc::new(load_tokenizer(dir)?);
     println!("loaded {} in {:.0} s: {} layers, {:?} on {:?}", dir.display(), start.elapsed().as_secs_f64(), config.text_config.num_hidden_layers, dtype, device);
@@ -1290,7 +1290,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let scale = (dim as f64).powf(-0.5);
 
     let vit_iters = (iters / 10).clamp(5, 25);
-    let mut time_op = |label: &str, bytes: f64, f: &dyn Fn() -> Result<Option<Tensor>>| -> Result<f64> {
+    let time_op = |flusher: &mut L2Flusher, label: &str, bytes: f64, f: &dyn Fn() -> Result<Option<Tensor>>| -> Result<f64> {
         for _ in 0..3 {
             let _out = f()?;
         }
@@ -1315,11 +1315,13 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let (q_s, k_s, _v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
     let w_sample = q_s.matmul(&k_s.transpose(1, 2)?)?;
     time_op(
+        &mut flusher,
         "vit layernorm [3680, 1152]",
         (2 * n * hidden * dt.size_in_bytes() + 2 * hidden * 4) as f64,
         &|| Ok(Some(engine::cuda::layernorm(&vit_x, &ln_w, &ln_b, 1e-6)?)),
     )?;
     time_op(
+        &mut flusher,
         "vit qkv_rope_split [3680, 3x16x72]",
         (2 * n * 3 * hidden * dt.size_in_bytes() + 2 * n * dim * 4) as f64,
         &|| {
@@ -1328,6 +1330,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         },
     )?;
     time_op(
+        &mut flusher,
         "vit softmax_scale [16x3680, 3680]",
         (2 * heads * n * n * dt.size_in_bytes()) as f64,
         &|| {
@@ -1336,6 +1339,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         },
     )?;
     time_op(
+        &mut flusher,
         "vit heads_to_tokens [16, 3680, 72]",
         (2 * heads * n * dim * dt.size_in_bytes()) as f64,
         &|| Ok(Some(engine::cuda::vit_heads_to_tokens(&q_s)?)),
@@ -1405,6 +1409,46 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         block_candle_ms * 27.0,
         block_candle_ms,
         block_candle_ms / block_cuda_ms.max(1e-6),
+    );
+
+    // Stage P2.2: Synthetic Qwen4 MoE (E=256, top_k=8, H=2048, inner=512 + shared 512, 1.61 GB weights).
+    let (m_e, m_k, m_h, m_i) = (256usize, 8usize, 2048usize, 512usize);
+    let m_gu = Tensor::randn(0f32, 0.02f32, (m_e, 2 * m_i, m_h), &dev)?.to_dtype(dt)?;
+    let m_dn = Tensor::randn(0f32, 0.02f32, (m_e, m_h, m_i), &dev)?.to_dtype(dt)?;
+    let m_sgu = Tensor::randn(0f32, 0.02f32, (2 * m_i, m_h), &dev)?.to_dtype(dt)?;
+    let m_sdn = Tensor::randn(0f32, 0.02f32, (m_h, m_i), &dev)?.to_dtype(dt)?;
+    let m_router = Tensor::randn(0f32, 0.02f32, (m_h, m_e + 1), &dev)?.to_dtype(dt)?;
+    let x1 = Tensor::randn(0f32, 0.5f32, (1, m_h), &dev)?.to_dtype(dt)?;
+    let logits1 = x1.matmul(&m_router)?;
+
+    let moe_dec_bytes = ((m_k + 1) * 3 * m_i * m_h * dt.size_in_bytes()) as f64;
+    let moe_dec_us = time_op(&mut flusher, "moe decode fused [1, 8+1 exp]", moe_dec_bytes, &|| {
+        let l = x1.matmul(&m_router)?;
+        Ok(Some(engine::cuda::moe_decode_fused(&x1, &l, &m_gu, &m_dn, &m_sgu, &m_sdn, m_k)?))
+    })?;
+    let moe_kern_us = time_op(&mut flusher, "moe decode kernels only [1, 8+1]", moe_dec_bytes, &|| {
+        Ok(Some(engine::cuda::moe_decode_fused(&x1, &logits1, &m_gu, &m_dn, &m_sgu, &m_sdn, m_k)?))
+    })?;
+
+    let x120 = Tensor::randn(0f32, 0.5f32, (120, m_h), &dev)?.to_dtype(dt)?;
+    let p120 = engine::nn::softmax_last(&Tensor::randn(0f32, 1f32, (120, m_e), &dev)?)?;
+    let moe_120_us = time_op(&mut flusher, "moe prefill [120 tok, 256 exp]", (m_e * 3 * m_i * m_h * dt.size_in_bytes()) as f64, &|| {
+        Ok(Some(engine::cuda::moe_experts(&x120, &p120, &m_gu, &m_dn, m_k)?))
+    })?;
+
+    let x1024 = Tensor::randn(0f32, 0.5f32, (1024, m_h), &dev)?.to_dtype(dt)?;
+    let p1024 = engine::nn::softmax_last(&Tensor::randn(0f32, 1f32, (1024, m_e), &dev)?)?;
+    let moe_1024_us = time_op(&mut flusher, "moe prefill [1024 tok, 256 exp]", (m_e * 3 * m_i * m_h * dt.size_in_bytes()) as f64, &|| {
+        Ok(Some(engine::cuda::moe_experts(&x1024, &p1024, &m_gu, &m_dn, m_k)?))
+    })?;
+
+    let bw_scale = info.peak_bw_gb_s / h200_bw;
+    println!(
+        "\nMoE 40-layer H200 projection: decode {:.2} ms/tok (kernels {:.2} ms), prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms",
+        moe_dec_us * bw_scale * 40.0 / 1000.0,
+        moe_kern_us * bw_scale * 40.0 / 1000.0,
+        moe_120_us * bw_scale * 40.0 / 1000.0,
+        moe_1024_us * bw_scale * 40.0 / 1000.0,
     );
     Ok(())
 }

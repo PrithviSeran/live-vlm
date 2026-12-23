@@ -1,0 +1,29 @@
+
+running 4 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+
+running 5 tests
+test old_snapshots_are_refused ... ok
+test a_new_task_starts_from_the_saved_prompt ... ok
+test restart_is_bit_exact_across_rows_reallocation_and_repeated_cycles ... ok
+test rollback_leaves_no_trace ... ok
+test any_split_gives_the_same_result has been running for over 60 seconds
+test any_split_gives_the_same_result ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.18s
+
+
+running 4 tests
+test chat_format_matches ... ok
+test tokenizer_matches ... ok
+test every_layer_matches ... ok
+test writes_the_same_500_tokens ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.11s
+

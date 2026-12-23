@@ -176,6 +176,98 @@ mod gpu {
         let vals = all_inf.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(vals.iter().all(|&v| v == 0.0), "all--inf softmax should emit 0.0, got {vals:?}");
     }
+
+    #[test]
+    fn moe_cuda_matches_candle_decode_and_prefill() {
+        use candle_core::D;
+        use engine::nn::{sigmoid, softmax_last};
+        use engine::ops::{CandleOps, Experts, Ops};
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+
+        // Test both tiny-model geometry (E=8, K=3, H=64, I=32) and Qwen4 geometry (E=256, K=8, H=2048, I=512; smaller H/I for fast F32).
+        let configs: &[(usize, usize, usize, usize, &[usize])] = &[
+            (8, 3, 64, 32, &[1, 2, 4, 17, 65]),
+            (32, 8, 128, 64, &[1, 3, 16, 65]),
+            (256, 8, 256, 64, &[1, 5, 33]),
+        ];
+
+        for &(e, k, h, i, tok_counts) in configs {
+            let gu_v: Vec<f32> = (0..e * 2 * i * h).map(|idx| ((idx as f32) * 0.071).sin() * 0.15).collect();
+            let dn_v: Vec<f32> = (0..e * h * i).map(|idx| ((idx as f32) * 0.053).cos() * 0.15).collect();
+            let sgu_v: Vec<f32> = (0..2 * i * h).map(|idx| ((idx as f32) * 0.097).sin() * 0.15).collect();
+            let sdn_v: Vec<f32> = (0..h * i).map(|idx| ((idx as f32) * 0.061).cos() * 0.15).collect();
+
+            for (dtype, tol) in [(DType::F32, 1e-4_f32), (DType::BF16, 6.0e-2_f32)] {
+                let gate_up = Tensor::from_vec(gu_v.clone(), (e, 2 * i, h), &dev).unwrap().to_dtype(dtype).unwrap();
+                let down = Tensor::from_vec(dn_v.clone(), (e, h, i), &dev).unwrap().to_dtype(dtype).unwrap();
+                let sgu = Tensor::from_vec(sgu_v.clone(), (2 * i, h), &dev).unwrap().to_dtype(dtype).unwrap();
+                let sdn = Tensor::from_vec(sdn_v.clone(), (h, i), &dev).unwrap().to_dtype(dtype).unwrap();
+                let experts = Experts { gate_up: gate_up.clone(), down: down.clone() };
+
+                for &t in tok_counts {
+                    let x_v: Vec<f32> = (0..t * h).map(|idx| ((idx as f32) * 0.13).sin() * 0.8 + 0.1).collect();
+                    let l_v: Vec<f32> = (0..t * e).map(|idx| ((idx as f32) * 0.29).sin() * 2.0).collect();
+                    let x = Tensor::from_vec(x_v, (t, h), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let logits = Tensor::from_vec(l_v, (t, e), &dev).unwrap();
+                    let probs = softmax_last(&logits).unwrap();
+
+                    let got = engine::cuda::moe_experts(&x, &probs, &gate_up, &down, k).unwrap();
+                    let want = CandleOps.experts(&x, &probs, &experts, k).unwrap();
+                    let (worst, rel) = super::common::gap(&got, &want);
+                    assert!(
+                        rel < tol,
+                        "moe_experts (E={e},K={k},H={h},I={i},T={t},{dtype:?}): worst={worst:.2e} rel={rel:.2e}"
+                    );
+
+                    // Bitwise determinism check across repeated prefill runs (no non-deterministic atomicAdd!).
+                    if t > 1 {
+                        let got2 = engine::cuda::moe_experts(&x, &probs, &gate_up, &down, k).unwrap();
+                        let (dw, _) = super::common::gap(&got, &got2);
+                        assert_eq!(dw, 0.0, "moe_prefill must be bitwise deterministic (T={t},{dtype:?})");
+                    }
+
+                    // Fused T=1 decode (router softmax + top-k + routed + shared expert).
+                    if t == 1 {
+                        let mut lsg_v: Vec<f32> = (0..e).map(|idx| ((idx as f32) * 0.29).sin() * 2.0).collect();
+                        lsg_v.push(0.42);
+                        let lsg = Tensor::from_vec(lsg_v, (1, e + 1), &dev).unwrap().to_dtype(dtype).unwrap();
+                        let got_fused = engine::cuda::moe_decode_fused(&x, &lsg, &gate_up, &down, &sgu, &sdn, k).unwrap();
+
+                        let ref_probs = softmax_last(&lsg.narrow(1, 0, e).unwrap().to_dtype(DType::F32).unwrap()).unwrap();
+                        let ref_y = CandleOps.experts(&x, &ref_probs, &experts, k).unwrap();
+                        let gu = x.matmul(&sgu.t().unwrap()).unwrap();
+                        let parts = gu.chunk(2, D::Minus1).unwrap();
+                        let ref_shared = (parts[0].silu().unwrap() * &parts[1]).unwrap().matmul(&sdn.t().unwrap()).unwrap();
+                        let ref_sg = sigmoid(&lsg.narrow(1, e, 1).unwrap()).unwrap();
+                        let want_fused = (ref_y + ref_shared.broadcast_mul(&ref_sg).unwrap()).unwrap();
+                        let (fw, fr) = super::common::gap(&got_fused, &want_fused);
+                        assert!(
+                            fr < tol,
+                            "moe_decode_fused (E={e},K={k},H={h},I={i},{dtype:?}): worst={fw:.2e} rel={fr:.2e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact -0.0 / +0.0 tie-breaking + all-tokens-same-expert saturation (> BM=16 tokens hitting expert 0).
+        let (e, k, h, i, t) = (8usize, 3usize, 64usize, 32usize, 35usize);
+        let gu = Tensor::from_vec((0..e * 2 * i * h).map(|v| ((v as f32) * 0.11).sin() * 0.2).collect::<Vec<_>>(), (e, 2 * i, h), &dev).unwrap();
+        let dn = Tensor::from_vec((0..e * h * i).map(|v| ((v as f32) * 0.09).cos() * 0.2).collect::<Vec<_>>(), (e, h, i), &dev).unwrap();
+        let x = Tensor::from_vec((0..t * h).map(|v| ((v as f32) * 0.17).sin()).collect::<Vec<_>>(), (t, h), &dev).unwrap();
+        // Tied probabilities with -0.0f and +0.0f so lowest indices [0, 1, 2] must win deterministically for all 35 tokens.
+        let mut tied = Vec::with_capacity(t * e);
+        for _ in 0..t {
+            tied.extend_from_slice(&[0.5f32, -0.0, 0.0, 0.0, -0.0, 0.0, 0.0, 0.0]);
+        }
+        let probs = Tensor::from_vec(tied, (t, e), &dev).unwrap();
+        let experts = Experts { gate_up: gu.clone(), down: dn.clone() };
+        let got = engine::cuda::moe_experts(&x, &probs, &gu, &dn, k).unwrap();
+        let want = CandleOps.experts(&x, &probs, &experts, k).unwrap();
+        let (tw, tr) = super::common::gap(&got, &want);
+        assert!(tr < 1e-4, "moe tie-break + saturation failed: worst={tw:.2e} rel={tr:.2e}");
+    }
 }
 
 #[test]

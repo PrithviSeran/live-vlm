@@ -20,7 +20,7 @@
 use anyhow::{Context, Result, bail};
 use engine::config::Config;
 use engine::model::Model;
-use engine::ops::CandleOps;
+use engine::ops::default_ops;
 use engine::prompt::{self, PromptMode};
 use engine::recorder::{Recorder, replay};
 use engine::standin::{Real, Script, Scripted, Speeds};
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     let (device, dtype) = place(&device, &dtype)?;
     let config = Config::load(&dir)?;
     let weights = Weights::open(&dir, &device, dtype)?;
-    let (model, vision) = (Arc::new(Model::load(&config, &weights, Arc::new(CandleOps))?), Arc::new(Vision::load(&config, &weights)?));
+    let (model, vision) = (Arc::new(Model::load(&config, &weights, default_ops(&device))?), Arc::new(Vision::load(&config, &weights)?));
     println!("{} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
     // The model stays loaded. Each client that connects gets a conversation of its own, from the start.
     for visit in 1.. {

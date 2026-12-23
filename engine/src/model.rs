@@ -322,38 +322,75 @@ impl Attention {
 }
 
 struct Moe {
-    router: Linear,
+    /// Stacked `[E + 1, hidden]` weight (`[0..E]` = router, `[E]` = `shared_expert_gate`), transposed to `[hidden, E + 1]` for 1 GEMM.
+    router_and_sg: Linear,
     experts: Experts,
     top_k: usize,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    shared_gate: Linear,
+    /// Stacked `[2 * shared_inner, hidden]` (`[0..shared_inner]` = gate, `[shared_inner..]` = up) in native layout.
+    shared_gate_up: Tensor,
+    /// `[hidden, shared_inner]` in native layout.
+    shared_down: Tensor,
+    num_experts: usize,
+    #[cfg(feature = "cuda")]
+    shared_matches_moe: bool,
 }
 
 impl Moe {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         // Keep native safetensors `[E, out, in]` layout for coalesced CUDA GEMV and faster cold load.
         let stack = |n: &str| -> Result<Tensor> { w.get(&format!("{name}.experts.{n}")) };
         let experts = Experts { gate_up: stack("gate_up_proj")?, down: stack("down_proj")? };
         ensure!(experts.gate_up.dim(0)? == c.num_experts, "{name}: wrong number of experts");
+
+        let router_w = w.get(&format!("{name}.gate.weight"))?;
+        let sg_w = w.get(&format!("{name}.shared_expert_gate.weight"))?;
+        let router_and_sg = Linear::new(Tensor::cat(&[&router_w, &sg_w], 0)?.t()?.contiguous()?, None);
+
+        let s_gate = w.get(&format!("{name}.shared_expert.gate_proj.weight"))?;
+        let s_up = w.get(&format!("{name}.shared_expert.up_proj.weight"))?;
+        let shared_gate_up = Tensor::cat(&[&s_gate, &s_up], 0)?;
+        let shared_down = w.get(&format!("{name}.shared_expert.down_proj.weight"))?;
+        #[cfg(feature = "cuda")]
+        let shared_matches_moe = shared_down.dim(1)? == experts.down.dim(2)?;
+
         Ok(Self {
-            router: lin("gate")?,
+            router_and_sg,
             experts,
             top_k: c.num_experts_per_tok,
-            gate: lin("shared_expert.gate_proj")?,
-            up: lin("shared_expert.up_proj")?,
-            down: lin("shared_expert.down_proj")?,
-            shared_gate: lin("shared_expert_gate")?,
+            shared_gate_up,
+            shared_down,
+            num_experts: c.num_experts,
+            #[cfg(feature = "cuda")]
+            shared_matches_moe,
         })
     }
 
     fn forward(&self, x: &Tensor, ops: &dyn Ops) -> Result<Tensor> {
-        let probs = softmax_last(&self.router.forward(x)?.to_dtype(DType::F32)?)?;
+        let logits_and_sg = self.router_and_sg.forward(x)?;
+        #[cfg(feature = "cuda")]
+        if ops.use_fused_moe()
+            && self.shared_matches_moe
+            && x.dim(0)? == 1
+            && x.device().is_cuda()
+            && matches!(x.dtype(), DType::F32 | DType::BF16)
+        {
+            return crate::cuda::moe_decode_fused(
+                x,
+                &logits_and_sg,
+                &self.experts.gate_up,
+                &self.experts.down,
+                &self.shared_gate_up,
+                &self.shared_down,
+                self.top_k,
+            );
+        }
+        let probs = softmax_last(&logits_and_sg.narrow(1, 0, self.num_experts)?.to_dtype(DType::F32)?)?;
         let y = ops.experts(x, &probs, &self.experts, self.top_k)?;
-        let shared = self.down.forward(&(self.gate.forward(x)?.silu()? * self.up.forward(x)?)?)?;
-        Ok((y + shared.broadcast_mul(&sigmoid(&self.shared_gate.forward(x)?)?)?)?)
+        let gu = x.matmul(&self.shared_gate_up.t()?)?;
+        let parts = gu.chunk(2, D::Minus1)?;
+        let shared = (parts[0].silu()? * &parts[1])?.matmul(&self.shared_down.t()?)?;
+        let sg = sigmoid(&logits_and_sg.narrow(1, self.num_experts, 1)?)?;
+        Ok((y + shared.broadcast_mul(&sg)?)?)
     }
 }
 
