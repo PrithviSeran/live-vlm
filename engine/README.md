@@ -1,6 +1,6 @@
 # Engine
 
-A streaming inference engine for Qwen4-35B-A3B in Rust (Phase 1: Candle backend, verified against the official PyTorch implementation). Architecture and measured results are in [Engine design.md](<../Engine design.md>).
+A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend + Phase 2 custom CUDA Graph & MTP kernels, verified against official PyTorch Qwen4). Overview and measured H200 results are in [../README.md](../README.md).
 
 ## Layout
 

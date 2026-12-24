@@ -38,3 +38,13 @@ samples/
 *.toc
 !engine/results/**/log.txt
 !engine/results/**/*.log
+
+# Local-only design docs, grants, research notes, and external benchmark harnesses
+/CONTRIBUTING.md
+/Grant applications.md
+/Local streaming computer use.md
+/* design.md
+/reports/
+/research_notes/
+/skydive-bench/
+/skydive-clones/
