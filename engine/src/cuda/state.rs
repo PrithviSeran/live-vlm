@@ -4,8 +4,9 @@
 //! contiguous `active_buf` (~64.6 MB on Qwen4) so every `Session::snapshot`, `rollback`, `set_base`, and `restart`
 //! executes as a single async D2D `cudaMemcpyAsync` (~36 us on H200) without ever changing active GPU pointers.
 
-use super::{alloc_slice, check_cuda, memcpy_d2d_async, set_device, slice_mut_ptr, stream_ptr};
-use anyhow::{Result, ensure};
+use super::{alloc_slice, check_cuda, memcpy_d2d_async, set_device, slice_mut_ptr, storage_const_ptr, stream_ptr};
+use anyhow::{Result, bail, ensure};
+use candle_core::backend::BackendDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 use candle_core::op::BackpropOp;
 use candle_core::{CudaDevice, CudaStorage, DType, Device, Shape, Storage, Tensor};
@@ -60,6 +61,11 @@ pub struct CudaStateLayout {
     pub attn_tail_bytes: usize,
     pub attn_tail_offsets: Vec<usize>,
 
+    // Final hidden state of last read token (`[1, hidden]`, packed in active_buf so snapshots include it for free!)
+    pub hidden: usize,
+    pub last_hidden_offset: usize,
+    pub last_hidden_bytes: usize,
+
     // Per-layer KV / Index slab strides
     pub kv_layer_bytes: usize,
     pub index_layer_elems: usize,
@@ -74,6 +80,7 @@ impl CudaStateLayout {
         layer_kinds: Vec<LayerKind>,
         dtype: DType,
         cap: usize,
+        hidden: usize,
         rec_heads: usize,
         rec_kd: usize,
         rec_vd: usize,
@@ -87,7 +94,7 @@ impl CudaStateLayout {
         ngram_shape: Option<(usize, usize)>,
     ) -> Result<Self> {
         ensure!(matches!(dtype, DType::F32 | DType::BF16), "CudaState supports F32/BF16, got {dtype:?}");
-        ensure!(cap > 0 && attn_group > 0, "invalid CudaState cap={cap} or group={attn_group}");
+        ensure!(cap > 0 && hidden > 0 && attn_group > 0, "invalid CudaState cap={cap} hidden={hidden} group={attn_group}");
         let dtype_bytes = dtype.size_in_bytes();
         let num_rec = layer_kinds.iter().filter(|k| matches!(k, LayerKind::Recurrent(_))).count();
         let num_attn = layer_kinds.iter().filter(|k| matches!(k, LayerKind::Attention(_))).count();
@@ -125,6 +132,10 @@ impl CudaStateLayout {
             attn_tail_offsets.push(off);
             off += attn_tail_bytes;
         }
+        off = align_up(off, ALIGN_BYTES);
+        let last_hidden_offset = off;
+        let last_hidden_bytes = hidden * dtype_bytes;
+        off += last_hidden_bytes;
         let total_fixed_bytes = align_up(off.max(ALIGN_BYTES), ALIGN_BYTES);
 
         let kv_layer_bytes = cap * attn_kv_heads * attn_dim * dtype_bytes;
@@ -157,6 +168,9 @@ impl CudaStateLayout {
             attn_tail_stride,
             attn_tail_bytes,
             attn_tail_offsets,
+            hidden,
+            last_hidden_offset,
+            last_hidden_bytes,
             kv_layer_bytes,
             index_layer_elems,
             total_fixed_bytes,
@@ -179,6 +193,8 @@ pub struct CudaState {
     pub slabs: Arc<Mutex<CudaSlabs>>,
     /// Number of valid tokens written into `k_slab` / `v_slab`.
     pub kv_len: usize,
+    /// Lazily captured single-graph decode plan bound to this `CudaState`'s `active_buf` and `slabs`.
+    pub decode_plan: Option<Box<super::graph::CudaDecodePlan>>,
 }
 
 impl CudaState {
@@ -198,7 +214,30 @@ impl CudaState {
             active_buf,
             slabs: Arc::new(Mutex::new(slabs)),
             kv_len: 0,
+            decode_plan: None,
         })
+    }
+
+    /// Copies a `[1, hidden]` CUDA tensor into `active_buf.last_hidden`.
+    pub fn set_last_hidden(&mut self, t: &Tensor) -> Result<()> {
+        let t = if t.is_contiguous() { t.clone() } else { t.contiguous()? };
+        ensure!(t.dtype() == self.layout.dtype && t.dims() == [1, self.layout.hidden], "set_last_hidden shape/dtype mismatch");
+        set_device(&self.dev)?;
+        let stream = self.dev.cuda_stream();
+        let (ts, tl) = t.storage_and_layout();
+        let Storage::Cuda(tc) = &*ts else { bail!("set_last_hidden requires CUDA tensor"); };
+        ensure!(self.dev.same_device(&tc.device), "set_last_hidden device mismatch");
+        let (src, _gs) = storage_const_ptr(tc, tl, &stream, self.layout.dtype)?;
+        let (act_base, _ga) = self.active_buf.device_ptr_mut(&stream);
+        let dst = (act_base + self.layout.last_hidden_offset as u64) as *mut c_void;
+        memcpy_d2d_async(dst, src, self.layout.last_hidden_bytes, stream_ptr(&stream))
+    }
+
+    /// Returns a fresh `[1, hidden]` Candle tensor copied from `active_buf.last_hidden`.
+    pub fn get_last_hidden(&self) -> Result<Tensor> {
+        let stream = self.dev.cuda_stream();
+        let (act_base, _ga) = self.active_buf.device_ptr(&stream);
+        self.copy_out_tensor(act_base + self.layout.last_hidden_offset as u64, self.layout.dtype, (1, self.layout.hidden))
     }
 
     pub fn fixed_bytes(&self) -> usize {
@@ -238,6 +277,7 @@ impl CudaState {
             active_buf: copy_buf,
             slabs: self.slabs.clone(),
             kv_len: self.kv_len,
+            decode_plan: None,
         })
     }
 

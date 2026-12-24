@@ -91,8 +91,9 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib64_stubs.display());
     }
 
-    // Link static CUDA runtime so binaries work over SSH without LD_LIBRARY_PATH gymnastics.
+    // Link static CUDA runtime + cuBLAS so binaries work over SSH without LD_LIBRARY_PATH gymnastics.
     println!("cargo:rustc-link-lib=static=cudart_static");
+    println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dylib=dl");

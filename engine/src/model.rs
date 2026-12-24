@@ -689,6 +689,58 @@ impl Ngram {
     }
 
     #[cfg(feature = "cuda")]
+    fn gather_1tok_bytes(&self, id: u32, last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
+        let rows = self.rows(&[id], last);
+        let row_bytes = self.width * target_dtype.size_in_bytes();
+        dst.clear();
+        dst.reserve(rows.len() * row_bytes);
+        for r in rows {
+            let part = &self.parts[r / self.part_rows];
+            let local_r = r % self.part_rows;
+            if part.dtype() == target_dtype && part.is_contiguous() {
+                let (storage, layout) = part.storage_and_layout();
+                let elem_off = layout.start_offset() + local_r * self.width;
+                if let candle_core::Storage::Cpu(cpu) = &*storage {
+                    match (cpu, target_dtype) {
+                        (candle_core::CpuStorage::F32(v), DType::F32) => {
+                            let sl = &v[elem_off..elem_off + self.width];
+                            let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
+                            dst.extend_from_slice(bytes);
+                            continue;
+                        }
+                        (candle_core::CpuStorage::BF16(v), DType::BF16) => {
+                            let sl = &v[elem_off..elem_off + self.width];
+                            let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
+                            dst.extend_from_slice(bytes);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let row_t = part.i(local_r)?.to_dtype(target_dtype)?.contiguous()?;
+            let (storage, layout) = row_t.storage_and_layout();
+            let elem_off = layout.start_offset();
+            if let candle_core::Storage::Cpu(cpu) = &*storage {
+                match (cpu, target_dtype) {
+                    (candle_core::CpuStorage::F32(v), DType::F32) => {
+                        let sl = &v[elem_off..elem_off + self.width];
+                        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
+                        dst.extend_from_slice(bytes);
+                    }
+                    (candle_core::CpuStorage::BF16(v), DType::BF16) => {
+                        let sl = &v[elem_off..elem_off + self.width];
+                        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
+                        dst.extend_from_slice(bytes);
+                    }
+                    _ => anyhow::bail!("unsupported ngram target dtype {target_dtype:?}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
     fn forward_cuda(&self, x: &Tensor, ids: &[u32], last: [u32; 2], cs: &mut crate::cuda::state::CudaState) -> Result<Tensor> {
         let t = ids.len();
         let e = self.lookup(&self.rows(ids, last), t, x)?;
@@ -820,6 +872,7 @@ impl Model {
                 layer_kinds,
                 self.dtype,
                 cap,
+                c.hidden_size,
                 c.linear_num_value_heads,
                 c.linear_key_head_dim,
                 c.linear_value_head_dim,
@@ -912,6 +965,162 @@ impl Model {
         self.run(x, ids, pos, state, None, None, Some(spent))
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn can_use_cuda_graph(&self) -> bool {
+        if std::env::var("ENGINE_NO_GRAPH").as_deref() == Ok("1") {
+            return false;
+        }
+        if !self.device.is_cuda()
+            || !self.ops.use_fused_attn()
+            || !self.ops.use_fused_gdn()
+            || !self.ops.use_fused_moe()
+            || !matches!(self.dtype, DType::F32 | DType::BF16)
+            || self.head.has_bias()
+        {
+            return false;
+        }
+        self.layers.iter().all(|l| {
+            let ngram_ok = l.ngram.as_ref().is_none_or(|n| !n.key.has_bias() && !n.value.has_bias());
+            let mixer_ok = match &l.mixer {
+                Mixer::Recurrent(r) => !r.out.has_bias() && r.kd <= 128,
+                Mixer::Attention(a) => {
+                    !a.out.has_bias()
+                        && a.dim <= 256
+                        && a.search_dim <= 256
+                        && a.group > 0
+                        && a.limit >= a.group
+                        && a.limit.is_multiple_of(a.group)
+                        && a.kv_heads > 0
+                        && a.heads.is_multiple_of(a.kv_heads)
+                        && a.heads / a.kv_heads <= 32
+                }
+            };
+            let moe_ok = !l.moe.router_and_sg.has_bias() && l.moe.shared_matches_moe;
+            ngram_ok && mixer_ok && moe_ok
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ensure_decode_plan(&self, cs: &mut crate::cuda::state::CudaState) -> Result<()> {
+        if cs.decode_plan.as_ref().is_some_and(|p| p.matches_state(cs)) {
+            return Ok(());
+        }
+        use crate::cuda::graph::*;
+        let sm = |s: &StreamMix| StreamMixSpec {
+            norm_scale: s.norm.scale().clone(),
+            down_and_back: s.down_and_back.clone(),
+            up: s.up.clone(),
+            lowrank: s.lowrank,
+            has_back: s.has_back,
+            streams: s.streams,
+            eps: s.norm.eps(),
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let ngram = l.ngram.as_ref().map(|n| NgramSpec {
+                key_w: n.key.weight().clone(),
+                val_w: n.value.weight().clone(),
+                key_scale: n.key_norm.scale().clone(),
+                query_scale: n.query_norm.scale().clone(),
+                conv_scale: n.conv_norm.scale().clone(),
+                conv_w: n.conv.clone(),
+                ngram_in: n.width * n.sizes.len(),
+                streams: n.streams,
+                dilation: n.dilation,
+                eps: n.key_norm.eps(),
+            });
+            let mixer = match &l.mixer {
+                Mixer::Recurrent(r) => MixerSpec::Recurrent(RecurrentSpec {
+                    in_proj_all: r.in_proj_all.clone(),
+                    out_w: r.out.weight().clone(),
+                    conv_w: r.conv.clone(),
+                    decay: r.decay.clone(),
+                    dt_bias: r.dt_bias.clone(),
+                    norm: r.norm.clone(),
+                    key_heads: r.key_heads,
+                    heads: r.heads,
+                    kd: r.kd,
+                    vd: r.vd,
+                    eps: r.eps,
+                }),
+                Mixer::Attention(a) => MixerSpec::Attention(AttentionSpec {
+                    qkv_search_proj: a.qkv_search_proj.clone(),
+                    out_w: a.out.weight().clone(),
+                    q_scale: a.q_norm.scale().clone(),
+                    k_scale: a.k_norm.scale().clone(),
+                    sq_scale: a.search_q_norm.scale().clone(),
+                    sk_scale: a.search_k_norm.scale().clone(),
+                    heads: a.heads,
+                    kv_heads: a.kv_heads,
+                    dim: a.dim,
+                    search_heads: a.search_heads,
+                    search_dim: a.search_dim,
+                    limit: a.limit,
+                    group: a.group,
+                    eps: a.q_norm.eps(),
+                }),
+            };
+            let moe = MoeSpec {
+                router_and_sg_w: l.moe.router_and_sg.weight().clone(),
+                gate_up: l.moe.experts.gate_up.clone(),
+                down: l.moe.experts.down.clone(),
+                shared_gate_up: l.moe.shared_gate_up.clone(),
+                shared_down: l.moe.shared_down.clone(),
+                num_experts: l.moe.num_experts,
+                top_k: l.moe.top_k,
+                inner: l.moe.experts.down.dim(2)?,
+            };
+            layers.push(LayerSpec {
+                ngram,
+                mix_in: sm(&l.mix_in),
+                mixer,
+                moe_in: sm(&l.moe_in),
+                moe,
+            });
+        }
+        let spec = DecodePlanSpec {
+            dtype: self.dtype,
+            hidden: self.config.hidden_size,
+            hc_count: self.config.hc_count,
+            vocab_size: self.config.vocab_size,
+            rotary: 2 * self.inv_freq.len(),
+            inv_freq: self.inv_freq.clone(),
+            embed: self.embed.clone(),
+            layers,
+            last_mix: sm(&self.last_mix),
+            lm_head_w: self.head.weight().clone(),
+        };
+        let plan = CudaDecodePlan::build(&spec, cs)?;
+        cs.decode_plan = Some(Box::new(plan));
+        Ok(())
+    }
+
+    /// Zero-allocation single-graph decode + greedy argmax for `Session::write(Pick::Best)`.
+    /// Reads `token_id` at text `pos`, updates `state` + `active_buf.last_hidden`, and returns the next greedy token.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn decode_step_and_pick(&self, token_id: u32, pos: u32, state: &mut State) -> Result<u32> {
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("decode_step_and_pick requires CudaState"))?;
+        cs.check_capacity(1)?;
+        let mut ngram_buf = Vec::new();
+        let ngram_bytes = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
+            n.gather_1tok_bytes(token_id, state.last, self.dtype, &mut ngram_buf)?;
+            Some(ngram_buf.as_slice())
+        } else {
+            None
+        };
+        self.ensure_decode_plan(cs)?;
+        let past_len = cs.kv_len;
+        let next_tok = cs
+            .decode_plan
+            .as_mut()
+            .expect("decode_plan built")
+            .launch_step_and_pick(token_id, [pos, pos, pos], past_len, ngram_bytes)?;
+        cs.kv_len += 1;
+        state.last = [state.last[1], token_id];
+        state.tokens += 1;
+        Ok(next_tok)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -925,6 +1134,29 @@ impl Model {
     ) -> Result<Tensor> {
         let t = ids.len();
         ensure!(t > 0 && x.dim(0)? == t && pos.iter().all(|p| p.len() == t), "ids, positions and embeddings must line up");
+        #[cfg(feature = "cuda")]
+        if t == 1 && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph()
+            && let Some(cs) = state.cuda.as_mut()
+        {
+            cs.check_capacity(1)?;
+            let mut ngram_buf = Vec::new();
+            let ngram_bytes = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
+                n.gather_1tok_bytes(ids[0], state.last, self.dtype, &mut ngram_buf)?;
+                Some(ngram_buf.as_slice())
+            } else {
+                None
+            };
+            self.ensure_decode_plan(cs)?;
+            let past_len = cs.kv_len;
+            cs.decode_plan
+                .as_mut()
+                .expect("decode_plan built")
+                .launch_step(x, [pos[0][0], pos[1][0], pos[2][0]], past_len, ngram_bytes)?;
+            cs.kv_len += 1;
+            state.last = [state.last[1], ids[0]];
+            state.tokens += 1;
+            return cs.get_last_hidden();
+        }
         let (timed, mut since) = (spent.is_some(), std::time::Instant::now());
         let mut note = |name: &'static str, layer: Option<usize>, v: &Tensor| -> Result<()> {
             if let Some(tr) = trace.as_deref_mut() {

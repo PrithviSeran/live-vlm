@@ -30,6 +30,14 @@ impl Linear {
             None => y,
         })
     }
+
+    pub fn weight(&self) -> &Tensor {
+        &self.w
+    }
+
+    pub fn has_bias(&self) -> bool {
+        self.bias.is_some()
+    }
 }
 
 /// Qwen4's RMS norm: the stored weight is an offset from one, and wide streams are normalised in groups.

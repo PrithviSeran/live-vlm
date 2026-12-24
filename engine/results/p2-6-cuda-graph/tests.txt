@@ -1,0 +1,72 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.15s
+     Running tests/cuda_p2.rs (target/release/build/engine/aefa19766a3cadad/out/cuda_p2-aefa19766a3cadad)
+
+running 8 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::gdn_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::cuda_graph_decode_matches_candle_across_dense_sparse_and_rollback ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.07s
+
+     Running tests/session.rs (target/release/build/engine/0ab3eab168a72730/out/session-0ab3eab168a72730)
+
+running 5 tests
+test old_snapshots_are_refused ... ok
+test a_new_task_starts_from_the_saved_prompt ... ok
+test restart_is_bit_exact_across_rows_reallocation_and_repeated_cycles ... ok
+test rollback_leaves_no_trace ... ok
+60 random splits, worst relative difference 3.3e-6
+test any_split_gives_the_same_result ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.68s
+
+     Running tests/text.rs (target/release/build/engine/380feb1a254d1a01/out/text-380feb1a254d1a01)
+
+running 4 tests
+test chat_format_matches ... ok
+test tokenizer_matches ... ok
+final                largest difference 1.8e-6, relative 3.7e-6
+layers.5.attn_mix    largest difference 1.4e-6, relative 3.0e-6
+layers.7.attn_mix    largest difference 1.8e-6, relative 3.8e-6
+layers.3.attn_mix    largest difference 1.2e-6, relative 2.5e-6
+layers.0.mlp         largest difference 4.5e-7, relative 3.9e-6
+layers.2.layer       largest difference 9.8e-6, relative 6.3e-6
+layers.2.mlp         largest difference 4.5e-7, relative 4.3e-6
+layers.0.layer       largest difference 1.8e-6, relative 1.6e-6
+layers.6.mixer       largest difference 5.0e-6, relative 9.7e-6
+layers.5.layer       largest difference 1.1e-5, relative 6.4e-6
+layers.6.mlp         largest difference 1.1e-6, relative 9.9e-6
+layers.3.mlp         largest difference 4.8e-7, relative 4.4e-6
+layers.2.attn_mix    largest difference 1.1e-6, relative 2.3e-6
+layers.1.attn_mix    largest difference 7.6e-7, relative 1.6e-6
+layers.3.mixer       largest difference 3.4e-7, relative 4.1e-6
+layers.2.mixer       largest difference 2.3e-6, relative 4.5e-6
+layers.7.mlp         largest difference 8.9e-7, relative 8.3e-6
+layers.0.mixer       largest difference 1.3e-6, relative 2.6e-6
+layers.3.layer       largest difference 9.8e-6, relative 6.3e-6
+layers.1.layer       largest difference 1.0e-5, relative 7.0e-6
+layers.4.mixer       largest difference 3.1e-6, relative 6.0e-6
+layers.5.mlp         largest difference 7.3e-7, relative 6.8e-6
+layers.1.ple         largest difference 1.1e-5, relative 1.5e-5
+layers.0.attn_mix    largest difference 3.6e-7, relative 7.1e-7
+layers.1.mixer       largest difference 2.5e-6, relative 4.8e-6
+layers.5.mixer       largest difference 3.4e-6, relative 6.4e-6
+layers.7.mixer       largest difference 6.9e-7, relative 8.3e-6
+layers.4.attn_mix    largest difference 1.2e-6, relative 2.4e-6
+logits               largest difference 2.6e-6, relative 5.4e-6
+layers.4.mlp         largest difference 7.3e-7, relative 6.7e-6
+layers.6.layer       largest difference 9.5e-6, relative 5.3e-6
+layers.4.layer       largest difference 1.0e-5, relative 6.3e-6
+layers.7.layer       largest difference 9.4e-6, relative 5.2e-6
+layers.1.mlp         largest difference 4.5e-7, relative 4.1e-6
+layers.6.attn_mix    largest difference 1.8e-6, relative 3.8e-6
+test every_layer_matches ... ok
+test writes_the_same_500_tokens ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+

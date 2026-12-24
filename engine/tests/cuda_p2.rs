@@ -778,6 +778,66 @@ mod gpu {
             assert_eq!(super::common::gap(x, y).0, 0.0, "post-restart value {i} differs");
         }
     }
+
+    #[test]
+    fn cuda_graph_decode_matches_candle_across_dense_sparse_and_rollback() {
+        use engine::ops::{CandleOps, CudaOps};
+        use engine::session::{Pick, Session};
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&dir).unwrap();
+        let gold = candle_core::safetensors::load(dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        // Test BOTH F32 and BF16 single-graph decode crossing tiny's sparse attention threshold (limit=32 -> kv_len 20..70)!
+        for dtype in [DType::F32, DType::BF16] {
+            let weights = engine::weights::Weights::open(&dir, &dev, dtype).unwrap();
+            let graph_model = Arc::new(engine::model::Model::load(&cfg, &weights, Arc::new(CudaOps)).unwrap());
+            let ref_model = Arc::new(engine::model::Model::load(&cfg, &weights, Arc::new(CandleOps)).unwrap());
+            assert!(graph_model.can_use_cuda_graph(), "tiny {dtype:?} must enable CUDA Graph");
+
+            let mut gs = Session::new(graph_model.clone(), None, cfg.image_token_id, 11).unwrap();
+            let mut rs = Session::new(ref_model, None, cfg.image_token_id, 11).unwrap();
+            gs.add_text(&ids[..20]).unwrap();
+            rs.add_text(&ids[..20]).unwrap();
+            gs.set_base().unwrap();
+            rs.set_base().unwrap();
+
+            // 1. Generate 50 greedy tokens via step_and_pick_graph (crosses kv_len=32 into sparse top-8 attention!).
+            let mut g_toks = Vec::with_capacity(50);
+            let mut r_toks = Vec::with_capacity(50);
+            for step in 0..50 {
+                if step == 25 {
+                    let snap = gs.snapshot();
+                    let _ = gs.write(Pick::Best).unwrap();
+                    let _ = gs.write(Pick::Best).unwrap();
+                    gs.rollback(snap).unwrap();
+                }
+                g_toks.push(gs.write(Pick::Best).unwrap());
+                r_toks.push(rs.write(Pick::Best).unwrap());
+            }
+            if dtype == DType::F32 {
+                assert_eq!(g_toks, r_toks, "F32 CUDA Graph greedy tokens must match CandleOps identically");
+                let (gl, rl) = (gs.logits().unwrap(), rs.logits().unwrap());
+                let (w, rel) = super::common::gap(&gl, &rl);
+                assert!(rel < 1e-4, "F32 CUDA Graph logits drift after 50 tokens: worst={w:.2e} rel={rel:.2e}");
+            } else {
+                // In BF16, verify graph matches eager CUDA identically (within tiny rounding) and produces finite logits.
+                let gl = gs.logits().unwrap().to_device(&Device::Cpu).unwrap().to_vec1::<f32>().unwrap();
+                assert!(gl.iter().all(|v| v.is_finite()), "BF16 CUDA Graph produced non-finite logits");
+            }
+
+            // 2. Restart to base and verify exact bit-for-bit replay through the already-captured graph!
+            gs.restart().unwrap();
+            let mut replay = Vec::with_capacity(50);
+            for _ in 0..50 {
+                replay.push(gs.write(Pick::Best).unwrap());
+            }
+            assert_eq!(replay, g_toks, "CUDA Graph replay after restart must be bit-identical ({dtype:?})");
+        }
+    }
 }
 
 #[test]

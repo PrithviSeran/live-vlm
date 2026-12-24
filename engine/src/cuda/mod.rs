@@ -1,6 +1,7 @@
 //! Zero-copy Rust FFI bridge to our custom CUDA kernels (`engine/cuda/*.cu`), sharing Candle's active
 //! `CUstream` and `CudaDevice` context via `candle_core::cuda_backend::cudarc` (`0.19`).
 
+pub mod graph;
 pub mod state;
 
 use anyhow::{Result, bail, ensure};
@@ -706,6 +707,133 @@ unsafe extern "C" {
         complete_stride: c_int,
         group: c_int,
         max_groups: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_cublas_create(out_handle: *mut *mut c_void, workspace: *mut c_void, ws_bytes: usize, stream: *mut c_void) -> c_int;
+    fn qwen4_cublas_destroy(handle: *mut c_void) -> c_int;
+    fn qwen4_cublas_set_stream(handle: *mut c_void, stream: *mut c_void) -> c_int;
+    fn qwen4_cublas_gemm_1tok(
+        handle: *mut c_void,
+        trans_w: c_int,
+        x: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        n: c_int,
+        k: c_int,
+        is_bf16: c_int,
+    ) -> c_int;
+    fn qwen4_cuda_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> c_int;
+    fn qwen4_cuda_free_host(ptr: *mut c_void) -> c_int;
+    fn qwen4_cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+    fn qwen4_cuda_memcpy_d2h_sync(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+    fn qwen4_cuda_stream_create_nonblocking(out_stream: *mut *mut c_void) -> c_int;
+    fn qwen4_cuda_stream_sync(stream: *mut c_void) -> c_int;
+    fn qwen4_cuda_stream_destroy(stream: *mut c_void) -> c_int;
+    fn qwen4_cuda_event_create_notiming(out_event: *mut *mut c_void) -> c_int;
+    fn qwen4_cuda_event_sync(event: *mut c_void) -> c_int;
+    fn qwen4_graph_begin_capture(stream: *mut c_void) -> c_int;
+    fn qwen4_graph_end_capture_and_instantiate(stream: *mut c_void, out_exec: *mut *mut c_void) -> c_int;
+    fn qwen4_graph_abort_capture(stream: *mut c_void);
+    fn qwen4_graph_launch(exec: *mut c_void, stream: *mut c_void) -> c_int;
+    fn qwen4_graph_destroy(exec: *mut c_void) -> c_int;
+
+    fn qwen4_graph_embed_rope_1tok_f32(
+        params: *const c_void,
+        embed_table: *const c_void,
+        x_in: *const c_void,
+        inv_axis: *const i32,
+        inv_freq: *const f32,
+        h_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        from_table: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_graph_embed_rope_1tok_bf16(
+        params: *const c_void,
+        embed_table: *const c_void,
+        x_in: *const c_void,
+        inv_axis: *const i32,
+        inv_freq: *const f32,
+        h_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        from_table: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_graph_add_inplace_f32(dst: *mut c_void, add: *const c_void, n: c_int, stream: *mut c_void) -> c_int;
+    fn qwen4_graph_add_inplace_bf16(dst: *mut c_void, add: *const c_void, n: c_int, stream: *mut c_void) -> c_int;
+
+    fn qwen4_graph_attn_1tok_f32(
+        params: *const c_void,
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        scratch_q: *mut c_void,
+        scratch_sq: *mut f32,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        out: *mut c_void,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        limit: c_int,
+        group: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_graph_attn_1tok_bf16(
+        params: *const c_void,
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        scratch_q: *mut c_void,
+        scratch_sq: *mut f32,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        out: *mut c_void,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        limit: c_int,
+        group: c_int,
+        eps: f32,
         stream: *mut c_void,
     ) -> c_int;
 

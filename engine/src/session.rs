@@ -65,7 +65,7 @@ struct CudaLiveMeta {
     state_last: [u32; 2],
     tokens: usize,
     position: u32,
-    last: Option<Tensor>,
+    has_last: bool,
     unread: Option<u32>,
     random: u64,
 }
@@ -84,6 +84,8 @@ pub struct Session {
     cuda_snaps: VecDeque<(SnapshotId, usize, CudaLiveMeta)>,
     #[cfg(feature = "cuda")]
     cuda_base: Option<CudaLiveMeta>,
+    #[cfg(feature = "cuda")]
+    cuda_has_last: bool,
     next_id: u64,
     keep: usize,
 }
@@ -111,6 +113,8 @@ impl Session {
             cuda_snaps: VecDeque::new(),
             #[cfg(feature = "cuda")]
             cuda_base: None,
+            #[cfg(feature = "cuda")]
+            cuda_has_last: false,
             next_id: 0,
             keep,
         })
@@ -124,7 +128,7 @@ impl Session {
             state_last: self.live.state.last,
             tokens: self.live.state.tokens,
             position: self.live.position,
-            last: self.live.last.clone(),
+            has_last: self.cuda_has_last,
             unread: self.live.unread,
             random: self.live.random,
         }
@@ -138,9 +142,18 @@ impl Session {
         self.live.state.last = meta.state_last;
         self.live.state.tokens = meta.tokens;
         self.live.position = meta.position;
-        self.live.last = meta.last.clone();
+        self.cuda_has_last = meta.has_last;
+        self.live.last = None;
         self.live.unread = meta.unread;
         self.live.random = meta.random;
+    }
+
+    fn live_last_tensor(&self) -> Result<Option<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = self.live.state.cuda.as_ref() {
+            return if self.cuda_has_last { Ok(Some(cs.get_last_hidden()?)) } else { Ok(None) };
+        }
+        Ok(self.live.last.clone())
     }
 
     #[cfg(feature = "cuda")]
@@ -212,7 +225,18 @@ impl Session {
     pub fn add_traced(&mut self, pieces: &[Piece], trace: Option<&mut Trace>) -> Result<()> {
         let Some(laid) = self.laid(pieces)? else { return Ok(()) };
         let h = self.model.read(&laid.x, &laid.ids, &laid.pos, &mut self.live.state, trace)?;
-        self.live.last = Some(h.narrow(0, laid.ids.len() - 1, 1)?.copy()?);
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = self.live.state.cuda.as_mut() {
+            cs.set_last_hidden(&h.narrow(0, laid.ids.len() - 1, 1)?)?;
+            self.cuda_has_last = true;
+            self.live.last = None;
+        } else {
+            self.live.last = Some(h.narrow(0, laid.ids.len() - 1, 1)?.copy()?);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.live.last = Some(h.narrow(0, laid.ids.len() - 1, 1)?.copy()?);
+        }
         self.live.position = laid.next;
         self.live.unread = None;
         Ok(())
@@ -225,8 +249,8 @@ impl Session {
     /// Scores for the next token.
     pub fn logits(&mut self) -> Result<Tensor> {
         self.add(&[])?;
-        let last = self.live.last.as_ref().context("nothing has been read yet")?;
-        Ok(self.model.logits(last)?.squeeze(0)?.to_dtype(DType::F32)?)
+        let last = self.live_last_tensor()?.context("nothing has been read yet")?;
+        Ok(self.model.logits(&last)?.squeeze(0)?.to_dtype(DType::F32)?)
     }
 
     /// The model's chance, from 0 to 1, of this token coming next, before anything is picked.
@@ -240,9 +264,22 @@ impl Session {
     pub fn write(&mut self, pick: Pick) -> Result<u32> {
         let token = match pick {
             Pick::Best => {
+                #[cfg(feature = "cuda")]
+                if self.cuda_pool.is_some()
+                    && self.model.can_use_cuda_graph()
+                    && let Some(tok) = self.live.unread
+                {
+                    // Single-graph zero-allocation fast path: embed -> 40 layers -> last_mix -> lm_head -> argmax -> u32.
+                    let next = self.model.decode_step_and_pick(tok, self.live.position, &mut self.live.state)?;
+                    self.live.position += 1;
+                    self.cuda_has_last = true;
+                    self.live.last = None;
+                    self.live.unread = Some(next);
+                    return Ok(next);
+                }
                 self.add(&[])?;
-                let last = self.live.last.as_ref().context("nothing has been read yet")?;
-                let raw = self.model.logits(last)?.squeeze(0)?;
+                let last = self.live_last_tensor()?.context("nothing has been read yet")?;
+                let raw = self.model.logits(&last)?.squeeze(0)?;
                 #[cfg(feature = "cuda")]
                 if raw.device().is_cuda() && matches!(raw.dtype(), DType::F32 | DType::BF16) {
                     crate::cuda::argmax_u32(&raw)?
@@ -356,7 +393,7 @@ impl Session {
     /// Every value the model remembers, for exact comparison in tests.
     pub fn values(&self) -> Result<Vec<Tensor>> {
         let mut v = self.live.state.values()?;
-        v.extend(self.live.last.clone());
+        v.extend(self.live_last_tensor()?);
         let (unread, r) = (self.live.unread.unwrap_or(u32::MAX), self.live.random);
         v.push(Tensor::new(&[self.live.position, unread, r as u32, (r >> 32) as u32], &Device::Cpu)?);
         Ok(v)

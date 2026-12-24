@@ -1,0 +1,15 @@
+========= COMPUTE-SANITIZER
+
+running 8 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+test gpu::gdn_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::cuda_graph_decode_matches_candle_across_dense_sparse_and_rollback ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.75s
+
+========= ERROR SUMMARY: 0 errors

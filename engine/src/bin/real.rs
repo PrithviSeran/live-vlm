@@ -1590,6 +1590,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             vec![LayerKind::Attention(0)],
             dt,
             10_000,
+            a_hid,
             1, 1, 1, 1, 0,
             a_kv, a_d, a_sd, a_rot, a_grp,
             None,
@@ -1657,7 +1658,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             full_kinds.push(LayerKind::Attention(i));
         }
         let full_layout = std::sync::Arc::new(CudaStateLayout::new(
-            full_kinds, dt, 64, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)),
+            full_kinds, dt, 64, a_hid, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)),
         )?);
         let full_cs = CudaState::new(cuda_dev, full_layout)?;
         let mut pool = CudaSnapshotPool::new(&full_cs, 1)?;
