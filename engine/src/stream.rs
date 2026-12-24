@@ -259,7 +259,8 @@ impl Default for Settings {
 
 impl Settings {
     /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
-    /// bounded two-tier context compaction (hard ceiling <= 32k tokens), and adaptive zero-thought tool continuations.
+    /// bounded two-tier context compaction (hard ceiling <= 32k tokens), and short follow-up thinking so the model can
+    /// verify whether each action landed.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
         self.hold_frames_while_hearing = true;
@@ -267,7 +268,7 @@ impl Settings {
         self.max_repeats = 2;
         self.compact_idle_tokens = 16_000;
         self.compact_hard_tokens = 28_000;
-        self.think_mode = ThinkMode::Adaptive { followup_max: 0 };
+        self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
         self
     }
 }
@@ -388,8 +389,10 @@ pub struct Stream<M: Mind> {
     asked: bool,
     /// A user task is currently in flight (used when `set.quiet_when_idle` is enabled).
     active: bool,
-    /// Last resolved action and how many consecutive turns it fired without new user input.
-    last_action: Option<(Action, usize)>,
+    /// Recent resolved actions since the last user input (used to catch both single-action repeats and 2..=5-step cycles).
+    recent_actions: VecDeque<Action>,
+    /// Active repeated cycle (1..=5 actions) after the first nudge; emitting any action in it stops the loop immediately.
+    repeat_cycle: Vec<Action>,
     /// A picture has been read since the last opening. One is enough, so a busy screen cannot keep the model from
     /// ever writing.
     looked: bool,
@@ -448,7 +451,8 @@ impl<M: Mind> Stream<M> {
             news: false,
             asked: false,
             active: false,
-            last_action: None,
+            recent_actions: VecDeque::new(),
+            repeat_cycle: vec![],
             looked: false,
             seen: None,
             pending: vec![],
@@ -607,7 +611,8 @@ impl<M: Mind> Stream<M> {
                 self.asked = true;
                 self.active = true;
                 self.suppress_idle_open = false;
-                self.last_action = None;
+                self.recent_actions.clear();
+                self.repeat_cycle.clear();
                 if self.set.quiet_when_idle || self.set.hold_frames_while_hearing {
                     self.looked = false;
                 }
@@ -786,7 +791,8 @@ impl<M: Mind> Stream<M> {
             self.stood.text = true;
         }
         self.news = true;
-        self.last_action = None;
+        self.recent_actions.clear();
+        self.repeat_cycle.clear();
         self.read(&[Part::Text(ids)])
     }
 
@@ -1012,9 +1018,9 @@ impl<M: Mind> Stream<M> {
                 let t = self.write()?;
                 if t == self.call_close {
                     let text = String::from_utf8_lossy(&self.call).into_owned();
-                    let resolved = Action::parse_with_region(&text).and_then(|(a, r)| a.resolve(r, &self.regions));
+                    let resolved = Action::parse_with_region_err(&text).and_then(|(a, r)| a.resolve_err(r, &self.regions));
                     match resolved {
-                        Some(action) if self.cancels < self.set.max_cancels && self.target_moved(&action) => {
+                        Ok(action) if self.cancels < self.set.max_cancels && self.target_moved(&action) => {
                             // What it pointed at has changed since it looked. The call is taken back, and it gets
                             // another opening once it has seen the change.
                             self.cancels += 1;
@@ -1025,41 +1031,44 @@ impl<M: Mind> Stream<M> {
                             self.news = true;
                             return Ok(());
                         }
-                        Some(action) => {
-                            let repeats = if self.set.max_repeats > 0 {
-                                match &mut self.last_action {
-                                    Some((prev, n)) if *prev == action => {
-                                        *n += 1;
-                                        *n
-                                    }
-                                    slot => {
-                                        *slot = Some((action.clone(), 1));
-                                        1
-                                    }
-                                }
-                            } else {
-                                1
-                            };
-                            let limit = match &action {
-                                Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
-                                _ => self.set.max_repeats,
-                            };
-                            if self.set.max_repeats > 0 && repeats > limit + 1 {
+                        Ok(action) => {
+                            if self.set.max_repeats > 0 && self.repeat_cycle.contains(&action) {
                                 self.back(mark)?;
                                 out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
                                 turn.repeat_stopped = true;
-                                self.last_action = None;
+                                self.recent_actions.clear();
+                                self.repeat_cycle.clear();
                                 self.finish(turn, END, now, out)?;
                                 return Ok(());
-                            } else if self.set.max_repeats > 0 && repeats > limit {
+                            }
+                            let loop_hit = if self.set.max_repeats > 0 {
+                                self.detect_repeat_loop(&action)
+                            } else {
+                                None
+                            };
+                            if let Some((cycle, limit, desc)) = loop_hit {
+                                let period = cycle.len();
+                                self.repeat_cycle = cycle;
                                 turn.repeat_warned = true;
                                 out.push(Out::Cancelled(format!("repeated {}", action.short())));
-                                self.results.push_back(Some(format!(
-                                    "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
-                                    action.short(),
-                                    limit
-                                )));
+                                let msg = if period == 1 {
+                                    format!(
+                                        "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
+                                        action.short(),
+                                        limit
+                                    )
+                                } else {
+                                    format!(
+                                        "Not carried out: you already repeated the {period}-step loop ({desc}) {limit} times in a row. Stop repeating it, inspect the current screen, and either try a genuinely different approach or stop and tell the user."
+                                    )
+                                };
+                                self.results.push_back(Some(msg));
                             } else {
+                                self.repeat_cycle.clear();
+                                self.recent_actions.push_back(action.clone());
+                                while self.recent_actions.len() > 24 {
+                                    self.recent_actions.pop_front();
+                                }
                                 let id = self.next_id;
                                 self.next_id += 1;
                                 self.pending.push(id);
@@ -1070,10 +1079,10 @@ impl<M: Mind> Stream<M> {
                                 out.push(Out::Act { id, action });
                             }
                         }
-                        // The call stays where the model wrote it, and it is told that nothing came of it.
-                        None => {
+                        // The call stays where the model wrote it, and it is told specifically why nothing came of it.
+                        Err(why) => {
                             turn.note.unread += 1;
-                            self.results.push_back(Some("That call could not be read, so nothing was done.".into()));
+                            self.results.push_back(Some(format!("That call could not be read ({why}), so nothing was done.")));
                         }
                     }
                     turn.note.kept = true;
@@ -1123,7 +1132,8 @@ impl<M: Mind> Stream<M> {
             self.active = false;
             self.news = false;
         } else if done_acting {
-            self.last_action = None;
+            self.recent_actions.clear();
+            self.repeat_cycle.clear();
             self.active = false;
         }
         self.openings.push(turn.note);
@@ -1177,6 +1187,40 @@ impl<M: Mind> Stream<M> {
             }
             out.push(if words { Out::Say(text) } else { Out::Think(text) });
         }
+    }
+
+    /// Detects whether appending `next` continues a repeating single-action (`period = 1`) or multi-step
+    /// (`period = 2..=5`) action cycle beyond `max_repeats`.
+    fn detect_repeat_loop(&self, next: &Action) -> Option<(Vec<Action>, usize, String)> {
+        let n = self.recent_actions.len();
+        // Period 1: identical consecutive action (`Scroll` and `Key` get 3x headroom for paging/backspacing).
+        let single_limit = match next {
+            Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
+            _ => self.set.max_repeats,
+        };
+        if n >= single_limit && (0..single_limit).all(|i| &self.recent_actions[n - 1 - i] == next) {
+            return Some((vec![next.clone()], single_limit, next.short()));
+        }
+        // Periods 2..=5: catches alternating loops such as `click -> escape -> click -> escape` or Spotlight retries.
+        let cycle_limit = self.set.max_repeats;
+        for p in 2..=5usize {
+            let need = p * cycle_limit;
+            if n < need {
+                continue;
+            }
+            let base = n - need;
+            // `next` must match the start of the cycle, and each of the `cycle_limit` prior blocks must be identical.
+            if &self.recent_actions[base] != next {
+                continue;
+            }
+            let all_match = (p..need).all(|k| self.recent_actions[base + k] == self.recent_actions[base + k - p]);
+            if all_match {
+                let cycle: Vec<Action> = (0..p).map(|k| self.recent_actions[base + k].clone()).collect();
+                let desc = cycle.iter().map(Action::short).collect::<Vec<_>>().join(" -> ");
+                return Some((cycle, cycle_limit, desc));
+            }
+        }
+        None
     }
 
     /// Whether the place an action points at looks different now from what the model was shown.

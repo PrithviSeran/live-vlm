@@ -782,7 +782,9 @@ fn nonsense_never_fires() {
         r.until(5.0);
         assert!(r.acts().is_empty(), "{text:?} fired {:?}", r.acts());
         let t = r.stream.mind.transcript();
-        assert!(t.ends_with(&format!("{text}<|im_end|>\n<|im_start|>tool\nThat call could not be read, so nothing was done.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Sorry.<|im_end|>")), "{t}");
+        let needle_head = format!("{text}<|im_end|>\n<|im_start|>tool\nThat call could not be read (");
+        let needle_tail = "), so nothing was done.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Sorry.<|im_end|>";
+        assert!(t.contains(&needle_head) && t.ends_with(needle_tail), "{t}");
         check_delivered(&r, &t);
         assert_eq!(r.stream.openings[0].unread, 1);
     }
@@ -1433,6 +1435,42 @@ fn live_repeat_guard_nudges_then_stops_degenerate_loop() {
     assert_eq!(r.stream.openings.len(), 4, "loop did not terminate after nudge + stop");
     let t = r.stream.mind.transcript();
     assert!(t.contains("Not carried out: you already ran click 500 500 2 times in a row."), "{t}");
+    check_format(&t);
+}
+
+#[test]
+fn live_repeat_guard_catches_multi_step_oscillation_cycles() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[]), typed(0.5, "Open Weather.")];
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = step.clone();
+    // Stubborn alternating loop: click [848, 12] -> escape -> click [848, 12] -> escape -> ...
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let k = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call = if k.is_multiple_of(2) {
+            Action::Click((848, 12)).call_in(Some(0))
+        } else {
+            Action::Key(vec!["escape".into()]).call()
+        };
+        format!("{pre}<tool_call>{call}</tool_call><|im_end|>")
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(20.0);
+
+    // 2 full cycles (4 actions) execute; 5th (start of 3rd cycle) triggers nudge, then stops on the next cycle hit.
+    assert_eq!(
+        r.acts(),
+        vec![
+            Action::Click((848, 12)),
+            Action::Key(vec!["escape".into()]),
+            Action::Click((848, 12)),
+            Action::Key(vec!["escape".into()]),
+        ]
+    );
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Not carried out: you already repeated the 2-step loop (click 848 12 -> key escape) 2 times in a row."), "{t}");
     check_format(&t);
 }
 

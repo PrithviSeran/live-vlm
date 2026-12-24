@@ -200,42 +200,23 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             sleep(Duration::from_millis(50));
             // Action::Scroll positive = scroll down; macOS wheel positive = scroll up.
             post_scroll(amount.saturating_mul(-3))?;
+            sleep(Duration::from_millis(80));
         }
         Action::Type(text) => {
-            let mut buf: Vec<u16> = Vec::with_capacity(16);
-            let flush = |b: &mut Vec<u16>| -> Result<()> {
-                if !b.is_empty() {
-                    post_unicode(b)?;
-                    b.clear();
+            for ch in text.chars() {
+                if let Some((code, flags)) = ascii_key(ch) {
+                    post_key(code, true, flags)?;
+                    sleep(Duration::from_millis(8));
+                    post_key(code, false, flags)?;
+                    sleep(Duration::from_millis(8));
+                } else {
+                    let mut enc = [0u16; 2];
+                    let s = ch.encode_utf16(&mut enc);
+                    post_unicode(s)?;
                     sleep(Duration::from_millis(10));
                 }
-                Ok(())
-            };
-            for ch in text.chars() {
-                match ch {
-                    '\n' => {
-                        flush(&mut buf)?;
-                        post_key(0x24, true, 0)?;
-                        sleep(Duration::from_millis(10));
-                        post_key(0x24, false, 0)?;
-                    }
-                    '\t' => {
-                        flush(&mut buf)?;
-                        post_key(0x30, true, 0)?;
-                        sleep(Duration::from_millis(10));
-                        post_key(0x30, false, 0)?;
-                    }
-                    _ => {
-                        let mut enc = [0u16; 2];
-                        let s = ch.encode_utf16(&mut enc);
-                        if buf.len() + s.len() > 16 {
-                            flush(&mut buf)?;
-                        }
-                        buf.extend_from_slice(s);
-                    }
-                }
             }
-            flush(&mut buf)?;
+            sleep(Duration::from_millis(150));
         }
         Action::Key(keys) => {
             let mut flags = 0u64;
@@ -252,15 +233,76 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             if main_keys.is_empty() {
                 bail!("key combo {keys:?} has only modifiers");
             }
-            for code in main_keys {
+            for &code in &main_keys {
                 post_key(code, true, flags)?;
                 sleep(Duration::from_millis(20));
                 post_key(code, false, flags)?;
             }
-            sleep(Duration::from_millis(120));
+            // Spotlight (Cmd+Space) needs extra time to open and take keyboard focus before typing arrives.
+            let settle_ms = if flags == FLAG_CMD && main_keys == [0x31] { 250 } else { 120 };
+            sleep(Duration::from_millis(settle_ms));
         }
     }
     Ok(())
+}
+
+/// Maps printable US ANSI ASCII characters (plus `\n` and `\t`) to `(virtual_keycode, modifier_flags)`.
+/// Using real virtual keycodes avoids macOS Spotlight and AppKit search fields dropping bulk Unicode events.
+fn ascii_key(ch: char) -> Option<(u16, u64)> {
+    let (code, shift) = match ch {
+        'a' => (0x00, false), 'A' => (0x00, true),
+        's' => (0x01, false), 'S' => (0x01, true),
+        'd' => (0x02, false), 'D' => (0x02, true),
+        'f' => (0x03, false), 'F' => (0x03, true),
+        'h' => (0x04, false), 'H' => (0x04, true),
+        'g' => (0x05, false), 'G' => (0x05, true),
+        'z' => (0x06, false), 'Z' => (0x06, true),
+        'x' => (0x07, false), 'X' => (0x07, true),
+        'c' => (0x08, false), 'C' => (0x08, true),
+        'v' => (0x09, false), 'V' => (0x09, true),
+        'b' => (0x0B, false), 'B' => (0x0B, true),
+        'q' => (0x0C, false), 'Q' => (0x0C, true),
+        'w' => (0x0D, false), 'W' => (0x0D, true),
+        'e' => (0x0E, false), 'E' => (0x0E, true),
+        'r' => (0x0F, false), 'R' => (0x0F, true),
+        'y' => (0x10, false), 'Y' => (0x10, true),
+        't' => (0x11, false), 'T' => (0x11, true),
+        '1' => (0x12, false), '!' => (0x12, true),
+        '2' => (0x13, false), '@' => (0x13, true),
+        '3' => (0x14, false), '#' => (0x14, true),
+        '4' => (0x15, false), '$' => (0x15, true),
+        '6' => (0x16, false), '^' => (0x16, true),
+        '5' => (0x17, false), '%' => (0x17, true),
+        '=' => (0x18, false), '+' => (0x18, true),
+        '9' => (0x19, false), '(' => (0x19, true),
+        '7' => (0x1A, false), '&' => (0x1A, true),
+        '-' => (0x1B, false), '_' => (0x1B, true),
+        '8' => (0x1C, false), '*' => (0x1C, true),
+        '0' => (0x1D, false), ')' => (0x1D, true),
+        ']' => (0x1E, false), '}' => (0x1E, true),
+        'o' => (0x1F, false), 'O' => (0x1F, true),
+        'u' => (0x20, false), 'U' => (0x20, true),
+        '[' => (0x21, false), '{' => (0x21, true),
+        'i' => (0x22, false), 'I' => (0x22, true),
+        'p' => (0x23, false), 'P' => (0x23, true),
+        '\n' | '\r' => (0x24, false),
+        'l' => (0x25, false), 'L' => (0x25, true),
+        'j' => (0x26, false), 'J' => (0x26, true),
+        '\'' => (0x27, false), '"' => (0x27, true),
+        'k' => (0x28, false), 'K' => (0x28, true),
+        ';' => (0x29, false), ':' => (0x29, true),
+        '\\' => (0x2A, false), '|' => (0x2A, true),
+        ',' => (0x2B, false), '<' => (0x2B, true),
+        '/' => (0x2C, false), '?' => (0x2C, true),
+        'n' => (0x2D, false), 'N' => (0x2D, true),
+        'm' => (0x2E, false), 'M' => (0x2E, true),
+        '.' => (0x2F, false), '>' => (0x2F, true),
+        '\t' => (0x30, false),
+        ' ' => (0x31, false),
+        '`' => (0x32, false), '~' => (0x32, true),
+        _ => return None,
+    };
+    Some((code, if shift { FLAG_SHIFT } else { 0 }))
 }
 
 /// US ANSI macOS virtual keycodes (`<HIToolbox/Events.h>`).
@@ -307,5 +349,23 @@ mod tests {
         assert_eq!(map_point((0, 0), (1280, 736), (1280, 720), (1920, 1080)), (0.0, 0.0));
         assert_eq!(map_point((1000, 1000), (1280, 736), (1280, 720), (1920, 1080)), (1918.5, 1079.0));
         assert_eq!(map_point((1000, 995), (1280, 736), (1280, 720), (1920, 1080)).1, 1079.0);
+    }
+
+    #[test]
+    fn ascii_key_maps_printable_ascii_and_falls_back_for_unicode() {
+        assert_eq!(ascii_key('a'), Some((0x00, 0)));
+        assert_eq!(ascii_key('A'), Some((0x00, FLAG_SHIFT)));
+        assert_eq!(ascii_key(' '), Some((0x31, 0)));
+        assert_eq!(ascii_key('\n'), Some((0x24, 0)));
+        assert_eq!(ascii_key('\t'), Some((0x30, 0)));
+        assert_eq!(ascii_key('!'), Some((0x12, FLAG_SHIFT)));
+        assert_eq!(ascii_key('?'), Some((0x2C, FLAG_SHIFT)));
+        // Every printable ASCII character (0x20..=0x7E) must map to a real virtual keycode.
+        for b in 0x20u8..=0x7Eu8 {
+            assert!(ascii_key(b as char).is_some(), "missing ascii_key for {:?}", b as char);
+        }
+        // Non-ASCII falls back to single-character Unicode posting.
+        assert_eq!(ascii_key('é'), None);
+        assert_eq!(ascii_key('🚀'), None);
     }
 }

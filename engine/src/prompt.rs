@@ -10,21 +10,21 @@ pub const INSTRUCTIONS: &str = "\
 You are a real-time assistant. You see live visual frames as they change, hear speech marked \"Heard:\", and read typed messages, all as they arrive.
 After the first picture, each picture shows only the parts that have changed. Everything else is as it was.
 Words after \"Heard:\" were spoken nearby and may not be meant for you.
-What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
+What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
 All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; give [x, y] directly in 0..1000 and never divide by or convert from pixel dimensions.";
 
 pub const INSTRUCTIONS_REGIONS_ABSOLUTE: &str = "\
 You are a real-time assistant. You see live visual frames as they change, hear speech marked \"Heard:\", and read typed messages, all as they arrive.
 The initial frame is the full screen: Region 0 [0, 0, 1000, 1000]. Later screen updates arrive either as a fresh Full screen (region N [0, 0, 1000, 1000]) or as one or more cropped Changed region N [x0, y0, x1, y1] showing only the rectangular area of the screen that changed (with [x0, y0, x1, y1] giving that crop's top-left and bottom-right on the full 0..1000 screen); everything outside changed regions stays as before.
 Words after \"Heard:\" were spoken nearby and may not be meant for you.
-What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
+What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
 All coordinates [x, y] in tool calls are normalized to 0..1000 on the full screen from top-left to bottom-right; give [x, y] directly in 0..1000 and never divide by or convert from pixel dimensions. When clicking something inside Changed region N [x0, y0, x1, y1], map its position inside that crop onto [x0..x1, y0..y1] on the full 0..1000 screen.";
 
 pub const INSTRUCTIONS_REGIONS_LOCAL: &str = "\
 You are a real-time assistant. You see live visual frames as they change, hear speech marked \"Heard:\", and read typed messages, all as they arrive.
 The initial frame is the full screen: Region 0 [0, 0, 1000, 1000]. Later screen updates arrive either as a fresh Full screen (region N [0, 0, 1000, 1000]) or as cropped Changed region N [x0, y0, x1, y1] showing only the rectangular area that changed; everything outside changed regions stays as before.
 Words after \"Heard:\" were spoken nearby and may not be meant for you.
-What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything.
+What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
 All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000]). Whenever you click something unchanged on the full screen, pass `region` = 0 and give full-screen [x, y] in 0..1000.";
 
 /// Which framing of screen updates and tools the prompt describes.
@@ -65,9 +65,9 @@ pub fn tools_for(mode: PromptMode) -> Vec<String> {
                 required.push(format!("\"{key}\""));
             }
             format!(
-                "{{\"type\": \"function\", \"function\": {{\"name\": \"{}\", \"description\": \"{}\", \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
+                "{{\"type\": \"function\", \"function\": {{\"name\": \"{}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
                 t.name,
-                t.about,
+                serde_json::Value::from(t.about),
                 properties.join(", "),
                 required.join(", ")
             )

@@ -39,6 +39,8 @@ pub enum Action {
 pub enum Kind {
     /// A position, written `[x, y]`.
     Point,
+    /// A scroll direction, `"down"` or `"up"`.
+    Direction,
     /// A whole number.
     Whole,
     /// Text, kept exactly as written.
@@ -52,7 +54,8 @@ impl Kind {
     pub fn schema(self) -> &'static str {
         match self {
             Kind::Point => r#"{"type": "array", "items": {"type": "integer"}, "description": "[x, y] in 0..1000"}"#,
-            Kind::Whole => r#"{"type": "integer"}"#,
+            Kind::Direction => r#"{"type": "string", "enum": ["down", "up"], "description": "Scroll direction: \"down\" toward the bottom of the page, \"up\" toward the top"}"#,
+            Kind::Whole => r#"{"type": "integer", "description": "Positive number of scroll steps (e.g. 5)"}"#,
             Kind::Text => r#"{"type": "string"}"#,
             Kind::Keys => r#"{"type": "array", "items": {"type": "string"}}"#,
         }
@@ -73,10 +76,27 @@ pub const TOOLS: [Tool; 7] = [
     Tool { name: "double_click", about: "Double-click at a position on the screen.", params: &[("coordinate", Kind::Point)], uses_region: true },
     Tool { name: "right_click", about: "Right-click at a position on the screen.", params: &[("coordinate", Kind::Point)], uses_region: true },
     Tool { name: "drag", about: "Press at one position, move to another and release.", params: &[("start_coordinate", Kind::Point), ("end_coordinate", Kind::Point)], uses_region: true },
-    Tool { name: "scroll", about: "Scroll at a position on the screen. A positive amount scrolls down, a negative one up.", params: &[("coordinate", Kind::Point), ("amount", Kind::Whole)], uses_region: true },
-    Tool { name: "type", about: "Type text with the keyboard, where the cursor is.", params: &[("text", Kind::Text)], uses_region: false },
+    Tool { name: "scroll", about: "Scroll at a position on the screen in the given direction (\"down\" or \"up\") by a positive amount.", params: &[("coordinate", Kind::Point), ("direction", Kind::Direction), ("amount", Kind::Whole)], uses_region: true },
+    Tool { name: "type", about: "Type text with the keyboard into the currently focused field on screen (never use this to reply to the user).", params: &[("text", Kind::Text)], uses_region: false },
     Tool { name: "key", about: "Press a key, or several keys held together such as cmd and s.", params: &[("keys", Kind::Keys)], uses_region: false },
 ];
+
+/// Parses a coordinate pair in `[x, y]`, `(x, y)`, or bare `x, y` form with both integers in `0..=1000`.
+fn parse_point(raw: &str) -> Option<Point> {
+    let s = raw.trim();
+    if let Ok([x, y]) = serde_json::from_str::<[i32; 2]>(s) {
+        return ((0..=1000).contains(&x) && (0..=1000).contains(&y)).then_some((x as u16, y as u16));
+    }
+    // Accept `(x, y)` or bare `x, y` (models occasionally drop square brackets on second coordinate params).
+    let inner = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(s);
+    let mut parts = inner.split(',');
+    let (a, b) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (x, y) = (a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?);
+    ((0..=1000).contains(&x) && (0..=1000).contains(&y)).then_some((x as u16, y as u16))
+}
 
 impl Action {
     /// Reads one finished call: everything between `<tool_call>` and `</tool_call>`. Rejects calls with a non-zero
@@ -88,68 +108,116 @@ impl Action {
     /// Reads one finished call, returning `(action, region_id)` where `region_id` defaults to `0` (full screen).
     /// Accepts parameters in any order and rejects unknown, duplicate, or out-of-range values.
     pub fn parse_with_region(call: &str) -> Option<(Action, usize)> {
-        let rest = call.trim_matches(['\r', '\n', ' ']).strip_prefix("<function=")?;
-        let (name, rest) = rest.split_once(">\n")?;
-        let mut rest = rest.strip_suffix("</function>")?;
-        let tool = TOOLS.iter().find(|t| t.name == name)?;
+        Self::parse_with_region_err(call).ok()
+    }
+
+    /// Same as [`Action::parse_with_region`], returning a concise human/model-readable error reason on failure.
+    pub fn parse_with_region_err(call: &str) -> Result<(Action, usize), String> {
+        let rest = call
+            .trim_matches(['\r', '\n', ' '])
+            .strip_prefix("<function=")
+            .ok_or_else(|| "expected <function=name> XML format".to_string())?;
+        let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
+        let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
+        let tool = TOOLS.iter().find(|t| t.name == name).ok_or_else(|| format!("unknown function {name:?}"))?;
         let mut seen: HashMap<&str, &str> = HashMap::new();
         while !rest.is_empty() {
-            let after_open = rest.strip_prefix("<parameter=")?;
-            let (key, after_key) = after_open.split_once(">\n")?;
-            let (value, after_close) = after_key.split_once("\n</parameter>\n")?;
+            let after_open = rest.strip_prefix("<parameter=").ok_or_else(|| "malformed <parameter=...> block".to_string())?;
+            let (key, after_key) = after_open.split_once(">\n").ok_or_else(|| "malformed <parameter=...> header".to_string())?;
+            let (value, after_close) = after_key.split_once("\n</parameter>\n").ok_or_else(|| format!("missing </parameter> for {key:?}"))?;
             if seen.insert(key, value).is_some() {
-                return None;
+                return Err(format!("duplicate parameter {key:?}"));
             }
             rest = after_close;
         }
         let region = match seen.remove("region") {
-            Some(v) if tool.uses_region => v.trim().parse::<usize>().ok()?,
-            Some(_) => return None,
+            Some(v) if tool.uses_region => v.trim().parse::<usize>().map_err(|_| format!("invalid region {:?}: expected non-negative integer", v.trim()))?,
+            Some(_) => return Err(format!("function {name:?} does not accept a region parameter")),
             None => 0,
         };
+        let point = |key: &str, raw: &str| {
+            parse_point(raw).ok_or_else(|| format!("invalid {key}: expected [x, y] integers in 0..=1000, got {:?}", raw.trim()))
+        };
+        let keys = |raw: &str| -> Result<Vec<String>, String> {
+            let parsed = serde_json::from_str::<Vec<String>>(raw.trim()).map_err(|_| format!("invalid keys: expected JSON array like [\"cmd\", \"s\"], got {:?}", raw.trim()))?;
+            let keys: Vec<String> = parsed.iter().map(|k| k.trim().to_lowercase()).collect();
+            if keys.is_empty() || keys.iter().any(|k| k.is_empty()) {
+                return Err("keys must be a non-empty array of key names".into());
+            }
+            Ok(keys)
+        };
+        if name == "scroll" {
+            let coord_raw = seen.remove("coordinate").ok_or_else(|| "missing parameter \"coordinate\"".to_string())?;
+            let amount_raw = seen.remove("amount").ok_or_else(|| "missing parameter \"amount\"".to_string())?;
+            let dir_raw = seen.remove("direction");
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for scroll"));
+            }
+            let pt = point("coordinate", coord_raw)?;
+            let raw_n = amount_raw.trim().parse::<i32>().map_err(|_| format!("invalid amount: expected non-zero integer, got {:?}", amount_raw.trim()))?;
+            if raw_n == 0 {
+                return Err("scroll amount must be non-zero".into());
+            }
+            let signed = match dir_raw {
+                Some(d) => match d.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+                    "down" => raw_n.saturating_abs(),
+                    "up" => -raw_n.saturating_abs(),
+                    other => return Err(format!("invalid direction {other:?}: expected \"down\" or \"up\"")),
+                },
+                // Backwards-compatible fallback if a caller omits direction and passes signed amount.
+                None => raw_n,
+            };
+            return Ok((Action::Scroll(pt, signed), region));
+        }
         if seen.len() != tool.params.len() {
-            return None;
+            let expected: Vec<&str> = tool.params.iter().map(|(k, _)| *k).collect();
+            return Err(format!("expected parameters {expected:?} for {name}"));
         }
         let mut values = Vec::with_capacity(tool.params.len());
         for &(key, _) in tool.params {
-            values.push(*seen.get(key)?);
+            let v = seen.get(key).ok_or_else(|| format!("missing parameter {key:?} for {name}"))?;
+            values.push(*v);
         }
-        let number = |n: usize| values[n].trim().parse::<i32>().ok();
-        let point = |n: usize| {
-            let [x, y] = serde_json::from_str::<[i32; 2]>(values[n].trim()).ok()?;
-            ((0..=1000).contains(&x) && (0..=1000).contains(&y)).then_some((x as u16, y as u16))
-        };
-        let keys = |n: usize| {
-            let keys: Vec<String> = serde_json::from_str::<Vec<String>>(values[n].trim()).ok()?.iter().map(|k| k.trim().to_lowercase()).collect();
-            (!keys.is_empty() && keys.iter().all(|k| !k.is_empty())).then_some(keys)
-        };
         let action = match name {
-            "click" => point(0).map(Action::Click),
-            "double_click" => point(0).map(Action::Double),
-            "right_click" => point(0).map(Action::Right),
-            "drag" => Some(Action::Drag(point(0)?, point(1)?)),
-            "scroll" => Some(Action::Scroll(point(0)?, number(1).filter(|n| *n != 0)?)),
-            "type" if !values[0].is_empty() => Some(Action::Type(values[0].into())),
-            "key" => keys(0).map(Action::Key),
-            _ => None,
-        }?;
-        Some((action, region))
+            "click" => Action::Click(point("coordinate", values[0])?),
+            "double_click" => Action::Double(point("coordinate", values[0])?),
+            "right_click" => Action::Right(point("coordinate", values[0])?),
+            "drag" => Action::Drag(point("start_coordinate", values[0])?, point("end_coordinate", values[1])?),
+            "type" => {
+                if values[0].is_empty() {
+                    return Err("type text must not be empty".into());
+                }
+                Action::Type(values[0].into())
+            }
+            "key" => Action::Key(keys(values[0])?),
+            _ => return Err(format!("unknown function {name:?}")),
+        };
+        Ok((action, region))
     }
 
     /// Maps crop-local coordinates in `region` onto full-screen `0..=1000` coordinates using the session's active
     /// region table. Returns `None` if `region` is out of range or superseded by a later full-screen refresh.
     pub fn resolve(&self, region: usize, regions: &[Option<Rect>]) -> Option<Action> {
+        self.resolve_err(region, regions).ok()
+    }
+
+    /// Same as [`Action::resolve`], returning a concise error reason when `region` is stale or out of range.
+    pub fn resolve_err(&self, region: usize, regions: &[Option<Rect>]) -> Result<Action, String> {
         if region == 0 {
-            return Some(self.clone());
+            return Ok(self.clone());
         }
-        let rect = (*regions.get(region)?)?;
-        Some(match self {
+        let rect = match regions.get(region) {
+            Some(Some(r)) => *r,
+            Some(None) => return Err(format!("region {region} was superseded by a newer Full screen; use region 0 or a newer region")),
+            None => return Err(format!("region {region} does not exist; use region 0 for full screen")),
+        };
+        Ok(match self {
             Action::Click(p) => Action::Click(rect.map(*p)),
             Action::Double(p) => Action::Double(rect.map(*p)),
             Action::Right(p) => Action::Right(rect.map(*p)),
             Action::Drag(a, b) => Action::Drag(rect.map(*a), rect.map(*b)),
             Action::Scroll(p, n) => Action::Scroll(rect.map(*p), *n),
-            Action::Type(_) | Action::Key(_) => return None,
+            Action::Type(_) | Action::Key(_) => return Err("type and key do not take a region parameter".into()),
         })
     }
 
@@ -168,7 +236,7 @@ impl Action {
             Action::Double(p) => ("double_click", vec![point(p)]),
             Action::Right(p) => ("right_click", vec![point(p)]),
             Action::Drag(a, b) => ("drag", vec![point(a), point(b)]),
-            Action::Scroll(p, n) => ("scroll", vec![point(p), n.to_string()]),
+            Action::Scroll(p, n) => ("scroll", vec![point(p), if *n >= 0 { "down" } else { "up" }.into(), n.saturating_abs().to_string()]),
             Action::Type(text) => ("type", vec![text.clone()]),
             Action::Key(keys) => ("key", vec![list(keys)]),
         };
@@ -244,6 +312,25 @@ mod tests {
         // As the real model wrote them on 2026-12-19: no space after the comma, and names with a capital.
         assert_eq!(Action::parse("<function=click>\n<parameter=coordinate>\n[304,264]\n</parameter>\n</function>"), Some(Action::Click((304, 264))));
         assert_eq!(Action::parse("<function=key>\n<parameter=keys>\n[\"Cmd\", \"Delete\"]\n</parameter>\n</function>"), Some(Action::Key(vec!["cmd".into(), "delete".into()])));
+        // Bracketless or parenthesized coordinates (observed on drag end_coordinate in live traces).
+        assert_eq!(
+            Action::parse("<function=drag>\n<parameter=start_coordinate>\n[920, 42]\n</parameter>\n<parameter=end_coordinate>\n500, 400\n</parameter>\n</function>"),
+            Some(Action::Drag((920, 42), (500, 400)))
+        );
+        assert_eq!(Action::parse("<function=click>\n<parameter=coordinate>\n(520, 310)\n</parameter>\n</function>"), Some(Action::Click((520, 310))));
+        // Explicit scroll direction wins even if the model passes a negative amount; legacy 2-param scroll still parses.
+        assert_eq!(
+            Action::parse("<function=scroll>\n<parameter=coordinate>\n[500, 500]\n</parameter>\n<parameter=direction>\ndown\n</parameter>\n<parameter=amount>\n-5\n</parameter>\n</function>"),
+            Some(Action::Scroll((500, 500), 5))
+        );
+        assert_eq!(
+            Action::parse("<function=scroll>\n<parameter=coordinate>\n[500, 500]\n</parameter>\n<parameter=direction>\nup\n</parameter>\n<parameter=amount>\n5\n</parameter>\n</function>"),
+            Some(Action::Scroll((500, 500), -5))
+        );
+        assert_eq!(
+            Action::parse("<function=scroll>\n<parameter=coordinate>\n[500, 500]\n</parameter>\n<parameter=amount>\n-3\n</parameter>\n</function>"),
+            Some(Action::Scroll((500, 500), -3))
+        );
         assert_eq!(Action::Key(vec!["cmd".into(), "s".into()]).call(), "\n<function=key>\n<parameter=keys>\n[\"cmd\", \"s\"]\n</parameter>\n</function>\n");
         assert_eq!(Action::Key(vec!["cmd".into(), "s".into()]).short(), "key cmd+s");
     }
@@ -259,7 +346,7 @@ mod tests {
             "click 520 310".into(),
             call("click", &[]),
             call("click", &[("coordinate", "[520]")]),
-            call("click", &[("coordinate", "520, 310")]),
+            call("click", &[("coordinate", "foo, bar")]),
             call("click", &[("coordinate", "[520, 1001]")]),
             call("click", &[("coordinate", "[-1, 5]")]),
             call("click", &[("coordinate", "[5.5, 5]")]),
@@ -272,6 +359,7 @@ mod tests {
             call("Click", &[("coordinate", "[5, 5]")]),
             call("drag", &[("start_coordinate", "[5, 5]")]),
             call("scroll", &[("coordinate", "[5, 5]"), ("amount", "0")]),
+            call("scroll", &[("coordinate", "[5, 5]"), ("direction", "left"), ("amount", "5")]),
             call("type", &[("text", "")]),
             call("key", &[("keys", " ")]),
             call("key", &[("keys", "enter")]),
@@ -283,6 +371,9 @@ mod tests {
         ] {
             assert_eq!(Action::parse_with_region(&bad), None, "{bad:?}");
         }
+        // Descriptive error mentions the failing parameter.
+        let err = Action::parse_with_region_err(&call("click", &[("coordinate", "[5, 2000]")])).unwrap_err();
+        assert!(err.contains("coordinate"), "{err}");
     }
 
     #[test]

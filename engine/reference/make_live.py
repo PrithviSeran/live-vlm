@@ -22,7 +22,8 @@ def from_source():
     # How each kind of parameter is told to the model: read from `Kind::schema`, which is JSON already.
     kinds = {kind: json.loads(schema) for kind, schema in re.findall(r'Kind::(\w+) => r#"(.*?)"#,', action)}
     tools = []
-    for name, about, parameters in re.findall(r'\("(\w+)", "([^"]*)", &\[(.*?)\]\)', table):
+    for name, about, parameters in re.findall(r'Tool\s*\{\s*name:\s*"(\w+)",\s*about:\s*"((?:\\.|[^"\\])*)",\s*params:\s*&\[(.*?)\]', table):
+        about = about.replace('\\"', '"')
         keys = re.findall(r'\("(\w+)", Kind::(\w+)\)', parameters)
         tools.append({"type": "function", "function": {"name": name, "description": about, "parameters": {
             "type": "object", "properties": {k: kinds[kind] for k, kind in keys}, "required": [k for k, _ in keys]}}})
