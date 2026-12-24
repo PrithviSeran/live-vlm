@@ -58,6 +58,18 @@ pub enum Piece<'a> {
     Image(&'a Encoded),
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+struct CudaLiveMeta {
+    kv_len: usize,
+    state_last: [u32; 2],
+    tokens: usize,
+    position: u32,
+    last: Option<Tensor>,
+    unread: Option<u32>,
+    random: u64,
+}
+
 pub struct Session {
     model: Arc<Model>,
     vision: Option<Arc<Vision>>,
@@ -66,14 +78,79 @@ pub struct Session {
     snapshots: VecDeque<(SnapshotId, Live)>,
     /// The state after the system prompt, kept for the whole session so a new task can start from it.
     base: Option<Live>,
+    #[cfg(feature = "cuda")]
+    cuda_pool: Option<crate::cuda::state::CudaSnapshotPool>,
+    #[cfg(feature = "cuda")]
+    cuda_snaps: VecDeque<(SnapshotId, usize, CudaLiveMeta)>,
+    #[cfg(feature = "cuda")]
+    cuda_base: Option<CudaLiveMeta>,
     next_id: u64,
     keep: usize,
 }
 
 impl Session {
     pub fn new(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64) -> Result<Self> {
-        let live = Live { state: model.start()?, position: 0, last: None, unread: None, random: seed };
-        Ok(Self { model, vision, image_token, live, snapshots: VecDeque::new(), base: None, next_id: 0, keep: 8 })
+        let keep = 8usize;
+        let state = model.start()?;
+        #[cfg(feature = "cuda")]
+        let cuda_pool = match &state.cuda {
+            Some(cs) => Some(crate::cuda::state::CudaSnapshotPool::new(cs, keep)?),
+            None => None,
+        };
+        let live = Live { state, position: 0, last: None, unread: None, random: seed };
+        Ok(Self {
+            model,
+            vision,
+            image_token,
+            live,
+            snapshots: VecDeque::new(),
+            base: None,
+            #[cfg(feature = "cuda")]
+            cuda_pool,
+            #[cfg(feature = "cuda")]
+            cuda_snaps: VecDeque::new(),
+            #[cfg(feature = "cuda")]
+            cuda_base: None,
+            next_id: 0,
+            keep,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn capture_cuda_meta(&self) -> CudaLiveMeta {
+        let kv_len = self.live.state.cuda.as_ref().map_or(0, |c| c.kv_len);
+        CudaLiveMeta {
+            kv_len,
+            state_last: self.live.state.last,
+            tokens: self.live.state.tokens,
+            position: self.live.position,
+            last: self.live.last.clone(),
+            unread: self.live.unread,
+            random: self.live.random,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn apply_cuda_meta(&mut self, meta: &CudaLiveMeta) {
+        if let Some(cs) = self.live.state.cuda.as_mut() {
+            cs.kv_len = meta.kv_len;
+        }
+        self.live.state.last = meta.state_last;
+        self.live.state.tokens = meta.tokens;
+        self.live.position = meta.position;
+        self.live.last = meta.last.clone();
+        self.live.unread = meta.unread;
+        self.live.random = meta.random;
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn cuda_pool_free_slots(&self) -> Option<usize> {
+        self.cuda_pool.as_ref().map(|p| p.free_count())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn cuda_active_buf_addr(&self) -> Option<u64> {
+        self.live.state.cuda.as_ref().map(|c| c.active_buf_device_addr())
     }
 
     pub fn encode(&self, p: &Patches) -> Result<Encoded> {
@@ -197,6 +274,19 @@ impl Session {
     pub fn snapshot(&mut self) -> SnapshotId {
         let id = SnapshotId(self.next_id);
         self.next_id += 1;
+        #[cfg(feature = "cuda")]
+        if let (Some(pool), Some(cs)) = (self.cuda_pool.as_mut(), self.live.state.cuda.as_ref()) {
+            let slot = if self.cuda_snaps.len() >= self.keep {
+                let (_, evicted_slot, _) = self.cuda_snaps.pop_front().expect("cuda_snaps non-empty");
+                evicted_slot
+            } else {
+                pool.alloc_slot().expect("free snapshot pool slot")
+            };
+            pool.save_slot(cs, slot).expect("CudaSnapshotPool::save_slot failed");
+            let meta = self.capture_cuda_meta();
+            self.cuda_snaps.push_back((id, slot, meta));
+            return id;
+        }
         self.snapshots.push_back((id, self.live.clone()));
         if self.snapshots.len() > self.keep {
             self.snapshots.pop_front();
@@ -207,6 +297,19 @@ impl Session {
     /// Goes back to a snapshot, which stays valid. Later snapshots are dropped, because the attention cache they point
     /// to is about to be overwritten.
     pub fn rollback(&mut self, id: SnapshotId) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(pool) = self.cuda_pool.as_mut() {
+            let at = self.cuda_snaps.iter().position(|(i, _, _)| *i == id).context("this snapshot is gone")?;
+            for (_, slot, _) in self.cuda_snaps.drain(at + 1..) {
+                pool.release_slot(slot);
+            }
+            let (_, slot, meta) = self.cuda_snaps[at].clone();
+            if let Some(cs) = self.live.state.cuda.as_mut() {
+                pool.restore_slot(cs, slot)?;
+            }
+            self.apply_cuda_meta(&meta);
+            return Ok(());
+        }
         let at = self.snapshots.iter().position(|(i, _)| *i == id).context("this snapshot is gone")?;
         self.snapshots.truncate(at + 1);
         self.live = self.snapshots[at].1.clone();
@@ -216,12 +319,30 @@ impl Session {
     /// Marks the current state (the system prompt) as the starting point for new tasks.
     pub fn set_base(&mut self) -> Result<()> {
         self.add(&[])?;
+        #[cfg(feature = "cuda")]
+        if let (Some(pool), Some(cs)) = (self.cuda_pool.as_mut(), self.live.state.cuda.as_ref()) {
+            pool.save_base(cs)?;
+            self.cuda_base = Some(self.capture_cuda_meta());
+            return Ok(());
+        }
         self.base = Some(self.live.clone());
         Ok(())
     }
 
     /// Forgets everything after the starting point.
     pub fn restart(&mut self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(pool) = self.cuda_pool.as_mut() {
+            let meta = self.cuda_base.clone().context("no starting point was set")?;
+            for (_, slot, _) in self.cuda_snaps.drain(..) {
+                pool.release_slot(slot);
+            }
+            if let Some(cs) = self.live.state.cuda.as_mut() {
+                pool.restore_base(cs)?;
+            }
+            self.apply_cuda_meta(&meta);
+            return Ok(());
+        }
         self.live = self.base.clone().context("no starting point was set")?;
         self.snapshots.clear();
         Ok(())

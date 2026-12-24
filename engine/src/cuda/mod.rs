@@ -1,6 +1,8 @@
 //! Zero-copy Rust FFI bridge to our custom CUDA kernels (`engine/cuda/*.cu`), sharing Candle's active
 //! `CUstream` and `CudaDevice` context via `candle_core::cuda_backend::cudarc` (`0.19`).
 
+pub mod state;
+
 use anyhow::{Result, bail, ensure};
 use candle_core::backend::{BackendDevice, BackendStorage};
 use candle_core::cuda_backend::{CudaStorageSlice, DeviceId};
@@ -586,6 +588,127 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+
+    fn qwen4_attn_prep_and_slab_update_f32(
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        q_out: *mut c_void,
+        sq_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        tokens: c_int,
+        past_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        group: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_attn_prep_and_slab_update_bf16(
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        q_out: *mut c_void,
+        sq_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        tokens: c_int,
+        past_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        group: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_attn_sparse_forward_f32(
+        q: *const c_void,
+        k_slab: *const c_void,
+        v_slab: *const c_void,
+        sq: *const f32,
+        index_slab: *const f32,
+        proj: *const c_void,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        out: *mut c_void,
+        tokens: c_int,
+        past_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        limit: c_int,
+        group: c_int,
+        proj_cols: c_int,
+        q_is_htd: c_int,
+        has_precomputed_scores: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_attn_sparse_forward_bf16(
+        q: *const c_void,
+        k_slab: *const c_void,
+        v_slab: *const c_void,
+        sq: *const f32,
+        index_slab: *const f32,
+        proj: *const c_void,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        out: *mut c_void,
+        tokens: c_int,
+        past_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        limit: c_int,
+        group: c_int,
+        proj_cols: c_int,
+        q_is_htd: c_int,
+        has_precomputed_scores: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_attn_indexer_topk_f32(
+        scores: *const f32,
+        selected_groups: *mut c_int,
+        tokens: c_int,
+        past_len: c_int,
+        complete_stride: c_int,
+        group: c_int,
+        max_groups: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_cuda_event_create(out_event: *mut *mut c_void) -> c_int;
     fn qwen4_cuda_event_destroy(event: *mut c_void) -> c_int;
     fn qwen4_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> c_int;
@@ -628,8 +751,12 @@ pub fn set_device(dev: &CudaDevice) -> Result<c_int> {
     Ok(gpu_id)
 }
 
-fn stream_ptr(stream: &CudaStream) -> *mut c_void {
+pub(crate) fn stream_ptr(stream: &CudaStream) -> *mut c_void {
     stream.cu_stream() as *mut c_void
+}
+
+pub(crate) fn memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> Result<()> {
+    check_cuda(unsafe { qwen4_cuda_memcpy_d2d_async(dst, src, bytes, stream) }, "cudaMemcpyAsync(D2D)")
 }
 
 /// Extracts a raw device pointer (including `layout.start_offset()`) and keeps its `SyncOnDrop` guard alive.
@@ -1342,6 +1469,7 @@ struct MixScratch {
     low_bytes: CudaSlice<u8>,
     ngram_gated_bytes: CudaSlice<u8>,
     ngram_cin_bytes: CudaSlice<u8>,
+    ngram_past_tmp_bytes: CudaSlice<u8>,
     argmax_vals: CudaSlice<f32>,
     argmax_idxs: CudaSlice<u32>,
     argmax_out: CudaSlice<u32>,
@@ -1354,6 +1482,7 @@ impl MixScratch {
             low_bytes: dev.alloc_zeros::<u8>(4 * 1024)?,
             ngram_gated_bytes: dev.alloc_zeros::<u8>(64 * 1024)?,
             ngram_cin_bytes: dev.alloc_zeros::<u8>(64 * 1024)?,
+            ngram_past_tmp_bytes: dev.alloc_zeros::<u8>(256 * 1024)?,
             argmax_vals: dev.alloc_zeros::<f32>(256)?,
             argmax_idxs: dev.alloc_zeros::<u32>(256)?,
             argmax_out: dev.alloc_zeros::<u32>(1)?,
@@ -1376,6 +1505,13 @@ impl MixScratch {
         }
         if self.ngram_cin_bytes.len() < buf_bytes {
             self.ngram_cin_bytes = dev.alloc_zeros::<u8>(buf_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_ngram_past(&mut self, dev: &CudaDevice, past_bytes: usize) -> Result<()> {
+        if self.ngram_past_tmp_bytes.len() < past_bytes {
+            self.ngram_past_tmp_bytes = dev.alloc_zeros::<u8>(past_bytes)?;
         }
         Ok(())
     }
@@ -1835,6 +1971,7 @@ pub fn argmax_u32(logits: &Tensor) -> Result<u32> {
 struct GdnScratch {
     mixed_f32: CudaSlice<f32>,
     y_f32: CudaSlice<f32>,
+    past_tmp_bytes: CudaSlice<u8>,
 }
 
 impl GdnScratch {
@@ -1842,6 +1979,7 @@ impl GdnScratch {
         Ok(Self {
             mixed_f32: dev.alloc_zeros::<f32>(8192)?,
             y_f32: dev.alloc_zeros::<f32>(4096)?,
+            past_tmp_bytes: dev.alloc_zeros::<u8>(128 * 1024)?,
         })
     }
 
@@ -1855,6 +1993,13 @@ impl GdnScratch {
     fn ensure_y(&mut self, dev: &CudaDevice, elems: usize) -> Result<()> {
         if self.y_f32.len() < elems {
             self.y_f32 = dev.alloc_zeros::<f32>(elems)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_past_tmp(&mut self, dev: &CudaDevice, bytes: usize) -> Result<()> {
+        if self.past_tmp_bytes.len() < bytes {
+            self.past_tmp_bytes = dev.alloc_zeros::<u8>(bytes)?;
         }
         Ok(())
     }
@@ -2464,6 +2609,875 @@ pub fn gdn_delta_rule(
     let y = Tensor::from_storage(Storage::Cuda(CudaStorage { slice: y_slice, device: dev.clone() }), (heads, tokens, vd), BackpropOp::none(), false);
     let new_state = Tensor::from_storage(Storage::Cuda(CudaStorage { slice: state_out_slice, device: dev }), (heads, kd, vd), BackpropOp::none(), false);
     Ok((y, new_state))
+}
+
+// ---------------------------------------------------------------- In-place CudaState ops & Sparse Attention (Stage P2.5)
+
+struct AttnScratch {
+    q_bytes: CudaSlice<u8>,
+    sq_f32: CudaSlice<f32>,
+    scores_f32: CudaSlice<f32>,
+    sel_i32: CudaSlice<c_int>,
+    partial_lse: CudaSlice<f32>,
+    partial_out: CudaSlice<f32>,
+}
+
+impl AttnScratch {
+    fn new(dev: &CudaDevice) -> Result<Self> {
+        Ok(Self {
+            q_bytes: dev.alloc_zeros::<u8>(64 * 1024)?,
+            sq_f32: dev.alloc_zeros::<f32>(4096)?,
+            scores_f32: dev.alloc_zeros::<f32>(8192)?,
+            sel_i32: dev.alloc_zeros::<c_int>(1024)?,
+            partial_lse: dev.alloc_zeros::<f32>(64 * 32)?,
+            partial_out: dev.alloc_zeros::<f32>(64 * 32 * 256)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        dev: &CudaDevice,
+        q_bytes: usize,
+        sq_elems: usize,
+        scores_elems: usize,
+        sel_elems: usize,
+        lse_elems: usize,
+        part_out_elems: usize,
+    ) -> Result<()> {
+        if self.q_bytes.len() < q_bytes {
+            self.q_bytes = dev.alloc_zeros::<u8>(q_bytes)?;
+        }
+        if self.sq_f32.len() < sq_elems {
+            self.sq_f32 = dev.alloc_zeros::<f32>(sq_elems)?;
+        }
+        if self.scores_f32.len() < scores_elems {
+            self.scores_f32 = dev.alloc_zeros::<f32>(scores_elems)?;
+        }
+        if self.sel_i32.len() < sel_elems {
+            self.sel_i32 = dev.alloc_zeros::<c_int>(sel_elems)?;
+        }
+        if self.partial_lse.len() < lse_elems {
+            self.partial_lse = dev.alloc_zeros::<f32>(lse_elems)?;
+        }
+        if self.partial_out.len() < part_out_elems {
+            self.partial_out = dev.alloc_zeros::<f32>(part_out_elems)?;
+        }
+        Ok(())
+    }
+}
+
+type AttnScratchPool = Mutex<HashMap<(DeviceId, ThreadId), Arc<Mutex<AttnScratch>>>>;
+
+static ATTN_SCRATCH: OnceLock<AttnScratchPool> = OnceLock::new();
+
+fn get_attn_scratch(dev: &CudaDevice) -> Result<Arc<Mutex<AttnScratch>>> {
+    let pool = ATTN_SCRATCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard_map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = match guard_map.entry((dev.id(), std::thread::current().id())) {
+        std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(Mutex::new(AttnScratch::new(dev)?))).clone(),
+    };
+    Ok(entry)
+}
+
+/// In-place Layer-1 Ngram update operating directly on `CudaState::active_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_fused_state(
+    x: &Tensor,
+    k_raw: &Tensor,
+    val: &Tensor,
+    key_scale: &Tensor,
+    query_scale: &Tensor,
+    conv_scale: &Tensor,
+    conv_w: &Tensor,
+    state: &mut state::CudaState,
+    streams: usize,
+    dilation: usize,
+    eps: f64,
+) -> Result<Tensor> {
+    let x = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let k_raw = if k_raw.is_contiguous() { k_raw.clone() } else { k_raw.contiguous()? };
+    let val = if val.is_contiguous() { val.clone() } else { val.contiguous()? };
+    let key_scale = if key_scale.is_contiguous() { key_scale.clone() } else { key_scale.contiguous()? };
+    let query_scale = if query_scale.is_contiguous() { query_scale.clone() } else { query_scale.contiguous()? };
+    let conv_scale = if conv_scale.is_contiguous() { conv_scale.clone() } else { conv_scale.contiguous()? };
+    let conv_w = if conv_w.is_contiguous() { conv_w.clone() } else { conv_w.contiguous()? };
+
+    let dtype = x.dtype();
+    let (tokens, wide) = x.dims2()?;
+    let hidden = wide / streams;
+    let (kernel_size, _) = conv_w.dims2()?;
+    let keep = (kernel_size - 1) * dilation;
+    let past_off = state.layout.ngram_conv_offset.ok_or_else(|| anyhow::anyhow!("CudaState has no ngram_conv slot"))?;
+    let past_bytes = state.layout.ngram_conv_bytes;
+    ensure!(
+        dtype == state.layout.dtype && i32::try_from(tokens.saturating_add(keep)).is_ok(),
+        "ngram_fused_state dtype/dim mismatch"
+    );
+    if tokens == 0 {
+        return Ok(x);
+    }
+
+    let (xs, xl) = x.storage_and_layout();
+    let (ks, kl) = k_raw.storage_and_layout();
+    let (vs, vl) = val.storage_and_layout();
+    let (kss, ksl) = key_scale.storage_and_layout();
+    let (qss, qsl) = query_scale.storage_and_layout();
+    let (css, csl) = conv_scale.storage_and_layout();
+    let (cws, cwl) = conv_w.storage_and_layout();
+    let (
+        Storage::Cuda(xc),
+        Storage::Cuda(kc),
+        Storage::Cuda(vc),
+        Storage::Cuda(ksc),
+        Storage::Cuda(qsc),
+        Storage::Cuda(csc),
+        Storage::Cuda(cwc),
+    ) = (&*xs, &*ks, &*vs, &*kss, &*qss, &*css, &*cws)
+    else {
+        bail!("ngram_fused_state requires CUDA tensors");
+    };
+    let dev = state.dev.clone();
+    ensure!(
+        dev.same_device(&xc.device)
+            && dev.same_device(&kc.device)
+            && dev.same_device(&vc.device)
+            && dev.same_device(&ksc.device)
+            && dev.same_device(&qsc.device)
+            && dev.same_device(&csc.device)
+            && dev.same_device(&cwc.device),
+        "ngram_fused_state tensors on different devices"
+    );
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, dtype, tokens * wide)?;
+    let scratch_arc = get_mix_scratch(&dev)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = &mut *scratch_guard;
+    scratch.ensure_ngram(&dev, (tokens * wide * dtype.size_in_bytes()).max(16))?;
+    if keep > 0 {
+        scratch.ensure_ngram_past(&dev, past_bytes.max(16))?;
+    }
+
+    {
+        let (xp, _g0) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (kp, _g1) = storage_const_ptr(kc, kl, &stream, dtype)?;
+        let (vp, _g2) = storage_const_ptr(vc, vl, &stream, dtype)?;
+        let (ksp, _g3) = storage_const_ptr(ksc, ksl, &stream, DType::F32)?;
+        let (qsp, _g4) = storage_const_ptr(qsc, qsl, &stream, DType::F32)?;
+        let (csp, _g5) = storage_const_ptr(csc, csl, &stream, DType::F32)?;
+        let (cwp, _g6) = storage_const_ptr(cwc, cwl, &stream, dtype)?;
+        let (sg_p, _g7) = scratch.ngram_gated_bytes.device_ptr_mut(&stream);
+        let (sc_p, _g8) = scratch.ngram_cin_bytes.device_ptr_mut(&stream);
+        let (pt_p, _g9) = scratch.ngram_past_tmp_bytes.device_ptr_mut(&stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+        let past_ptr = if keep > 0 { (act_base + past_off as u64) as *mut c_void } else { std::ptr::null_mut() };
+        let past_out_ptr = if keep > 0 { pt_p as *mut c_void } else { std::ptr::null_mut() };
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let raw_stream = stream_ptr(&stream);
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_ngram_f32(
+                    xp, kp, vp, ksp, qsp, csp, past_ptr as *const c_void, cwp,
+                    sg_p as *mut c_void, sc_p as *mut c_void, op, past_out_ptr,
+                    tokens as c_int, hidden as c_int, streams as c_int, kernel_size as c_int, dilation as c_int, eps as f32, raw_stream,
+                ),
+                DType::BF16 => qwen4_ngram_bf16(
+                    xp, kp, vp, ksp, qsp, csp, past_ptr as *const c_void, cwp,
+                    sg_p as *mut c_void, sc_p as *mut c_void, op, past_out_ptr,
+                    tokens as c_int, hidden as c_int, streams as c_int, kernel_size as c_int, dilation as c_int, eps as f32, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_ngram_state")?;
+        if keep > 0 {
+            memcpy_d2d_async(past_ptr, past_out_ptr as *const c_void, past_bytes, raw_stream)?;
+        }
+    }
+
+    drop(scratch_guard);
+    Ok(Tensor::from_storage(Storage::Cuda(CudaStorage { slice: out_slice, device: dev }), (tokens, wide), BackpropOp::none(), false))
+}
+
+/// Zero-state-allocation in-place `T = 1` GDN decode step directly on `CudaState::active_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_decode_step_state(
+    proj: &Tensor,
+    conv_w: &Tensor,
+    decay_w: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    state: &mut state::CudaState,
+    rec_idx: usize,
+    key_heads: usize,
+    heads: usize,
+    kd: usize,
+    vd: usize,
+    eps: f64,
+) -> Result<Tensor> {
+    let proj = if proj.is_contiguous() { proj.clone() } else { proj.contiguous()? };
+    let conv_w = if conv_w.is_contiguous() { conv_w.clone() } else { conv_w.contiguous()? };
+    let decay_w = if decay_w.is_contiguous() { decay_w.clone() } else { decay_w.contiguous()? };
+    let dt_bias = if dt_bias.is_contiguous() { dt_bias.clone() } else { dt_bias.contiguous()? };
+    let norm_w = if norm_w.is_contiguous() { norm_w.clone() } else { norm_w.contiguous()? };
+
+    let dtype = proj.dtype();
+    let qkv_dim = 2 * key_heads * kd + heads * vd;
+    let z_dim = heads * vd;
+    let (kernel_size, _) = conv_w.dims2()?;
+    let keep = kernel_size - 1;
+    ensure!(dtype == state.layout.dtype && kd <= 128 && rec_idx < state.layout.num_rec, "gdn_decode_step_state mismatch");
+
+    let (ps, pl) = proj.storage_and_layout();
+    let (cws, cwl) = conv_w.storage_and_layout();
+    let (ds, dl) = decay_w.storage_and_layout();
+    let (bs, bl) = dt_bias.storage_and_layout();
+    let (ns, nl) = norm_w.storage_and_layout();
+    let (Storage::Cuda(pc), Storage::Cuda(cwc), Storage::Cuda(dc), Storage::Cuda(bc), Storage::Cuda(nc)) =
+        (&*ps, &*cws, &*ds, &*bs, &*ns)
+    else {
+        bail!("gdn_decode_step_state requires CUDA tensors");
+    };
+    let dev = state.dev.clone();
+    ensure!(
+        dev.same_device(&pc.device)
+            && dev.same_device(&cwc.device)
+            && dev.same_device(&dc.device)
+            && dev.same_device(&bc.device)
+            && dev.same_device(&nc.device),
+        "gdn_decode_step_state tensors on different devices"
+    );
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, dtype, z_dim)?;
+    let scratch_arc = get_gdn_scratch(&dev)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = &mut *scratch_guard;
+    scratch.ensure_mixed(&dev, qkv_dim)?;
+    scratch.ensure_y(&dev, z_dim)?;
+
+    let mem_off = state.layout.rec_mem_offsets[rec_idx];
+    let conv_off = state.layout.rec_conv_offsets[rec_idx];
+
+    {
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cwp, _g1) = storage_const_ptr(cwc, cwl, &stream, dtype)?;
+        let (dp, _g2) = storage_const_ptr(dc, dl, &stream, DType::F32)?;
+        let (bp, _g3) = storage_const_ptr(bc, bl, &stream, DType::F32)?;
+        let (np, _g4) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (sm_p, _g5) = scratch.mixed_f32.device_ptr_mut(&stream);
+        let (sy_p, _g6) = scratch.y_f32.device_ptr_mut(&stream);
+        let (op, _g7) = slice_mut_ptr(&mut out_slice, &stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+        let mem_ptr = (act_base + mem_off as u64) as *mut c_void;
+        let conv_ptr = if keep > 0 { (act_base + conv_off as u64) as *mut c_void } else { std::ptr::null_mut() };
+        let raw_stream = stream_ptr(&stream);
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_gdn_decode_step_f32(
+                    pp, conv_ptr as *const c_void, cwp, mem_ptr as *const c_void, dp, bp, np,
+                    sm_p as *mut f32, sy_p as *mut f32, op, mem_ptr, conv_ptr,
+                    key_heads as c_int, heads as c_int, kd as c_int, vd as c_int, kernel_size as c_int, eps as f32, raw_stream,
+                ),
+                DType::BF16 => qwen4_gdn_decode_step_bf16(
+                    pp, conv_ptr as *const c_void, cwp, mem_ptr as *const c_void, dp, bp, np,
+                    sm_p as *mut f32, sy_p as *mut f32, op, mem_ptr, conv_ptr,
+                    key_heads as c_int, heads as c_int, kd as c_int, vd as c_int, kernel_size as c_int, eps as f32, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_gdn_decode_step_state")?;
+    }
+
+    drop(scratch_guard);
+    Ok(Tensor::from_storage(Storage::Cuda(CudaStorage { slice: out_slice, device: dev }), (1, z_dim), BackpropOp::none(), false))
+}
+
+/// In-place `T > 1` GDN prefill operating directly on `CudaState::active_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prefill_state(
+    proj: &Tensor,
+    conv_w: &Tensor,
+    decay_w: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    state: &mut state::CudaState,
+    rec_idx: usize,
+    key_heads: usize,
+    heads: usize,
+    kd: usize,
+    vd: usize,
+    eps: f64,
+) -> Result<Tensor> {
+    let proj = if proj.is_contiguous() { proj.clone() } else { proj.contiguous()? };
+    let conv_w = if conv_w.is_contiguous() { conv_w.clone() } else { conv_w.contiguous()? };
+    let decay_w = if decay_w.is_contiguous() { decay_w.clone() } else { decay_w.contiguous()? };
+    let dt_bias = if dt_bias.is_contiguous() { dt_bias.clone() } else { dt_bias.contiguous()? };
+    let norm_w = if norm_w.is_contiguous() { norm_w.clone() } else { norm_w.contiguous()? };
+
+    let dtype = proj.dtype();
+    let (tokens, _) = proj.dims2()?;
+    let qkv_dim = 2 * key_heads * kd + heads * vd;
+    let (kernel_size, _) = conv_w.dims2()?;
+    let keep = kernel_size - 1;
+    let conv_bytes = state.layout.rec_conv_bytes;
+    ensure!(
+        dtype == state.layout.dtype
+            && tokens > 1
+            && kd <= 128
+            && heads <= 65535
+            && tokens.div_ceil(16) <= 65535
+            && rec_idx < state.layout.num_rec,
+        "gdn_prefill_state mismatch"
+    );
+    let mem_off = state.layout.rec_mem_offsets[rec_idx];
+    let conv_off = state.layout.rec_conv_offsets[rec_idx];
+
+    let dev = state.dev.clone();
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+
+    // 1. Prefill prep (conv1d + SiLU + L2-norm Q/K + V + decay + beta) + race-free conv past update.
+    let mut q_slice = alloc_slice(&dev, DType::F32, heads * tokens * kd)?;
+    let mut k_slice = alloc_slice(&dev, DType::F32, heads * tokens * kd)?;
+    let mut v_slice = alloc_slice(&dev, DType::F32, heads * tokens * vd)?;
+    let mut dec_slice = alloc_slice(&dev, DType::F32, heads * tokens)?;
+    let mut beta_slice = alloc_slice(&dev, DType::F32, heads * tokens)?;
+
+    let scratch_arc = get_gdn_scratch(&dev)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = &mut *scratch_guard;
+    scratch.ensure_mixed(&dev, tokens * qkv_dim)?;
+    if keep > 0 {
+        scratch.ensure_past_tmp(&dev, conv_bytes.max(16))?;
+    }
+
+    {
+        let (ps, pl) = proj.storage_and_layout();
+        let (cws, cwl) = conv_w.storage_and_layout();
+        let (ds, dl) = decay_w.storage_and_layout();
+        let (bs, bl) = dt_bias.storage_and_layout();
+        let (Storage::Cuda(pc), Storage::Cuda(cwc), Storage::Cuda(dc), Storage::Cuda(bc)) = (&*ps, &*cws, &*ds, &*bs) else {
+            bail!("gdn_prefill_state requires CUDA tensors");
+        };
+        ensure!(
+            dev.same_device(&pc.device)
+                && dev.same_device(&cwc.device)
+                && dev.same_device(&dc.device)
+                && dev.same_device(&bc.device),
+            "gdn_prefill_state tensors on different devices"
+        );
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cwp, _g1) = storage_const_ptr(cwc, cwl, &stream, dtype)?;
+        let (dp, _g2) = storage_const_ptr(dc, dl, &stream, DType::F32)?;
+        let (bp, _g3) = storage_const_ptr(bc, bl, &stream, DType::F32)?;
+        let (sm_p, _g4) = scratch.mixed_f32.device_ptr_mut(&stream);
+        let (pt_p, _g5) = scratch.past_tmp_bytes.device_ptr_mut(&stream);
+        let (qp, _g6) = slice_mut_ptr(&mut q_slice, &stream);
+        let (kp, _g7) = slice_mut_ptr(&mut k_slice, &stream);
+        let (vp, _g8) = slice_mut_ptr(&mut v_slice, &stream);
+        let (decp, _g9) = slice_mut_ptr(&mut dec_slice, &stream);
+        let (betap, _g10) = slice_mut_ptr(&mut beta_slice, &stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+        let conv_ptr = if keep > 0 { (act_base + conv_off as u64) as *mut c_void } else { std::ptr::null_mut() };
+        let past_out_ptr = if keep > 0 { pt_p as *mut c_void } else { std::ptr::null_mut() };
+        let raw_stream = stream_ptr(&stream);
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_gdn_prefill_prep_f32(
+                    pp, conv_ptr as *const c_void, cwp, dp, bp, sm_p as *mut f32,
+                    qp, kp, vp, decp, betap, past_out_ptr,
+                    tokens as c_int, key_heads as c_int, heads as c_int, kd as c_int, vd as c_int, kernel_size as c_int, raw_stream,
+                ),
+                DType::BF16 => qwen4_gdn_prefill_prep_bf16(
+                    pp, conv_ptr as *const c_void, cwp, dp, bp, sm_p as *mut f32,
+                    qp, kp, vp, decp, betap, past_out_ptr,
+                    tokens as c_int, key_heads as c_int, heads as c_int, kd as c_int, vd as c_int, kernel_size as c_int, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_gdn_prefill_prep_state")?;
+        if keep > 0 {
+            memcpy_d2d_async(conv_ptr, past_out_ptr as *const c_void, conv_bytes, raw_stream)?;
+        }
+    }
+    drop(scratch_guard);
+
+    // 2. Chunkwise IEEE-FP32 WY + on-chip recurrence updating `active_buf + mem_off` directly in-place!
+    let chunk_size = tokens.next_power_of_two().min(64);
+    let blocks = tokens.div_ceil(chunk_size);
+    ensure!(
+        i32::try_from(tokens).is_ok()
+            && i32::try_from(blocks).is_ok()
+            && i32::try_from(heads.saturating_mul(blocks)).is_ok(),
+        "gdn_prefill_state dims overflow"
+    );
+
+    let hb_ck = heads * blocks * chunk_size * kd;
+    let hb_cv = heads * blocks * chunk_size * vd;
+    let hb_c = heads * blocks * chunk_size;
+    let hb = heads * blocks;
+
+    let mut q_pad_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut k_pad_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut q_dec_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut k_dec_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut k_beta_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut k_beta_surv_s = alloc_slice(&dev, DType::F32, hb_ck)?;
+    let mut v_beta_s = alloc_slice(&dev, DType::F32, hb_cv)?;
+    let mut total_s = alloc_slice(&dev, DType::F32, hb_c)?;
+    let mut block_decay_s = alloc_slice(&dev, DType::F32, hb)?;
+    {
+        let (qp, _g0) = slice_mut_ptr(&mut q_slice, &stream);
+        let (kp, _g1) = slice_mut_ptr(&mut k_slice, &stream);
+        let (vp, _g2) = slice_mut_ptr(&mut v_slice, &stream);
+        let (dp, _g3) = slice_mut_ptr(&mut dec_slice, &stream);
+        let (bp, _g4) = slice_mut_ptr(&mut beta_slice, &stream);
+        let (p0, _o0) = slice_mut_ptr(&mut q_pad_s, &stream);
+        let (p1, _o1) = slice_mut_ptr(&mut k_pad_s, &stream);
+        let (p2, _o2) = slice_mut_ptr(&mut q_dec_s, &stream);
+        let (p3, _o3) = slice_mut_ptr(&mut k_dec_s, &stream);
+        let (p4, _o4) = slice_mut_ptr(&mut k_beta_s, &stream);
+        let (p5, _o5) = slice_mut_ptr(&mut k_beta_surv_s, &stream);
+        let (p6, _o6) = slice_mut_ptr(&mut v_beta_s, &stream);
+        let (p7, _o7) = slice_mut_ptr(&mut total_s, &stream);
+        let (p8, _o8) = slice_mut_ptr(&mut block_decay_s, &stream);
+        let rc = unsafe {
+            qwen4_gdn_chunk_scale_f32(
+                qp as *const c_void, kp as *const c_void, vp as *const c_void, dp as *const c_void, bp as *const c_void,
+                p0, p1, p2, p3, p4, p5, p6, p7, p8,
+                heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_gdn_chunk_scale_state")?;
+    }
+    drop((q_slice, k_slice, v_slice, dec_slice, beta_slice));
+
+    let mk4 = |slice, d3| Tensor::from_storage(Storage::Cuda(CudaStorage { slice, device: dev.clone() }), (heads, blocks, chunk_size, d3), BackpropOp::none(), false);
+    let q_pad = mk4(q_pad_s, kd);
+    let k_pad = mk4(k_pad_s, kd);
+    let q_dec = mk4(q_dec_s, kd);
+    let k_dec = mk4(k_dec_s, kd);
+    let k_beta = mk4(k_beta_s, kd);
+    let k_beta_surv = mk4(k_beta_surv_s, kd);
+    let v_beta = mk4(v_beta_s, vd);
+    let total = Tensor::from_storage(Storage::Cuda(CudaStorage { slice: total_s, device: dev.clone() }), (heads, blocks, chunk_size), BackpropOp::none(), false);
+    let block_decay = Tensor::from_storage(Storage::Cuda(CudaStorage { slice: block_decay_s, device: dev.clone() }), (heads, blocks), BackpropOp::none(), false);
+
+    let kt = k_pad.transpose(2, 3)?;
+    let raw_lower = k_beta.matmul(&kt)?;
+    let raw_within = q_pad.matmul(&kt)?;
+    drop((q_pad, k_pad, k_beta, kt));
+
+    let mut inv_s = alloc_slice(&dev, DType::F32, hb * chunk_size * chunk_size)?;
+    let mut within_s = alloc_slice(&dev, DType::F32, hb * chunk_size * chunk_size)?;
+    {
+        let (rls, rll) = raw_lower.storage_and_layout();
+        let (rws, rwl) = raw_within.storage_and_layout();
+        let (ts, tl) = total.storage_and_layout();
+        let (Storage::Cuda(rlc), Storage::Cuda(rwc), Storage::Cuda(tc)) = (&*rls, &*rws, &*ts) else { unreachable!() };
+        let (rlp, _g0) = storage_const_ptr(rlc, rll, &stream, DType::F32)?;
+        let (rwp, _g1) = storage_const_ptr(rwc, rwl, &stream, DType::F32)?;
+        let (tp, _g2) = storage_const_ptr(tc, tl, &stream, DType::F32)?;
+        let (ip, _o0) = slice_mut_ptr(&mut inv_s, &stream);
+        let (wp, _o1) = slice_mut_ptr(&mut within_s, &stream);
+        let rc = unsafe {
+            qwen4_gdn_chunk_mask_and_inv_f32(rlp, rwp, tp, ip, wp, heads as c_int, blocks as c_int, chunk_size as c_int, stream_ptr(&stream))
+        };
+        check_cuda(rc, "qwen4_gdn_chunk_mask_and_inv_state")?;
+    }
+    drop((raw_lower, raw_within, total));
+
+    let inv = mk4(inv_s, chunk_size);
+    let within = mk4(within_s, chunk_size);
+    let new_v = inv.matmul(&v_beta)?;
+    let reads = inv.matmul(&k_beta_surv)?;
+    drop((inv, v_beta, k_beta_surv));
+
+    let mut y_slice = alloc_slice(&dev, DType::F32, heads * tokens * vd)?;
+    {
+        let (nvs, nvl) = new_v.storage_and_layout();
+        let (rds, rdl) = reads.storage_and_layout();
+        let (qds, qdl) = q_dec.storage_and_layout();
+        let (kds, kdl) = k_dec.storage_and_layout();
+        let (wis, wil) = within.storage_and_layout();
+        let (bds, bdl) = block_decay.storage_and_layout();
+        let (Storage::Cuda(nvc), Storage::Cuda(rdc), Storage::Cuda(qdc), Storage::Cuda(kdc), Storage::Cuda(wic), Storage::Cuda(bdc)) =
+            (&*nvs, &*rds, &*qds, &*kds, &*wis, &*bds)
+        else {
+            unreachable!()
+        };
+        let (nvp, _g0) = storage_const_ptr(nvc, nvl, &stream, DType::F32)?;
+        let (rdp, _g1) = storage_const_ptr(rdc, rdl, &stream, DType::F32)?;
+        let (qdp, _g2) = storage_const_ptr(qdc, qdl, &stream, DType::F32)?;
+        let (kdp, _g3) = storage_const_ptr(kdc, kdl, &stream, DType::F32)?;
+        let (wip, _g4) = storage_const_ptr(wic, wil, &stream, DType::F32)?;
+        let (bdp, _g5) = storage_const_ptr(bdc, bdl, &stream, DType::F32)?;
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+        let mem_ptr = (act_base + mem_off as u64) as *mut c_void;
+        let (yp, _o1) = slice_mut_ptr(&mut y_slice, &stream);
+        let rc = unsafe {
+            qwen4_gdn_chunk_recurrence_f32(
+                nvp, rdp, qdp, kdp, wip, bdp, mem_ptr as *const c_void, mem_ptr, yp,
+                heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_gdn_chunk_recurrence_state")?;
+    }
+    let y = Tensor::from_storage(Storage::Cuda(CudaStorage { slice: y_slice, device: dev }), (heads, tokens, vd), BackpropOp::none(), false);
+    gdn_gated_rmsnorm(&y, &proj, &norm_w, qkv_dim, eps)
+}
+
+/// Fused Sparse Attention forward directly on `CudaState`'s static KV/index slabs and flat `tail` buffer.
+/// Handles both `T = 1` (64-split Flash Decoding) and `T > 1` (GQA-shared SMEM FlashAttention), fusing `* sigmoid(gate)`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_forward_state(
+    proj: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    q_scale: &Tensor,
+    k_scale: &Tensor,
+    sq_scale: &Tensor,
+    sk_scale: &Tensor,
+    state: &mut state::CudaState,
+    attn_idx: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    search_heads: usize,
+    search_dim: usize,
+    limit: usize,
+    group: usize,
+    eps: f64,
+) -> Result<Tensor> {
+    let proj = if proj.is_contiguous() { proj.clone() } else { proj.contiguous()? };
+    let cos = if cos.is_contiguous() { cos.clone() } else { cos.contiguous()? };
+    let sin = if sin.is_contiguous() { sin.clone() } else { sin.contiguous()? };
+    let q_scale = if q_scale.is_contiguous() { q_scale.clone() } else { q_scale.contiguous()? };
+    let k_scale = if k_scale.is_contiguous() { k_scale.clone() } else { k_scale.contiguous()? };
+    let sq_scale = if sq_scale.is_contiguous() { sq_scale.clone() } else { sq_scale.contiguous()? };
+    let sk_scale = if sk_scale.is_contiguous() { sk_scale.clone() } else { sk_scale.contiguous()? };
+
+    let dtype = proj.dtype();
+    let (tokens, proj_cols) = proj.dims2()?;
+    let rotary = cos.dim(1)?;
+    let past_len = state.kv_len;
+    state.check_capacity(tokens)?;
+    let expected_proj_cols = heads * 2 * dim + 2 * kv_heads * dim + (search_heads + 1) * search_dim;
+    ensure!(
+        dtype == state.layout.dtype
+            && cos.dtype() == dtype
+            && sin.dtype() == dtype
+            && cos.dims() == [tokens, rotary]
+            && sin.dims() == [tokens, rotary]
+            && q_scale.dtype() == DType::F32
+            && k_scale.dtype() == DType::F32
+            && sq_scale.dtype() == DType::F32
+            && sk_scale.dtype() == DType::F32
+            && q_scale.elem_count() == dim
+            && k_scale.elem_count() == dim
+            && sq_scale.elem_count() == search_dim
+            && sk_scale.elem_count() == search_dim
+            && proj_cols == expected_proj_cols
+            && tokens > 0
+            && dim > 0
+            && dim <= 256
+            && search_dim > 0
+            && search_dim <= 256
+            && rotary.is_multiple_of(2)
+            && rotary <= dim
+            && rotary <= search_dim
+            && heads > 0
+            && kv_heads > 0
+            && group > 0
+            && heads.is_multiple_of(kv_heads)
+            && (heads / kv_heads) * 32 <= 1024
+            && attn_idx < state.layout.num_attn
+            && limit.is_multiple_of(group)
+            && (heads + kv_heads + search_heads) <= 65535
+            && tokens <= 65535
+            && i32::try_from(past_len.saturating_add(tokens)).is_ok(),
+        "attn_forward_state dim/bounds check failed"
+    );
+
+    let (ps, pl) = proj.storage_and_layout();
+    let (cs, cl) = cos.storage_and_layout();
+    let (ss, sl) = sin.storage_and_layout();
+    let (qss, qsl) = q_scale.storage_and_layout();
+    let (kss, ksl) = k_scale.storage_and_layout();
+    let (sqss, sqsl) = sq_scale.storage_and_layout();
+    let (skss, sksl) = sk_scale.storage_and_layout();
+    let (
+        Storage::Cuda(pc),
+        Storage::Cuda(cc),
+        Storage::Cuda(sc),
+        Storage::Cuda(qsc),
+        Storage::Cuda(ksc),
+        Storage::Cuda(sqsc),
+        Storage::Cuda(sksc),
+    ) = (&*ps, &*cs, &*ss, &*qss, &*kss, &*sqss, &*skss)
+    else {
+        bail!("attn_forward_state requires CUDA tensors");
+    };
+    let dev = state.dev.clone();
+    ensure!(
+        dev.same_device(&pc.device)
+            && dev.same_device(&cc.device)
+            && dev.same_device(&sc.device)
+            && dev.same_device(&qsc.device)
+            && dev.same_device(&ksc.device)
+            && dev.same_device(&sqsc.device)
+            && dev.same_device(&sksc.device),
+        "attn_forward_state tensors on different devices"
+    );
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+
+    let total_tokens = past_len + tokens;
+    let complete_total = total_tokens / group;
+    let max_groups = limit / group;
+
+    let mut out_slice = alloc_slice(&dev, dtype, tokens * heads * dim)?;
+    let scratch_arc = get_attn_scratch(&dev)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = &mut *scratch_guard;
+    scratch.ensure(
+        &dev,
+        (tokens * heads * dim * dtype.size_in_bytes()).max(16),
+        (tokens * search_heads * search_dim).max(16),
+        (tokens * complete_total).max(16),
+        (tokens * max_groups).max(16),
+        (64 * heads).max(16),
+        (64 * heads * dim).max(16),
+    )?;
+
+    let mut slabs_guard = state.slabs.lock().unwrap_or_else(|e| e.into_inner());
+    let slabs = &mut *slabs_guard;
+    let kv_off = (attn_idx * state.layout.kv_layer_bytes) as u64;
+    let idx_off = (attn_idx * state.layout.index_layer_elems * 4) as u64;
+    let tail_off = state.layout.attn_tail_offsets[attn_idx] as u64;
+
+    {
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cp, _g1) = storage_const_ptr(cc, cl, &stream, dtype)?;
+        let (sp, _g2) = storage_const_ptr(sc, sl, &stream, dtype)?;
+        let (qsp, _g3) = storage_const_ptr(qsc, qsl, &stream, DType::F32)?;
+        let (ksp, _g4) = storage_const_ptr(ksc, ksl, &stream, DType::F32)?;
+        let (sqsp, _g5) = storage_const_ptr(sqsc, sqsl, &stream, DType::F32)?;
+        let (sksp, _g6) = storage_const_ptr(sksc, sksl, &stream, DType::F32)?;
+
+        let (qp, _gq) = scratch.q_bytes.device_ptr_mut(&stream);
+        let (sqp, _gsq) = scratch.sq_f32.device_ptr_mut(&stream);
+        let (scp, _gsc) = scratch.scores_f32.device_ptr_mut(&stream);
+        let (selp, _gsel) = scratch.sel_i32.device_ptr_mut(&stream);
+        let (lsep, _glse) = scratch.partial_lse.device_ptr_mut(&stream);
+        let (partp, _gpart) = scratch.partial_out.device_ptr_mut(&stream);
+
+        let (k_base, _gk) = slabs.k_slab.device_ptr_mut(&stream);
+        let (v_base, _gv) = slabs.v_slab.device_ptr_mut(&stream);
+        let (idx_base, _gi) = slabs.index_slab.device_ptr_mut(&stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+
+        let k_ptr = (k_base + kv_off) as *mut c_void;
+        let v_ptr = (v_base + kv_off) as *mut c_void;
+        let idx_ptr = (idx_base + idx_off) as *mut f32;
+        let tail_ptr = (act_base + tail_off) as *mut c_void;
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let raw_stream = stream_ptr(&stream);
+
+        let rc1 = unsafe {
+            match dtype {
+                DType::F32 => qwen4_attn_prep_and_slab_update_f32(
+                    pp, cp, sp, qsp, ksp, sqsp, sksp,
+                    qp as *mut c_void, sqp as *mut f32, k_ptr, v_ptr, idx_ptr, tail_ptr,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    search_heads as c_int, search_dim as c_int, rotary as c_int, group as c_int, eps as f32, raw_stream,
+                ),
+                DType::BF16 => qwen4_attn_prep_and_slab_update_bf16(
+                    pp, cp, sp, qsp, ksp, sqsp, sksp,
+                    qp as *mut c_void, sqp as *mut f32, k_ptr, v_ptr, idx_ptr, tail_ptr,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    search_heads as c_int, search_dim as c_int, rotary as c_int, group as c_int, eps as f32, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc1, "qwen4_attn_prep_and_slab_update")?;
+
+        let rc2 = unsafe {
+            match dtype {
+                DType::F32 => qwen4_attn_sparse_forward_f32(
+                    qp as *const c_void, k_ptr as *const c_void, v_ptr as *const c_void,
+                    sqp as *const f32, idx_ptr as *const f32, pp,
+                    scp as *mut f32, selp as *mut c_int, lsep as *mut f32, partp as *mut f32, op,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    search_heads as c_int, search_dim as c_int, limit as c_int, group as c_int, proj_cols as c_int,
+                    0, 0, raw_stream,
+                ),
+                DType::BF16 => qwen4_attn_sparse_forward_bf16(
+                    qp as *const c_void, k_ptr as *const c_void, v_ptr as *const c_void,
+                    sqp as *const f32, idx_ptr as *const f32, pp,
+                    scp as *mut f32, selp as *mut c_int, lsep as *mut f32, partp as *mut f32, op,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    search_heads as c_int, search_dim as c_int, limit as c_int, group as c_int, proj_cols as c_int,
+                    0, 0, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc2, "qwen4_attn_sparse_forward")?;
+    }
+
+    drop(slabs_guard);
+    drop(scratch_guard);
+    Ok(Tensor::from_storage(Storage::Cuda(CudaStorage { slice: out_slice, device: dev }), (tokens, heads * dim), BackpropOp::none(), false))
+}
+
+/// Standalone `CudaOps::sparse_attention` implementation taking `[heads, tokens, dim]` Q, `[total, kv_heads, dim]` K/V,
+/// and precomputed `[tokens, complete]` FP32 scores.
+pub fn sparse_attention_ops(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scores: &Tensor,
+    limit: usize,
+    group: usize,
+) -> Result<Tensor> {
+    let q = if q.is_contiguous() { q.clone() } else { q.contiguous()? };
+    let k = if k.is_contiguous() { k.clone() } else { k.contiguous()? };
+    let v = if v.is_contiguous() { v.clone() } else { v.contiguous()? };
+    let scores = if scores.is_contiguous() { scores.clone() } else { scores.contiguous()? };
+
+    let dtype = q.dtype();
+    ensure!(
+        matches!(dtype, DType::F32 | DType::BF16) && k.dtype() == dtype && v.dtype() == dtype && scores.dtype() == DType::F32,
+        "sparse_attention_ops dtype mismatch"
+    );
+    let (heads, tokens, dim) = q.dims3()?;
+    let (total, kv_heads, k_dim) = k.dims3()?;
+    ensure!(
+        v.dims() == [total, kv_heads, dim]
+            && k_dim == dim
+            && total >= tokens
+            && tokens > 0
+            && dim > 0
+            && dim <= 256
+            && kv_heads > 0
+            && kv_heads <= 65535
+            && group > 0
+            && heads.is_multiple_of(kv_heads)
+            && (heads / kv_heads) * 32 <= 1024
+            && limit.is_multiple_of(group),
+        "sparse_attention_ops shape mismatch"
+    );
+    let past_len = total - tokens;
+    let complete_total = total / group;
+    let max_groups = limit / group;
+    let scores_nonempty = complete_total > max_groups;
+    ensure!(
+        !scores_nonempty || scores.dims() == [tokens, complete_total],
+        "sparse_attention_ops scores shape mismatch: {:?} vs ({tokens}, {complete_total})",
+        scores.dims()
+    );
+
+    let (qs, ql) = q.storage_and_layout();
+    let (ks, kl) = k.storage_and_layout();
+    let (vs, vl) = v.storage_and_layout();
+    let (Storage::Cuda(qc), Storage::Cuda(kc), Storage::Cuda(vc)) = (&*qs, &*ks, &*vs) else {
+        bail!("sparse_attention_ops requires CUDA tensors");
+    };
+    let dev = qc.device.clone();
+    ensure!(dev.same_device(&kc.device) && dev.same_device(&vc.device), "sparse_attention_ops tensors on different devices");
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+
+    let mut out_slice = alloc_slice(&dev, dtype, heads * tokens * dim)?;
+    let scratch_arc = get_attn_scratch(&dev)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = &mut *scratch_guard;
+    scratch.ensure(
+        &dev,
+        16,
+        16,
+        (tokens * complete_total).max(16),
+        (tokens * max_groups).max(16),
+        (64 * heads).max(16),
+        (64 * heads * dim).max(16),
+    )?;
+
+    let (sc_s, sc_l) = scores.storage_and_layout();
+    {
+        let (qp, _g0) = storage_const_ptr(qc, ql, &stream, dtype)?;
+        let (kp, _g1) = storage_const_ptr(kc, kl, &stream, dtype)?;
+        let (vp, _g2) = storage_const_ptr(vc, vl, &stream, dtype)?;
+        let (scp, _gsc_opt) = if scores_nonempty {
+            let Storage::Cuda(scc) = &*sc_s else { bail!("scores must be CUDA tensor"); };
+            ensure!(dev.same_device(&scc.device), "sparse_attention_ops scores on different device");
+            let (p, g) = storage_const_ptr(scc, sc_l, &stream, DType::F32)?;
+            (p as *mut f32, Some(g))
+        } else {
+            (std::ptr::null_mut(), None)
+        };
+        let (selp, _gsel) = scratch.sel_i32.device_ptr_mut(&stream);
+        let (lsep, _glse) = scratch.partial_lse.device_ptr_mut(&stream);
+        let (partp, _gpart) = scratch.partial_out.device_ptr_mut(&stream);
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let raw_stream = stream_ptr(&stream);
+        let rc = unsafe {
+            match dtype {
+                DType::F32 => qwen4_attn_sparse_forward_f32(
+                    qp, kp, vp, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    scp, selp as *mut c_int, lsep as *mut f32, partp as *mut f32, op,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    0, 0, limit as c_int, group as c_int, 0,
+                    1, 1, raw_stream,
+                ),
+                DType::BF16 => qwen4_attn_sparse_forward_bf16(
+                    qp, kp, vp, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    scp, selp as *mut c_int, lsep as *mut f32, partp as *mut f32, op,
+                    tokens as c_int, past_len as c_int, heads as c_int, kv_heads as c_int, dim as c_int,
+                    0, 0, limit as c_int, group as c_int, 0,
+                    1, 1, raw_stream,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        check_cuda(rc, "qwen4_attn_sparse_forward_ops")?;
+    }
+    drop(scratch_guard);
+    Ok(Tensor::from_storage(Storage::Cuda(CudaStorage { slice: out_slice, device: dev }), (heads, tokens, dim), BackpropOp::none(), false))
+}
+
+/// Direct GPU deterministic Radix Top-K helper for unit-testing exact ReLU-zero tie-breaking.
+pub fn attn_indexer_topk(scores: &Tensor, past_len: usize, group: usize, max_groups: usize) -> Result<Vec<i32>> {
+    let scores = if scores.is_contiguous() { scores.clone() } else { scores.contiguous()? };
+    ensure!(scores.dtype() == DType::F32, "attn_indexer_topk expects F32");
+    let (tokens, complete_stride) = scores.dims2()?;
+    let (ss, sl) = scores.storage_and_layout();
+    let Storage::Cuda(sc) = &*ss else { bail!("attn_indexer_topk requires CUDA tensor"); };
+    let dev = sc.device.clone();
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+    let mut out = dev.alloc_zeros::<c_int>(tokens * max_groups)?;
+    {
+        let (sp, _gs) = storage_const_ptr(sc, sl, &stream, DType::F32)?;
+        let (op, _go) = out.device_ptr_mut(&stream);
+        let rc = unsafe {
+            qwen4_attn_indexer_topk_f32(
+                sp as *const f32, op as *mut c_int,
+                tokens as c_int, past_len as c_int, complete_stride as c_int, group as c_int, max_groups as c_int,
+                stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_attn_indexer_topk")?;
+    }
+    Ok(dev.clone_dtoh(&out)?)
 }
 
 // ---------------------------------------------------------------- benchmark helpers

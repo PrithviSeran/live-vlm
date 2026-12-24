@@ -48,6 +48,11 @@ pub trait Ops: Send + Sync {
     fn use_fused_gdn(&self) -> bool {
         false
     }
+
+    /// Whether `Model` / `Attention` may use `CudaState` static KV slabs + fused CUDA Sparse Attention kernels.
+    fn use_fused_attn(&self) -> bool {
+        false
+    }
 }
 
 /// Phase 1: plain Candle. Correct and portable, not fast.
@@ -70,6 +75,19 @@ impl Ops for CudaOps {
     }
 
     fn sparse_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, scores: &Tensor, limit: usize, group: usize) -> Result<Tensor> {
+        let kv_heads = k.dim(1)?;
+        if q.device().is_cuda()
+            && matches!(q.dtype(), DType::F32 | DType::BF16)
+            && scores.dtype() == DType::F32
+            && q.dim(2)? <= 256
+            && kv_heads > 0
+            && group > 0
+            && limit.is_multiple_of(group)
+            && q.dim(0)?.is_multiple_of(kv_heads)
+            && (q.dim(0)? / kv_heads) * 32 <= 1024
+        {
+            return crate::cuda::sparse_attention_ops(q, k, v, scores, limit, group);
+        }
         CandleOps.sparse_attention(q, k, v, scores, limit, group)
     }
 
@@ -85,6 +103,10 @@ impl Ops for CudaOps {
     }
 
     fn use_fused_gdn(&self) -> bool {
+        true
+    }
+
+    fn use_fused_attn(&self) -> bool {
         true
     }
 }

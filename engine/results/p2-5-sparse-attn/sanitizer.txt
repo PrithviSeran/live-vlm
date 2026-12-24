@@ -1,0 +1,48 @@
+--- memcheck (cuda_p2 7/7) ---
+========= COMPUTE-SANITIZER
+
+running 7 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+test gpu::gdn_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.37s
+
+========= ERROR SUMMARY: 0 errors
+--- synccheck (cuda_p2 7/7) ---
+========= COMPUTE-SANITIZER
+
+running 7 tests
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+test gpu::gdn_cuda_matches_candle_decode_and_prefill ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.96s
+
+========= ERROR SUMMARY: 0 errors
+--- racecheck (cuda_p2 sparse_attn_and_slab_pool_match_candle) ---
+========= COMPUTE-SANITIZER
+
+running 1 test
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 39.44s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+--- racecheck (text every_layer_matches on CUDA) ---
+========= COMPUTE-SANITIZER
+
+running 1 test
+test every_layer_matches ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 8.01s
+
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

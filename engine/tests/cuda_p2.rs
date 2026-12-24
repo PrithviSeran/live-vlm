@@ -633,6 +633,151 @@ mod gpu {
         let (pw, pr) = super::common::gap(&cur_past, &past_all);
         assert!(pr < 1e-6, "gdn split past drift: worst={pw:.2e} rel={pr:.2e}");
     }
+
+    #[test]
+    fn sparse_attn_and_slab_pool_match_candle() {
+        use engine::ops::{CandleOps, Ops};
+        use engine::session::{Pick, Session};
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+
+        // 1. Exact deterministic Radix Top-K parity including pathological ReLU-zero + -0.0 / +0.0 + NaN tie-breaking.
+        let cpu_top = |row: &[f32], k: usize| -> Vec<i32> {
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            let by = |a: &usize, b: &usize| {
+                let va = if row[*a].is_nan() { f32::NEG_INFINITY } else { row[*a] + 0.0 };
+                let vb = if row[*b].is_nan() { f32::NEG_INFINITY } else { row[*b] + 0.0 };
+                vb.total_cmp(&va).then(a.cmp(b))
+            };
+            order.sort_by(by);
+            order.truncate(k);
+            order.sort_unstable();
+            order.into_iter().map(|i| i as i32).collect()
+        };
+
+        for &(complete, max_groups) in &[(12usize, 8usize), (600, 512), (2048, 512)] {
+            // Mix positive values, hundreds of exact 0.0 and -0.0 ties, and scattered duplicates.
+            let mut row = Vec::with_capacity(complete);
+            for g in 0..complete {
+                let v = if g % 7 == 0 {
+                    ((g as f32) * 0.13).sin().abs() * 3.0 + 0.5
+                } else if g % 5 == 0 {
+                    1.25f32 // exact non-zero tie
+                } else if g % 2 == 0 {
+                    0.0f32
+                } else {
+                    -0.0f32
+                };
+                row.push(v);
+            }
+            let scores = Tensor::from_vec(row.clone(), (1, complete), &dev).unwrap();
+            let past_len = complete * 4 - 1;
+            let got = engine::cuda::attn_indexer_topk(&scores, past_len, 4, max_groups).unwrap();
+            let want = cpu_top(&row, max_groups);
+            assert_eq!(got, want, "radix topk mismatch for complete={complete}, max_groups={max_groups}");
+        }
+        // All-zeros (100% tie -> must pick 0..max_groups) and mixed finite negatives + -0.0/+0.0 + NaN.
+        let zeros = Tensor::zeros((1, 1024), DType::F32, &dev).unwrap();
+        let got_z = engine::cuda::attn_indexer_topk(&zeros, 1024 * 4 - 1, 4, 512).unwrap();
+        assert_eq!(got_z, (0..512i32).collect::<Vec<_>>());
+        let mixed_v = vec![f32::NAN, -2.5f32, -0.0, 0.0, -2.5, f32::NAN, -10.0, -0.0, 0.0, -1.0, -5.0, f32::NAN];
+        let mixed = Tensor::from_vec(mixed_v.clone(), (1, mixed_v.len()), &dev).unwrap();
+        let got_m = engine::cuda::attn_indexer_topk(&mixed, mixed_v.len() * 4 - 1, 4, 8).unwrap();
+        assert_eq!(got_m, cpu_top(&mixed_v, 8));
+
+        // 2. Standalone sparse_attention_ops vs CandleOps::sparse_attention (dense & sparse, T=1 and T>1, F32 & BF16).
+        for &(heads, kv_heads, dim, limit, group, cases) in &[
+            (4usize, 2usize, 32usize, 32usize, 4usize, &[(20usize, 1usize), (20, 5), (67, 1), (67, 19)][..]),
+            (16usize, 2usize, 256usize, 2048usize, 4usize, &[(129usize, 1usize), (129, 7), (2600, 1), (2600, 7)][..]),
+        ] {
+            for &(total, tokens) in cases {
+                let complete = total / group;
+                let q_v: Vec<f32> = (0..heads * tokens * dim).map(|i| ((i as f32) * 0.071).sin() * 0.5).collect();
+                let k_v: Vec<f32> = (0..total * kv_heads * dim).map(|i| ((i as f32) * 0.053).cos() * 0.5).collect();
+                let v_v: Vec<f32> = (0..total * kv_heads * dim).map(|i| ((i as f32) * 0.037).sin() * 0.6 + 0.1).collect();
+                // Include many exact 0.0f ReLU scores to stress tie-breaking inside attention!
+                let sc_v: Vec<f32> = (0..tokens * complete)
+                    .map(|i| if i % 3 == 0 { ((i as f32) * 0.19).sin().abs() * 2.0 } else { 0.0 })
+                    .collect();
+                let scores = Tensor::from_vec(sc_v, (tokens, complete), &dev).unwrap();
+
+                for (dtype, tol) in [(DType::F32, 1e-4_f32), (DType::BF16, 2.5e-2_f32)] {
+                    let q = Tensor::from_vec(q_v.clone(), (heads, tokens, dim), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let k = Tensor::from_vec(k_v.clone(), (total, kv_heads, dim), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let v = Tensor::from_vec(v_v.clone(), (total, kv_heads, dim), &dev).unwrap().to_dtype(dtype).unwrap();
+
+                    let want = CandleOps.sparse_attention(&q, &k, &v, &scores, limit, group).unwrap();
+                    let got = engine::cuda::sparse_attention_ops(&q, &k, &v, &scores, limit, group).unwrap();
+                    let (w, r) = super::common::gap(&got, &want);
+                    assert!(
+                        r < tol,
+                        "sparse_attention (H={heads},KV={kv_heads},D={dim},total={total},T={tokens},{dtype:?}): worst={w:.2e} rel={r:.2e}"
+                    );
+                }
+            }
+        }
+
+        // 3. Static KV slab overflow check + Free-list 8+1 snapshot pool slot conservation & pointer invariance.
+        let dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&dir).unwrap();
+        let weights = engine::weights::Weights::open(&dir, &dev, DType::F32).unwrap();
+        let model = Arc::new(engine::model::Model::load(&cfg, &weights, Arc::new(engine::ops::CudaOps)).unwrap());
+        let gold = candle_core::safetensors::load(dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        // Hard capacity bounds check: cap=32 must accept 32 tokens and cleanly error on token 33.
+        let mut small_state = model.start_with_cap(32).unwrap();
+        let emb32 = model.embed(&ids[..32]).unwrap();
+        model.read(&emb32, &ids[..32], &engine::model::text_positions(0, 32), &mut small_state, None).unwrap();
+        let emb1 = model.embed(&ids[32..33]).unwrap();
+        assert!(
+            model.read(&emb1, &ids[32..33], &engine::model::text_positions(32, 1), &mut small_state, None).is_err(),
+            "KV slab overflow must return Err"
+        );
+
+        // Free-list 8+1 pool stress: 15+ snapshots, evictions, nested rollbacks, set_base, restart -> 0 slot leaks & invariant pointer.
+        let mut sess = Session::new(model.clone(), None, cfg.image_token_id, 7).unwrap();
+        let mut ref_sess = Session::new(model, None, cfg.image_token_id, 7).unwrap();
+        let addr0 = sess.cuda_active_buf_addr().expect("CUDA session should use CudaState");
+        assert_eq!(sess.cuda_pool_free_slots(), Some(8));
+
+        sess.add_text(&ids[..40]).unwrap();
+        ref_sess.add_text(&ids[..40]).unwrap();
+        sess.set_base().unwrap();
+
+        // Take 12 snapshots (> 8 to trigger eviction + slot reuse), roll back to snap #9, take 5 more, roll back again!
+        let mut snaps = Vec::new();
+        for step in 0..12 {
+            sess.add_text(&ids[40 + step..41 + step]).unwrap();
+            snaps.push(sess.snapshot());
+            assert_eq!(sess.cuda_active_buf_addr(), Some(addr0), "active_buf ptr must never move");
+        }
+        assert_eq!(sess.cuda_pool_free_slots(), Some(0));
+        // Oldest 4 snapshots (0..4) were evicted; snap 8 is live and has 3 later snapshots (9, 10, 11).
+        assert!(sess.rollback(snaps[0]).is_err());
+        sess.rollback(snaps[8]).unwrap();
+        assert_eq!(sess.cuda_pool_free_slots(), Some(3), "truncated snapshots must return slots to free_list");
+        assert_eq!(sess.cuda_active_buf_addr(), Some(addr0));
+
+        // Take 2 more snapshots from the rolled-back branch, then restart to base -> all 8 slots freed!
+        let _ = sess.write(Pick::Best).unwrap();
+        let _s_a = sess.snapshot();
+        let _ = sess.write(Pick::Best).unwrap();
+        let _s_b = sess.snapshot();
+        assert_eq!(sess.cuda_pool_free_slots(), Some(1));
+
+        sess.restart().unwrap();
+        assert_eq!(sess.cuda_pool_free_slots(), Some(8), "restart must return all 8 slots to free_list");
+        assert_eq!(sess.cuda_active_buf_addr(), Some(addr0));
+
+        // Verify post-restart state matches untouched ref_sess bit-for-bit!
+        let (va, vb) = (sess.values().unwrap(), ref_sess.values().unwrap());
+        assert_eq!(va.len(), vb.len());
+        for (i, (x, y)) in va.iter().zip(&vb).enumerate() {
+            assert_eq!(super::common::gap(x, y).0, 0.0, "post-restart value {i} differs");
+        }
+    }
 }
 
 #[test]

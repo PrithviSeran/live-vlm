@@ -353,6 +353,8 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
     // 4. As the loop writes: through a session, with a mark before every token.
     let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
     session.add_text(&text)?;
+    // Sync before starting the decode clock so async GPU prefill work isn't billed to decode tokens.
+    l.device.synchronize()?;
     let start = Instant::now();
     for _ in 0..tokens {
         session.snapshot();
@@ -1569,6 +1571,129 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         gdn_120_us * bw_scale * 30.0 / 1000.0,
         gdn_1024_us * bw_scale * 30.0 / 1000.0,
     );
+
+    // Stage P2.5: Synthetic Qwen4 Sparse Attention (10 layers, H=16, KV=2, D=256, SH=4, SD=128, R=64, limit=2048, group=4)
+    // + 64.6 MB single-D2D snapshot latency.
+    {
+        use engine::cuda::state::{CudaSnapshotPool, CudaState, CudaStateLayout, LayerKind};
+        let (a_h, a_kv, a_d, a_sh, a_sd, a_rot, a_lim, a_grp, a_hid) = (16usize, 2usize, 256usize, 4usize, 128usize, 64usize, 2048usize, 4usize, 2048usize);
+        let a_proj_cols = a_h * 2 * a_d + 2 * a_kv * a_d + (a_sh + 1) * a_sd;
+        let a_in_w = Tensor::randn(0f32, 0.02f32, (a_proj_cols, a_hid), &dev)?.to_dtype(dt)?;
+        let a_out_w = Tensor::randn(0f32, 0.02f32, (a_h * a_d, a_hid), &dev)?.to_dtype(dt)?;
+        let a_qn = Tensor::ones((a_d,), DType::F32, &dev)?;
+        let a_kn = Tensor::ones((a_d,), DType::F32, &dev)?;
+        let a_sqn = Tensor::ones((a_sd,), DType::F32, &dev)?;
+        let a_skn = Tensor::ones((a_sd,), DType::F32, &dev)?;
+
+        // 1-layer synthetic CudaState with 10,000-token KV slab for fast setup + 8192-context sparse benchmark.
+        let layout_1 = std::sync::Arc::new(CudaStateLayout::new(
+            vec![LayerKind::Attention(0)],
+            dt,
+            10_000,
+            1, 1, 1, 1, 0,
+            a_kv, a_d, a_sd, a_rot, a_grp,
+            None,
+        )?);
+        let mut cs = CudaState::new(cuda_dev, layout_1)?;
+        let a_x1 = Tensor::randn(0f32, 0.5f32, (1, a_hid), &dev)?.to_dtype(dt)?;
+        let a_cos1 = Tensor::ones((1, a_rot), dt, &dev)?;
+        let a_sin1 = Tensor::zeros((1, a_rot), dt, &dev)?;
+
+        // Benchmark dense decode at kv=2047 (total=2048) and sparse decode at kv=8191 (total=8192, top-512 of 2048 groups).
+        let kv_2k_bytes = ((a_proj_cols * a_hid + a_h * a_d * a_hid + 2 * 2048 * a_kv * a_d) * dt.size_in_bytes()) as f64;
+        let mut bench_attn = |label: &str, kv_len: usize, bytes: f64, x_in: &Tensor, cos_in: &Tensor, sin_in: &Tensor| -> Result<f64> {
+            for _ in 0..3 {
+                cs.kv_len = kv_len;
+                let p = x_in.matmul(&a_in_w.t()?)?;
+                let y = engine::cuda::attn_forward_state(
+                    &p, cos_in, sin_in, &a_qn, &a_kn, &a_sqn, &a_skn,
+                    &mut cs, 0, a_h, a_kv, a_d, a_sh, a_sd, a_lim, a_grp, 1e-6,
+                )?;
+                let _out = y.matmul(&a_out_w)?;
+            }
+            dev.synchronize()?;
+            let mut times = Vec::with_capacity(vit_iters);
+            for _ in 0..vit_iters {
+                cs.kv_len = kv_len;
+                flusher.flush()?;
+                timer.record_start()?;
+                let p = x_in.matmul(&a_in_w.t()?)?;
+                let y = engine::cuda::attn_forward_state(
+                    &p, cos_in, sin_in, &a_qn, &a_kn, &a_sqn, &a_skn,
+                    &mut cs, 0, a_h, a_kv, a_d, a_sh, a_sd, a_lim, a_grp, 1e-6,
+                )?;
+                let _out = y.matmul(&a_out_w)?;
+                times.push(timer.record_stop_and_ms()? * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            let us = times[times.len() / 2];
+            let gb_s = bytes / (us * 1e-6) / 1e9;
+            let pct = 100.0 * gb_s / info.peak_bw_gb_s.max(1.0);
+            let h200_us = us * bw_scale;
+            println!("  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}", label, us, gb_s, pct, h200_us, "-");
+            Ok(us)
+        };
+
+        let attn_2k_us = bench_attn("attn decode full [1, kv=2048]", 2047, kv_2k_bytes, &a_x1, &a_cos1, &a_sin1)?;
+        let kv_8k_bytes = kv_2k_bytes + (2048 * a_sd * 4) as f64;
+        let attn_8k_us = bench_attn("attn decode sparse [1, kv=8192]", 8191, kv_8k_bytes, &a_x1, &a_cos1, &a_sin1)?;
+
+        let a_x120 = Tensor::randn(0f32, 0.5f32, (120, a_hid), &dev)?.to_dtype(dt)?;
+        let a_cos120 = Tensor::ones((120, a_rot), dt, &dev)?;
+        let a_sin120 = Tensor::zeros((120, a_rot), dt, &dev)?;
+        let attn_120_us = bench_attn("attn prefill [120 tok, kv=2048]", 2048, kv_2k_bytes, &a_x120, &a_cos120, &a_sin120)?;
+
+        let a_x1024 = Tensor::randn(0f32, 0.5f32, (1024, a_hid), &dev)?.to_dtype(dt)?;
+        let a_cos1024 = Tensor::ones((1024, a_rot), dt, &dev)?;
+        let a_sin1024 = Tensor::zeros((1024, a_rot), dt, &dev)?;
+        let attn_1024_us = bench_attn("attn prefill [1024 tok, kv=3072]", 2048, kv_8k_bytes, &a_x1024, &a_cos1024, &a_sin1024)?;
+
+        // Measure 64.6 MB full Qwen4 active_buf D2D snapshot copy.
+        let mut full_kinds = Vec::with_capacity(40);
+        for i in 0..30 {
+            full_kinds.push(LayerKind::Recurrent(i));
+        }
+        for i in 0..10 {
+            full_kinds.push(LayerKind::Attention(i));
+        }
+        let full_layout = std::sync::Arc::new(CudaStateLayout::new(
+            full_kinds, dt, 64, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)),
+        )?);
+        let full_cs = CudaState::new(cuda_dev, full_layout)?;
+        let mut pool = CudaSnapshotPool::new(&full_cs, 1)?;
+        let snap_bytes = (2 * full_cs.fixed_bytes()) as f64;
+        for _ in 0..3 {
+            pool.save_slot(&full_cs, 0)?;
+        }
+        dev.synchronize()?;
+        let mut snap_times = Vec::with_capacity(vit_iters);
+        for _ in 0..vit_iters {
+            flusher.flush()?;
+            timer.record_start()?;
+            pool.save_slot(&full_cs, 0)?;
+            snap_times.push(timer.record_stop_and_ms()? * 1000.0);
+        }
+        snap_times.sort_by(f64::total_cmp);
+        let snap_us = snap_times[snap_times.len() / 2];
+        let snap_gb_s = snap_bytes / (snap_us * 1e-6) / 1e9;
+        println!(
+            "  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}",
+            format!("snapshot D2D [{:.1} MB]", full_cs.fixed_bytes() as f64 / 1e6),
+            snap_us,
+            snap_gb_s,
+            100.0 * snap_gb_s / info.peak_bw_gb_s.max(1.0),
+            snap_us * bw_scale,
+            "-"
+        );
+        println!(
+            "\nAttn 10-layer H200 projection: decode kv=2k {:.2} ms, kv=8k sparse {:.2} ms, prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms | snapshot {:.2} ms",
+            attn_2k_us * bw_scale * 10.0 / 1000.0,
+            attn_8k_us * bw_scale * 10.0 / 1000.0,
+            attn_120_us * bw_scale * 10.0 / 1000.0,
+            attn_1024_us * bw_scale * 10.0 / 1000.0,
+            snap_us * bw_scale / 1000.0,
+        );
+    }
     Ok(())
 }
 

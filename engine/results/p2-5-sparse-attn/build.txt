@@ -1,0 +1,2 @@
+   Compiling engine v0.1.0 (/workspace/engine)
+    Finished `release` profile [optimized + debuginfo] target(s) in 35.71s

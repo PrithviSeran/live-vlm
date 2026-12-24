@@ -20,14 +20,14 @@ __device__ __forceinline__ float softplus_f32(float x) {
 // ---------------------------------------------------------------- Decode (T = 1)
 
 // Kernel 1 (T = 1): Causal depthwise conv1d (dilation=1) + SiLU -> mixed_f32[qkv_dim], plus new_past[keep, qkv_dim].
-// Handles keep == 0 (kernel == 1) safely when past_in / past_out are nullptr.
+// Handles keep == 0 (kernel == 1) safely when past_in / past_out are nullptr, and is safe when past_in == past_out.
 template <typename T>
 __global__ void gdn_conv1d_silu_decode_kernel(
     const T* __restrict__ proj,
-    const T* __restrict__ past_in,
+    const T* past_in,
     const T* __restrict__ conv_w,
     float* __restrict__ mixed_f32,
-    T* __restrict__ past_out,
+    T* past_out,
     int qkv_dim,
     int kernel_size
 ) {
@@ -37,17 +37,21 @@ __global__ void gdn_conv1d_silu_decode_kernel(
     const int keep = kernel_size - 1;
     const T x_cur = proj[c];
     float acc = qwen4::to_f32(x_cur) * qwen4::to_f32(conv_w[static_cast<size_t>(keep) * qkv_dim + c]);
+    T p_reg[8];
     for (int j = 0; j < keep; ++j) {
         const size_t idx = static_cast<size_t>(j) * qkv_dim + c;
         const T p = past_in[idx];
+        if (j < 8) p_reg[j] = p;
         acc = fmaf(qwen4::to_f32(p), qwen4::to_f32(conv_w[idx]), acc);
     }
     mixed_f32[c] = silu_f32(acc);
 
     if (keep > 0 && past_out != nullptr) {
         for (int r = 0; r < keep - 1; ++r) {
-            past_out[static_cast<size_t>(r) * qkv_dim + c] =
-                past_in[static_cast<size_t>(r + 1) * qkv_dim + c];
+            const T next_val = (r + 1 < 8)
+                ? p_reg[r + 1]
+                : past_in[static_cast<size_t>(r + 1) * qkv_dim + c];
+            past_out[static_cast<size_t>(r) * qkv_dim + c] = next_val;
         }
         past_out[static_cast<size_t>(keep - 1) * qkv_dim + c] = x_cur;
     }

@@ -1,0 +1,37 @@
+GPU: NVIDIA H200 (sm_90, 132 SMs, peak 4814.3 GB/s) | dtype=BF16 | iters=200 (128 MB L2 flush between calls)
+  kernel                                 us/call      GB/s    % peak  H200 proj    vs Candle
+  rmsnorm StreamMix [1, 4x2048]          12.19us      5.4      0.1%    12.23us       3.63x
+  rmsnorm StreamMix [1024, 4x2048]       32.35us   1038.2     21.6%    32.45us      16.12x
+  rmsnorm Attn Q [16, 1x256]              6.11us      2.8      0.1%     6.13us       7.35x
+  rmsnorm Prefill Q [16384, 1x256]       29.28us    573.0     11.9%    29.37us       9.31x
+  vit layernorm [3680, 1152]             23.87us    710.7     14.8%    23.94us            -
+  vit qkv_rope_split [3680, 3x16x72]     41.79us   1268.0     26.3%    41.92us            -
+  vit softmax_scale [16x3680, 3680]     303.14us   2859.2     59.4%   304.04us            -
+  vit heads_to_tokens [16, 3680, 72]     40.99us    413.7      8.6%    41.11us            -
+
+ViT 1280 (3,680 patches, 27 blocks): CUDA 47.3 ms (1.75 ms/blk) vs Candle 405.6 ms (15.02 ms/blk) -> 8.58x faster
+  moe decode fused [1, 8+1 exp]          59.49us    951.8     19.8%    59.67us            -
+  moe decode kernels only [1, 8+1]       57.44us    985.8     20.5%    57.61us            -
+  moe prefill [120 tok, 256 exp]       1576.54us   1021.6     21.2%  1581.24us            -
+  moe prefill [1024 tok, 256 exp]      10600.22us    151.9      3.2% 10631.81us            -
+
+MoE 40-layer H200 projection: decode 2.39 ms/tok (kernels 2.30 ms), prefill 120 tok 63.2 ms, prefill 1024 tok 425.3 ms
+  stream_mix decode [1, 4x2048]          18.50us    460.0      9.6%    18.55us            -
+  add_back decode [1, 4x2048]             5.92us      6.2      0.1%     5.94us            -
+  ngram fused [1, 4x2048]                21.89us     23.4      0.5%    21.95us            -
+  argmax_u32+D2H [248320]                21.34us     23.3      0.5%    21.41us            -
+
+P2.3 H200 projection: 81x StreamMix 1.50 ms + 80x add_back 0.48 ms + 1x Ngram 0.02 ms + 1x argmax 0.02 ms = 2.02 ms/tok
+  gdn decode kernels [1, 32x128x128]     19.17us    229.1      4.8%    19.23us            -
+  gdn decode full layer [1, in+out]      50.56us   1419.3     29.5%    50.71us            -
+  gdn prefill full layer [120 tok]      334.98us    228.9      4.8%   335.97us            -
+  gdn prefill full layer [1024 tok]    1864.38us     61.1      1.3%  1869.94us            -
+
+GDN 30-layer H200 projection: decode 1.52 ms/tok (kernels 0.58 ms), prefill 120 tok 10.1 ms, prefill 1024 tok 56.1 ms
+  attn decode full [1, kv=2048]          80.96us    757.7     15.7%    81.20us            -
+  attn decode sparse [1, kv=8192]       115.20us    541.6     11.2%   115.54us            -
+  attn prefill [120 tok, kv=2048]      1805.47us     34.0      0.7%  1810.85us            -
+  attn prefill [1024 tok, kv=3072]     8598.46us      7.3      0.2%  8624.09us            -
+  snapshot D2D [64.6 MB]                 36.83us   3505.5     72.8%    36.94us            -
+
+Attn 10-layer H200 projection: decode kv=2k 0.81 ms, kv=8k sparse 1.16 ms, prefill 120 tok 18.1 ms, prefill 1024 tok 86.2 ms | snapshot 0.04 ms

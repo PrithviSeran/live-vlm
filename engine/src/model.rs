@@ -73,19 +73,39 @@ enum LayerState {
 }
 
 /// Everything the model remembers. Cloning is cheap: it shares storage, see [`Rows`].
-#[derive(Clone)]
 pub struct State {
     layers: Vec<LayerState>,
     ngram_conv: Option<Tensor>,
+    #[cfg(feature = "cuda")]
+    pub(crate) cuda: Option<crate::cuda::state::CudaState>,
     /// The last two token ids, for the n-gram table.
-    last: [u32; 2],
+    pub(crate) last: [u32; 2],
     /// Tokens read so far.
     pub tokens: usize,
+}
+
+impl Clone for State {
+    fn clone(&self) -> Self {
+        Self {
+            layers: self.layers.clone(),
+            ngram_conv: self.ngram_conv.clone(),
+            #[cfg(feature = "cuda")]
+            cuda: self.cuda.as_ref().map(|c| c.try_clone().expect("CudaState::try_clone failed")),
+            last: self.last,
+            tokens: self.tokens,
+        }
+    }
 }
 
 impl State {
     /// Copies every remembered value out, to compare two states exactly in tests.
     pub fn values(&self) -> Result<Vec<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = &self.cuda {
+            let mut out = cs.values()?;
+            out.push(Tensor::new(&[self.last[0], self.last[1], self.tokens as u32], &Device::Cpu)?);
+            return Ok(out);
+        }
         let mut out = vec![];
         for l in &self.layers {
             match l {
@@ -102,6 +122,10 @@ impl State {
 
     /// Bytes held by the parts that are copied, rather than cut back, on rollback.
     pub fn fixed_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = &self.cuda {
+            return cs.fixed_bytes();
+        }
         let size = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
         self.layers
             .iter()
@@ -320,16 +344,32 @@ impl Recurrent {
         let gate = sigmoid(&z.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
         self.out.forward(&(y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?)
     }
+
+    #[cfg(feature = "cuda")]
+    fn forward_cuda(&self, x: &Tensor, cs: &mut crate::cuda::state::CudaState, rec_idx: usize) -> Result<Tensor> {
+        let t = x.dim(0)?;
+        let proj = x.matmul(&self.in_proj_all.t()?)?;
+        let gated = if t == 1 {
+            crate::cuda::gdn_decode_step_state(
+                &proj, &self.conv, &self.decay, &self.dt_bias, &self.norm,
+                cs, rec_idx, self.key_heads, self.heads, self.kd, self.vd, self.eps,
+            )?
+        } else {
+            crate::cuda::gdn_prefill_state(
+                &proj, &self.conv, &self.decay, &self.dt_bias, &self.norm,
+                cs, rec_idx, self.key_heads, self.heads, self.kd, self.vd, self.eps,
+            )?
+        };
+        self.out.forward(&gated)
+    }
 }
 
 struct Attention {
-    q: Linear,
-    k: Linear,
-    v: Linear,
+    /// Packed native `[q_dim + 2*kv_dim + search_dim_total, hidden]` weight (`q_proj`, `k_proj`, `v_proj`, `index_qk_proj`).
+    qkv_search_proj: Tensor,
     out: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
-    search: Linear,
     search_q_norm: RmsNorm,
     search_k_norm: RmsNorm,
     heads: usize,
@@ -345,14 +385,16 @@ impl Attention {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
         let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), 1, c.rms_norm_eps);
+        let q_w = w.get(&format!("{name}.q_proj.weight"))?;
+        let k_w = w.get(&format!("{name}.k_proj.weight"))?;
+        let v_w = w.get(&format!("{name}.v_proj.weight"))?;
+        let s_w = w.get(&format!("{name}.indexer.index_qk_proj.weight"))?;
+        let qkv_search_proj = Tensor::cat(&[&q_w, &k_w, &v_w, &s_w], 0)?;
         Ok(Self {
-            q: lin("q_proj")?,
-            k: lin("k_proj")?,
-            v: lin("v_proj")?,
+            qkv_search_proj,
             out: lin("o_proj")?,
             q_norm: norm("q_norm")?,
             k_norm: norm("k_norm")?,
-            search: lin("indexer.index_qk_proj")?,
             search_q_norm: norm("indexer.q_layernorm")?,
             search_k_norm: norm("indexer.k_layernorm")?,
             heads: c.num_attention_heads,
@@ -365,21 +407,59 @@ impl Attention {
         })
     }
 
+    #[cfg(feature = "cuda")]
+    fn forward_cuda(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cs: &mut crate::cuda::state::CudaState,
+        attn_idx: usize,
+    ) -> Result<Tensor> {
+        let proj = x.matmul(&self.qkv_search_proj.t()?)?;
+        let y = crate::cuda::attn_forward_state(
+            &proj,
+            cos,
+            sin,
+            self.q_norm.scale(),
+            self.k_norm.scale(),
+            self.search_q_norm.scale(),
+            self.search_k_norm.scale(),
+            cs,
+            attn_idx,
+            self.heads,
+            self.kv_heads,
+            self.dim,
+            self.search_heads,
+            self.search_dim,
+            self.limit,
+            self.group,
+            self.q_norm.eps(),
+        )?;
+        self.out.forward(&y)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self, x: &Tensor, cos: &Tensor, sin: &Tensor, keys: &mut Rows, values: &mut Rows, index: &mut Rows,
         tail: &mut Tensor, ops: &dyn Ops,
     ) -> Result<Tensor> {
         let t = x.dim(0)?;
-        let q_gate = self.q.forward(x)?.reshape((t, self.heads, 2 * self.dim))?;
+        let q_dim = self.heads * 2 * self.dim;
+        let kv_dim = self.kv_heads * self.dim;
+        let search_dim_total = (self.search_heads + 1) * self.search_dim;
+        let proj = x.matmul(&self.qkv_search_proj.t()?)?;
+        let q_gate = proj.narrow(1, 0, q_dim)?.reshape((t, self.heads, 2 * self.dim))?;
         let q = rotate(&self.q_norm.forward(&q_gate.narrow(2, 0, self.dim)?.contiguous()?)?, cos, sin)?;
         let gate = q_gate.narrow(2, self.dim, self.dim)?.flatten_from(1)?;
-        let k = self.k_norm.forward(&self.k.forward(x)?.reshape((t, self.kv_heads, self.dim))?)?;
+        let k_raw = proj.narrow(1, q_dim, kv_dim)?;
+        let v_raw = proj.narrow(1, q_dim + kv_dim, kv_dim)?;
+        let k = self.k_norm.forward(&k_raw.reshape((t, self.kv_heads, self.dim))?)?;
         keys.push(&rotate(&k, cos, sin)?.flatten_from(1)?)?;
-        values.push(&self.v.forward(x)?)?;
+        values.push(&v_raw)?;
 
         // Search: every complete group of tokens gets one key, the average of its members.
-        let search = self.search.forward(x)?;
+        let search = proj.narrow(1, q_dim + 2 * kv_dim, search_dim_total)?;
         let wide = self.search_heads * self.search_dim;
         let sq = search.narrow(1, 0, wide)?.reshape((t, self.search_heads, self.search_dim))?;
         let sq = rotate(&self.search_q_norm.forward(&sq)?, cos, sin)?.to_dtype(DType::F32)?;
@@ -607,6 +687,27 @@ impl Ngram {
         *past = new;
         Ok((gated + near.silu()?)?)
     }
+
+    #[cfg(feature = "cuda")]
+    fn forward_cuda(&self, x: &Tensor, ids: &[u32], last: [u32; 2], cs: &mut crate::cuda::state::CudaState) -> Result<Tensor> {
+        let t = ids.len();
+        let e = self.lookup(&self.rows(ids, last), t, x)?;
+        let k_raw = self.key.forward(&e)?;
+        let val = self.value.forward(&e)?;
+        crate::cuda::ngram_fused_state(
+            x,
+            &k_raw,
+            &val,
+            self.key_norm.scale(),
+            self.query_norm.scale(),
+            self.conv_norm.scale(),
+            &self.conv,
+            cs,
+            self.streams,
+            self.dilation,
+            self.key_norm.eps(),
+        )
+    }
 }
 
 enum Mixer {
@@ -678,7 +779,69 @@ impl Model {
 
     /// The state before anything has been read.
     pub fn start(&self) -> Result<State> {
+        let default_cap = if self.config.vocab_size > 10_000 { 32_768 } else { 4_096 };
+        self.start_with_cap(default_cap)
+    }
+
+    /// The state before anything has been read, with an explicit static KV slab capacity on CUDA.
+    pub fn start_with_cap(&self, cap: usize) -> Result<State> {
         let c = &self.config;
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(cuda_dev) = &self.device
+            && self.ops.use_fused_attn()
+            && self.ops.use_fused_gdn()
+            && matches!(self.dtype, DType::F32 | DType::BF16)
+            && c.linear_key_head_dim <= 128
+            && c.head_dim <= 256
+            && c.indexer_head_dim <= 256
+        {
+            use crate::cuda::state::{CudaState, CudaStateLayout, LayerKind};
+            let (mut r_i, mut a_i) = (0usize, 0usize);
+            let mut layer_kinds = Vec::with_capacity(self.layers.len());
+            for l in &self.layers {
+                match &l.mixer {
+                    Mixer::Recurrent(_) => {
+                        layer_kinds.push(LayerKind::Recurrent(r_i));
+                        r_i += 1;
+                    }
+                    Mixer::Attention(_) => {
+                        layer_kinds.push(LayerKind::Attention(a_i));
+                        a_i += 1;
+                    }
+                }
+            }
+            let rec_qkv_dim = 2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim;
+            let ngram_shape = self
+                .layers
+                .iter()
+                .any(|l| l.ngram.is_some())
+                .then_some(((c.ple_conv_kernel_size - 1) * c.ngram_size, c.hc_count * c.hidden_size));
+            let layout = Arc::new(CudaStateLayout::new(
+                layer_kinds,
+                self.dtype,
+                cap,
+                c.linear_num_value_heads,
+                c.linear_key_head_dim,
+                c.linear_value_head_dim,
+                rec_qkv_dim,
+                c.linear_conv_kernel_dim - 1,
+                c.num_key_value_heads,
+                c.head_dim,
+                c.indexer_head_dim,
+                2 * self.inv_freq.len(),
+                c.indexer_compress_ratio,
+                ngram_shape,
+            )?);
+            let cs = CudaState::new(cuda_dev, layout)?;
+            return Ok(State {
+                layers: vec![],
+                ngram_conv: None,
+                cuda: Some(cs),
+                last: [c.eos_token_id; 2],
+                tokens: 0,
+            });
+        }
+        let _ = cap;
         let zeros = |a: usize, b: usize| Tensor::zeros((a, b), self.dtype, &self.device);
         let mut layers = vec![];
         for l in &self.layers {
@@ -700,6 +863,8 @@ impl Model {
         Ok(State {
             layers,
             ngram_conv: if ngram { Some(zeros(history, c.hc_count * c.hidden_size)?) } else { None },
+            #[cfg(feature = "cuda")]
+            cuda: None,
             last: [c.eos_token_id; 2],
             tokens: 0,
         })
@@ -773,6 +938,59 @@ impl Model {
             Ok(())
         };
         let ops = self.ops.as_ref();
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = state.cuda.as_mut() {
+            cs.check_capacity(t)?;
+            let (cos, sin) = self.rotation(pos)?;
+            let mut h = x.repeat((1, self.config.hc_count))?;
+            if timed {
+                note("start", None, &h)?;
+            }
+            let (mut rec_idx, mut attn_idx) = (0usize, 0usize);
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(before) = given.filter(|_| i > 0).and_then(|g| g.get(&format!("layers.{}", i - 1))) {
+                    h = before.to_device(&self.device)?.to_dtype(self.dtype)?.reshape(h.dims())?;
+                }
+                if let Some(n) = &layer.ngram {
+                    let y = n.forward_cuda(&h, ids, state.last, cs)?;
+                    note("ple", Some(i), &y)?;
+                    h = (h + y)?;
+                }
+                let (input, back) = layer.mix_in.forward(&h)?;
+                note("attn_mix", Some(i), &input)?;
+                let (y, kind) = match &layer.mixer {
+                    Mixer::Recurrent(r) => {
+                        let y = r.forward_cuda(&input, cs, rec_idx)?;
+                        rec_idx += 1;
+                        (y, "recurrent")
+                    }
+                    Mixer::Attention(a) => {
+                        let y = a.forward_cuda(&input, &cos, &sin, cs, attn_idx)?;
+                        attn_idx += 1;
+                        (y, "attention")
+                    }
+                };
+                note(if timed { kind } else { "mixer" }, Some(i), &y)?;
+                h = add_back(&h, &y, &back.expect("layers feed back"))?;
+                if timed {
+                    note("add_back", Some(i), &h)?;
+                }
+                let (input, back) = layer.moe_in.forward(&h)?;
+                if timed {
+                    note("moe_in", Some(i), &input)?;
+                }
+                let y = layer.moe.forward(&input, ops)?;
+                note("mlp", Some(i), &y)?;
+                h = add_back(&h, &y, &back.expect("layers feed back"))?;
+                note(if timed { "add_back" } else { "layer" }, Some(i), &h)?;
+            }
+            cs.kv_len += t;
+            state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
+            state.tokens += t;
+            let out = self.last_mix.forward(&h)?.0;
+            note("final", None, &out)?;
+            return Ok(out);
+        }
         let (cos, sin) = self.rotation(pos)?;
         let mut h = x.repeat((1, self.config.hc_count))?;
         if timed {
