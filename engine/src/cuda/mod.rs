@@ -2,6 +2,7 @@
 //! `CUstream` and `CudaDevice` context via `candle_core::cuda_backend::cudarc` (`0.19`).
 
 pub mod graph;
+pub mod mtp;
 pub mod state;
 
 use anyhow::{Result, bail, ensure};
@@ -834,6 +835,414 @@ unsafe extern "C" {
         limit: c_int,
         group: c_int,
         eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_cublas_gemm(
+        handle: *mut c_void,
+        trans_w: c_int,
+        x: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        is_bf16: c_int,
+    ) -> c_int;
+
+    fn qwen4_mtp_draft_prep_1tok_f32(
+        params: *const c_void,
+        draft_toks: *const u32,
+        embed_table: *const c_void,
+        h_in: *const c_void,
+        emb_scale: *const c_void,
+        hid_scale: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        step_params_out: *mut c_void,
+        e_norm_out: *mut c_void,
+        h_norm_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        step: c_int,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_mtp_draft_prep_1tok_bf16(
+        params: *const c_void,
+        draft_toks: *const u32,
+        embed_table: *const c_void,
+        h_in: *const c_void,
+        emb_scale: *const c_void,
+        hid_scale: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        step_params_out: *mut c_void,
+        e_norm_out: *mut c_void,
+        h_norm_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        step: c_int,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_mtp_catchup_prep_1tok_f32(
+        params: *const c_void,
+        embed_table: *const c_void,
+        commit_pending_h: *const c_void,
+        emb_scale: *const c_void,
+        hid_scale: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        step_params_out: *mut c_void,
+        e_norm_out: *mut c_void,
+        h_norm_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_mtp_catchup_prep_1tok_bf16(
+        params: *const c_void,
+        embed_table: *const c_void,
+        commit_pending_h: *const c_void,
+        emb_scale: *const c_void,
+        hid_scale: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        step_params_out: *mut c_void,
+        e_norm_out: *mut c_void,
+        h_norm_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_mtp_fuse_add_f32(
+        e_proj: *const c_void,
+        h_proj: *const c_void,
+        out: *mut c_void,
+        hidden: c_int,
+        wide: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_mtp_fuse_add_bf16(
+        e_proj: *const c_void,
+        h_proj: *const c_void,
+        out: *mut c_void,
+        hidden: c_int,
+        wide: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_embed_rope_v_f32(
+        params: *const c_void,
+        embed_table: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        h_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_embed_rope_v_bf16(
+        params: *const c_void,
+        embed_table: *const c_void,
+        inv_axis: *const c_int,
+        inv_freq: *const f32,
+        h_out: *mut c_void,
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        hidden: c_int,
+        hc_count: c_int,
+        rotary: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_gdn_v_f32(
+        proj: *const c_void,
+        past_inout: *mut c_void,
+        conv_w: *const c_void,
+        decay_w: *const c_void,
+        dt_bias: *const c_void,
+        norm_w: *const c_void,
+        state_inout: *mut f32,
+        mixed_f32: *mut f32,
+        y_f32: *mut f32,
+        gated_out: *mut c_void,
+        commit_qkv: *mut c_void,
+        commit_steps: *mut f32,
+        key_heads: c_int,
+        heads: c_int,
+        kd: c_int,
+        vd: c_int,
+        kernel_size: c_int,
+        v_tokens: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_gdn_v_bf16(
+        proj: *const c_void,
+        past_inout: *mut c_void,
+        conv_w: *const c_void,
+        decay_w: *const c_void,
+        dt_bias: *const c_void,
+        norm_w: *const c_void,
+        state_inout: *mut f32,
+        mixed_f32: *mut f32,
+        y_f32: *mut f32,
+        gated_out: *mut c_void,
+        commit_qkv: *mut c_void,
+        commit_steps: *mut f32,
+        key_heads: c_int,
+        heads: c_int,
+        kd: c_int,
+        vd: c_int,
+        kernel_size: c_int,
+        v_tokens: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_attn_v_f32(
+        params: *const c_void,
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        scratch_q: *mut c_void,
+        scratch_sq: *mut f32,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        commit_sk_cs: *mut c_void,
+        out: *mut c_void,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        limit: c_int,
+        group: c_int,
+        score_stride: c_int,
+        v_tokens: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_attn_v_bf16(
+        params: *const c_void,
+        proj: *const c_void,
+        cos_in: *const c_void,
+        sin_in: *const c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        sq_scale: *const c_void,
+        sk_scale: *const c_void,
+        scratch_q: *mut c_void,
+        scratch_sq: *mut f32,
+        scratch_scores: *mut f32,
+        scratch_sel: *mut c_int,
+        scratch_lse: *mut f32,
+        scratch_part_out: *mut f32,
+        k_slab: *mut c_void,
+        v_slab: *mut c_void,
+        index_slab: *mut f32,
+        tail: *mut c_void,
+        commit_sk_cs: *mut c_void,
+        out: *mut c_void,
+        heads: c_int,
+        kv_heads: c_int,
+        dim: c_int,
+        search_heads: c_int,
+        search_dim: c_int,
+        rotary: c_int,
+        limit: c_int,
+        group: c_int,
+        score_stride: c_int,
+        v_tokens: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_silu_mul_v_f32(
+        gate_up: *const c_void,
+        out: *mut c_void,
+        inner: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_silu_mul_v_bf16(
+        gate_up: *const c_void,
+        out: *mut c_void,
+        inner: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_moe_v_f32(
+        x: *const c_void,
+        router_sg: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        shared_out: *const c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        shared_w: *mut f32,
+        unique_e: *mut u32,
+        unique_mask: *mut u32,
+        unique_slot: *mut u8,
+        num_unique: *mut c_int,
+        inter: *mut c_void,
+        part_out: *mut c_void,
+        out: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_moe_v_bf16(
+        x: *const c_void,
+        router_sg: *const c_void,
+        gate_up: *const c_void,
+        down: *const c_void,
+        shared_out: *const c_void,
+        top_idx: *mut u32,
+        top_w: *mut f32,
+        shared_w: *mut f32,
+        unique_e: *mut u32,
+        unique_mask: *mut u32,
+        unique_slot: *mut u8,
+        num_unique: *mut c_int,
+        inter: *mut c_void,
+        part_out: *mut c_void,
+        out: *mut c_void,
+        hidden: c_int,
+        inner: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_argmax_v_f32(
+        logits: *const c_void,
+        out_ids: *mut u32,
+        vocab: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_verify_argmax_v_bf16(
+        logits: *const c_void,
+        out_ids: *mut u32,
+        vocab: c_int,
+        v_tokens: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_commit_range_f32(
+        dst_active_buf: *mut u8,
+        rec_mem_offsets: *const u64,
+        rec_conv_offsets: *const u64,
+        attn_tail_offsets: *const u64,
+        ngram_conv_offset: u64,
+        last_hidden_offset: u64,
+        pending_h_offset: u64,
+        commit_gdn_steps: *const f32,
+        commit_gdn_qkv: *const c_void,
+        commit_ngram_cin: *const c_void,
+        commit_attn_sk_cs: *const c_void,
+        commit_last_hidden: *const c_void,
+        commit_pending_h: *const c_void,
+        num_rec: c_int,
+        num_attn: c_int,
+        has_ngram: c_int,
+        heads: c_int,
+        kd: c_int,
+        vd: c_int,
+        rec_conv_keep: c_int,
+        rec_qkv_dim: c_int,
+        ngram_keep: c_int,
+        wide: c_int,
+        hidden: c_int,
+        attn_group: c_int,
+        attn_tail_stride: c_int,
+        v_stride_tokens: c_int,
+        base_past_len: c_int,
+        start_step: c_int,
+        end_step: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_commit_range_bf16(
+        dst_active_buf: *mut u8,
+        rec_mem_offsets: *const u64,
+        rec_conv_offsets: *const u64,
+        attn_tail_offsets: *const u64,
+        ngram_conv_offset: u64,
+        last_hidden_offset: u64,
+        pending_h_offset: u64,
+        commit_gdn_steps: *const f32,
+        commit_gdn_qkv: *const c_void,
+        commit_ngram_cin: *const c_void,
+        commit_attn_sk_cs: *const c_void,
+        commit_last_hidden: *const c_void,
+        commit_pending_h: *const c_void,
+        num_rec: c_int,
+        num_attn: c_int,
+        has_ngram: c_int,
+        heads: c_int,
+        kd: c_int,
+        vd: c_int,
+        rec_conv_keep: c_int,
+        rec_qkv_dim: c_int,
+        ngram_keep: c_int,
+        wide: c_int,
+        hidden: c_int,
+        attn_group: c_int,
+        attn_tail_stride: c_int,
+        v_stride_tokens: c_int,
+        base_past_len: c_int,
+        start_step: c_int,
+        end_step: c_int,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -3284,6 +3693,58 @@ pub fn attn_forward_state(
     group: usize,
     eps: f64,
 ) -> Result<Tensor> {
+    attn_forward_state_inner(
+        proj, cos, sin, q_scale, k_scale, sq_scale, sk_scale,
+        state, Some(attn_idx), heads, kv_heads, dim, search_heads, search_dim, limit, group, eps,
+    )
+}
+
+/// Fused Sparse Attention forward on `CudaState`'s dedicated MTP 1-layer KV/index slab and `mtp_tail`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_forward_mtp_state(
+    proj: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    q_scale: &Tensor,
+    k_scale: &Tensor,
+    sq_scale: &Tensor,
+    sk_scale: &Tensor,
+    state: &mut state::CudaState,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    search_heads: usize,
+    search_dim: usize,
+    limit: usize,
+    group: usize,
+    eps: f64,
+) -> Result<Tensor> {
+    attn_forward_state_inner(
+        proj, cos, sin, q_scale, k_scale, sq_scale, sk_scale,
+        state, None, heads, kv_heads, dim, search_heads, search_dim, limit, group, eps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_forward_state_inner(
+    proj: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    q_scale: &Tensor,
+    k_scale: &Tensor,
+    sq_scale: &Tensor,
+    sk_scale: &Tensor,
+    state: &mut state::CudaState,
+    attn_idx: Option<usize>,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    search_heads: usize,
+    search_dim: usize,
+    limit: usize,
+    group: usize,
+    eps: f64,
+) -> Result<Tensor> {
     let proj = if proj.is_contiguous() { proj.clone() } else { proj.contiguous()? };
     let cos = if cos.is_contiguous() { cos.clone() } else { cos.contiguous()? };
     let sin = if sin.is_contiguous() { sin.clone() } else { sin.contiguous()? };
@@ -3295,8 +3756,8 @@ pub fn attn_forward_state(
     let dtype = proj.dtype();
     let (tokens, proj_cols) = proj.dims2()?;
     let rotary = cos.dim(1)?;
-    let past_len = state.kv_len;
-    state.check_capacity(tokens)?;
+    let past_len = if attn_idx.is_some() { state.kv_len } else { state.mtp_kv_len };
+    ensure!(past_len.saturating_add(tokens) <= state.layout.cap, "KV slab capacity {} exceeded (past={past_len} + {tokens})", state.layout.cap);
     let expected_proj_cols = heads * 2 * dim + 2 * kv_heads * dim + (search_heads + 1) * search_dim;
     ensure!(
         dtype == state.layout.dtype
@@ -3326,7 +3787,7 @@ pub fn attn_forward_state(
             && group > 0
             && heads.is_multiple_of(kv_heads)
             && (heads / kv_heads) * 32 <= 1024
-            && attn_idx < state.layout.num_attn
+            && attn_idx.map_or(state.layout.has_mtp, |i| i < state.layout.num_attn)
             && limit.is_multiple_of(group)
             && (heads + kv_heads + search_heads) <= 65535
             && tokens <= 65535
@@ -3387,9 +3848,10 @@ pub fn attn_forward_state(
 
     let mut slabs_guard = state.slabs.lock().unwrap_or_else(|e| e.into_inner());
     let slabs = &mut *slabs_guard;
-    let kv_off = (attn_idx * state.layout.kv_layer_bytes) as u64;
-    let idx_off = (attn_idx * state.layout.index_layer_elems * 4) as u64;
-    let tail_off = state.layout.attn_tail_offsets[attn_idx] as u64;
+    let tail_off = match attn_idx {
+        Some(i) => state.layout.attn_tail_offsets[i] as u64,
+        None => state.layout.mtp_tail_offset.ok_or_else(|| anyhow::anyhow!("missing mtp_tail_offset"))? as u64,
+    };
 
     {
         let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
@@ -3407,9 +3869,25 @@ pub fn attn_forward_state(
         let (lsep, _glse) = scratch.partial_lse.device_ptr_mut(&stream);
         let (partp, _gpart) = scratch.partial_out.device_ptr_mut(&stream);
 
-        let (k_base, _gk) = slabs.k_slab.device_ptr_mut(&stream);
-        let (v_base, _gv) = slabs.v_slab.device_ptr_mut(&stream);
-        let (idx_base, _gi) = slabs.index_slab.device_ptr_mut(&stream);
+        let (k_slice, v_slice, idx_slice, kv_off, idx_off) = match attn_idx {
+            Some(i) => (
+                &mut slabs.k_slab,
+                &mut slabs.v_slab,
+                &mut slabs.index_slab,
+                (i * state.layout.kv_layer_bytes) as u64,
+                (i * state.layout.index_layer_elems * 4) as u64,
+            ),
+            None => (
+                slabs.mtp_k_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_k_slab"))?,
+                slabs.mtp_v_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_v_slab"))?,
+                slabs.mtp_index_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_index_slab"))?,
+                0u64,
+                0u64,
+            ),
+        };
+        let (k_base, _gk) = k_slice.device_ptr_mut(&stream);
+        let (v_base, _gv) = v_slice.device_ptr_mut(&stream);
+        let (idx_base, _gi) = idx_slice.device_ptr_mut(&stream);
         let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
 
         let k_ptr = (k_base + kv_off) as *mut c_void;

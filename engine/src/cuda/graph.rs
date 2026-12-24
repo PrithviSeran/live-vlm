@@ -868,6 +868,15 @@ impl CudaDecodePlan {
                     std::mem::swap(&mut cur_h, &mut alt_h);
                 }
 
+                // If MTP is present, save the 4-stream HC residual before last_mix into active_buf.pending_h!
+                if let Some(ph_off) = state.layout.pending_h_offset {
+                    let ph_ptr = (act_base + ph_off as u64) as *mut c_void;
+                    check_cuda(
+                        unsafe { super::qwen4_cuda_memcpy_d2d_async(ph_ptr, cur_h as *const c_void, wide * dt_b, raw_stream) },
+                        "graph_save_pending_h",
+                    )?;
+                }
+
                 // Final last_mix -> writes directly into active_buf.last_hidden!
                 let last_sm = SmPtrs {
                     scale: last_mix_p.0,

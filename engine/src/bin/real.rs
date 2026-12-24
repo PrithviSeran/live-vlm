@@ -353,8 +353,17 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
     // 4. As the loop writes: through a session, with a mark before every token.
     let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
     session.add_text(&text)?;
+    // Warm up MTP/CUDA graphs before starting the decode clock (first capture is a one-time ~40ms setup).
+    if l.model.has_mtp() && l.model.mtp_k() > 0 {
+        session.set_base()?;
+        for _ in 0..8 {
+            session.write(Pick::Best)?;
+        }
+        session.restart()?;
+    }
     // Sync before starting the decode clock so async GPU prefill work isn't billed to decode tokens.
     l.device.synchronize()?;
+    let (c0, d0, a0) = session.mtp_stats();
     let start = Instant::now();
     for _ in 0..tokens {
         session.snapshot();
@@ -362,7 +371,65 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
     }
     session.logits()?;
     let looped = start.elapsed().as_secs_f64();
+    let (c1, d1, a1) = session.mtp_stats();
+    let (cycles, drafted, accepted) = (c1 - c0, d1 - d0, a1 - a0);
     println!("\nwriting as the loop does, through a session with a mark before each token: {:.1} ms a token, {:.1} tokens a second", ms(looped), tokens as f64 / looped);
+    if cycles > 0 {
+        println!(
+            "  MTP stats (prose, K={}): {cycles} cycles, {accepted}/{drafted} drafts accepted ({:.2} avg accepted/cycle, {:.2} tok/cycle)",
+            l.model.mtp_k(),
+            accepted as f64 / cycles as f64,
+            (accepted + cycles) as f64 / cycles as f64
+        );
+    }
+
+    // 5. XML tool-call decode through a session (measures MTP acceptance on structured computer-use tool calls).
+    if l.model.has_mtp() && l.model.mtp_k() > 0 {
+        let tool_prompt = fold(
+            [
+                prompt::tokens(&l.tok),
+                l.tok.scaffold(
+                    "<|im_start|>user\nClick the Settings icon at (50, 50) right now.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+                ),
+            ]
+            .concat(),
+            &l.config,
+        );
+        let mut tsess = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
+        tsess.add_text(&tool_prompt)?;
+        // Warm up graph bound to tsess's CudaState
+        tsess.set_base()?;
+        for _ in 0..8 {
+            tsess.write(Pick::Best)?;
+        }
+        tsess.restart()?;
+        l.device.synchronize()?;
+        let (c0, d0, a0) = tsess.mtp_stats();
+        let start = Instant::now();
+        let mut out_ids = Vec::with_capacity(tokens);
+        for _ in 0..tokens {
+            tsess.snapshot();
+            out_ids.push(tsess.write(Pick::Best)?);
+        }
+        l.device.synchronize()?;
+        let took = start.elapsed().as_secs_f64();
+        let (c1, d1, a1) = tsess.mtp_stats();
+        let (dc, dd, da) = (c1 - c0, d1 - d0, a1 - a0);
+        println!(
+            "writing XML tool call through a session (with per-token mark): {:.1} ms a token, {:.1} tokens a second",
+            took * 1000.0 / tokens as f64,
+            tokens as f64 / took
+        );
+        if dc > 0 {
+            println!(
+                "  MTP stats (XML tool call, K={}): {dc} cycles, {da}/{dd} drafts accepted ({:.2} avg accepted/cycle, {:.2} tok/cycle)",
+                l.model.mtp_k(),
+                da as f64 / dc as f64,
+                (da + dc) as f64 / dc as f64
+            );
+        }
+        println!("  sample: {:?}", l.tok.decode(&out_ids));
+    }
     println!("the context was {} tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.", at);
     Ok(())
 }
@@ -473,6 +540,39 @@ fn matches(l: &Loaded, inputs: &Path, gold: &Path) -> Result<()> {
     println!("{:<44} {:.1} tokens a second", "writing", (wrote.len() - 1) as f64 / start.elapsed().as_secs_f64());
     println!("{:<44} {:?}", "  the engine wrote", l.tok.decode(&got));
     println!("{:<44} {:?}", "  the official code wrote", l.tok.decode(&wrote));
+
+    // 2B. Writing through Session with native MTP speculative decoding (if present in checkpoint).
+    if l.model.has_mtp() && l.model.mtp_k() > 0 {
+        let mut msess = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
+        msess.add_text(&text)?;
+        // Warm up MTP graphs once, then restart to exact post-prompt state so timing measures steady-state decode.
+        msess.set_base()?;
+        for _ in 0..8 {
+            msess.write(Pick::Best)?;
+        }
+        msess.restart()?;
+        l.device.synchronize()?;
+        let (c0, d0, a0) = msess.mtp_stats();
+        let start = Instant::now();
+        let mut mgot = Vec::with_capacity(wrote.len());
+        for _ in 0..wrote.len() {
+            mgot.push(msess.write(Pick::Best)?);
+        }
+        l.device.synchronize()?;
+        let mtook = start.elapsed().as_secs_f64();
+        let (c1, d1, a1) = msess.mtp_stats();
+        let (dc, dd, da) = (c1 - c0, d1 - d0, a1 - a0);
+        let msame = mgot.iter().zip(&wrote).take_while(|(a, b)| a == b).count();
+        let mnote = if msame == wrote.len() { String::new() } else { format!(" (at first diff official led by {:.3})", lead[msame]) };
+        println!("{:<44} the first {msame} of {} are the same{mnote}", "writing (MTP): tokens", wrote.len());
+        println!(
+            "{:<44} {:.1} tokens a second ({dc} cycles, {da}/{dd} accepted = {:.2}/cycle)",
+            "writing (MTP)",
+            (wrote.len() - 1) as f64 / mtook,
+            if dc > 0 { da as f64 / dc as f64 } else { 0.0 }
+        );
+        println!("{:<44} {:?}", "  MTP wrote", l.tok.decode(&mgot));
+    }
 
     // 3. A screen inside text.
     let seq = ids(&inp["image_ids"])?;
@@ -1591,9 +1691,11 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             dt,
             10_000,
             a_hid,
+            4,
             1, 1, 1, 1, 0,
             a_kv, a_d, a_sd, a_rot, a_grp,
             None,
+            false,
         )?);
         let mut cs = CudaState::new(cuda_dev, layout_1)?;
         let a_x1 = Tensor::randn(0f32, 0.5f32, (1, a_hid), &dev)?.to_dtype(dt)?;
@@ -1658,7 +1760,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             full_kinds.push(LayerKind::Attention(i));
         }
         let full_layout = std::sync::Arc::new(CudaStateLayout::new(
-            full_kinds, dt, 64, a_hid, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)),
+            full_kinds, dt, 64, a_hid, 4, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)), false,
         )?);
         let full_cs = CudaState::new(cuda_dev, full_layout)?;
         let mut pool = CudaSnapshotPool::new(&full_cs, 1)?;

@@ -62,12 +62,20 @@ pub enum Piece<'a> {
 #[derive(Clone)]
 struct CudaLiveMeta {
     kv_len: usize,
+    mtp_kv_len: usize,
     state_last: [u32; 2],
     tokens: usize,
     position: u32,
     has_last: bool,
     unread: Option<u32>,
     random: u64,
+}
+
+#[cfg(feature = "cuda")]
+struct MtpWindow {
+    base_kv_len: usize,
+    queued_outputs: Vec<u32>,
+    consumed: usize,
 }
 
 pub struct Session {
@@ -81,11 +89,21 @@ pub struct Session {
     #[cfg(feature = "cuda")]
     cuda_pool: Option<crate::cuda::state::CudaSnapshotPool>,
     #[cfg(feature = "cuda")]
-    cuda_snaps: VecDeque<(SnapshotId, usize, CudaLiveMeta)>,
+    cuda_snaps: VecDeque<(SnapshotId, usize, CudaLiveMeta, Option<usize>)>,
     #[cfg(feature = "cuda")]
     cuda_base: Option<CudaLiveMeta>,
     #[cfg(feature = "cuda")]
     cuda_has_last: bool,
+    #[cfg(feature = "cuda")]
+    mtp_window: Option<MtpWindow>,
+    #[cfg(feature = "cuda")]
+    mtp_force_accept: Option<usize>,
+    #[cfg(feature = "cuda")]
+    mtp_cycles: usize,
+    #[cfg(feature = "cuda")]
+    mtp_drafted: usize,
+    #[cfg(feature = "cuda")]
+    mtp_accepted: usize,
     next_id: u64,
     keep: usize,
 }
@@ -115,16 +133,68 @@ impl Session {
             cuda_base: None,
             #[cfg(feature = "cuda")]
             cuda_has_last: false,
+            #[cfg(feature = "cuda")]
+            mtp_window: None,
+            #[cfg(feature = "cuda")]
+            mtp_force_accept: None,
+            #[cfg(feature = "cuda")]
+            mtp_cycles: 0,
+            #[cfg(feature = "cuda")]
+            mtp_drafted: 0,
+            #[cfg(feature = "cuda")]
+            mtp_accepted: 0,
             next_id: 0,
             keep,
         })
     }
 
+    /// Returns `(spec_cycles, drafted_tokens, accepted_tokens)` for MTP telemetry.
+    pub fn mtp_stats(&self) -> (usize, usize, usize) {
+        #[cfg(feature = "cuda")]
+        {
+            (self.mtp_cycles, self.mtp_drafted, self.mtp_accepted)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            (0, 0, 0)
+        }
+    }
+
+    /// Test hook: clamps MTP accepted drafts per cycle to `Some(cap)` so `accepted = 0..=K` can be tested deterministically.
+    pub fn set_mtp_force_accept(&mut self, cap: Option<usize>) {
+        #[cfg(feature = "cuda")]
+        {
+            self.mtp_force_accept = cap;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = cap;
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn logical_kv_len(&self) -> usize {
+        if let Some(win) = &self.mtp_window {
+            win.base_kv_len + win.consumed
+        } else {
+            self.live.state.cuda.as_ref().map_or(0, |c| c.kv_len)
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn logical_mtp_kv_len(&self) -> usize {
+        if let Some(win) = &self.mtp_window {
+            win.base_kv_len + win.consumed
+        } else {
+            self.live.state.cuda.as_ref().map_or(0, |c| c.mtp_kv_len)
+        }
+    }
+
     #[cfg(feature = "cuda")]
     fn capture_cuda_meta(&self) -> CudaLiveMeta {
-        let kv_len = self.live.state.cuda.as_ref().map_or(0, |c| c.kv_len);
         CudaLiveMeta {
-            kv_len,
+            kv_len: self.logical_kv_len(),
+            mtp_kv_len: self.logical_mtp_kv_len(),
             state_last: self.live.state.last,
             tokens: self.live.state.tokens,
             position: self.live.position,
@@ -138,6 +208,7 @@ impl Session {
     fn apply_cuda_meta(&mut self, meta: &CudaLiveMeta) {
         if let Some(cs) = self.live.state.cuda.as_mut() {
             cs.kv_len = meta.kv_len;
+            cs.mtp_kv_len = meta.mtp_kv_len;
         }
         self.live.state.last = meta.state_last;
         self.live.state.tokens = meta.tokens;
@@ -146,6 +217,32 @@ impl Session {
         self.live.last = None;
         self.live.unread = meta.unread;
         self.live.random = meta.random;
+    }
+
+    /// Materializes any deferred snapshots belonging to the active MTP window and, if unconsumed speculative
+    /// tokens remain, rewinds `active_buf` to the exact logical `base_kv_len + consumed` boundary.
+    #[cfg(feature = "cuda")]
+    fn flush_mtp_to_logical(&mut self) -> Result<()> {
+        let Some(win) = self.mtp_window.take() else {
+            return Ok(());
+        };
+        if let Some(pool) = self.cuda_pool.as_mut() {
+            let mut pending: Vec<(usize, usize)> = Vec::new();
+            for entry in &mut self.cuda_snaps {
+                if let Some(step) = entry.3.take() {
+                    ensure!(step <= win.consumed, "deferred snapshot step {step} > consumed {}", win.consumed);
+                    pending.push((entry.1, step));
+                }
+            }
+            if !pending.is_empty() {
+                pending.sort_by_key(|&(_, step)| step);
+                self.model.materialize_mtp_snapshots(&mut self.live.state, pool, win.base_kv_len, &pending)?;
+            }
+        }
+        if win.consumed < win.queued_outputs.len() {
+            self.model.rewind_mtp_prefix(&mut self.live.state, win.base_kv_len, win.consumed)?;
+        }
+        Ok(())
     }
 
     fn live_last_tensor(&self) -> Result<Option<Tensor>> {
@@ -223,8 +320,10 @@ impl Session {
 
     /// `add`, keeping in `trace` what every part of every layer made of these pieces.
     pub fn add_traced(&mut self, pieces: &[Piece], trace: Option<&mut Trace>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        self.flush_mtp_to_logical()?;
         let Some(laid) = self.laid(pieces)? else { return Ok(()) };
-        let h = self.model.read(&laid.x, &laid.ids, &laid.pos, &mut self.live.state, trace)?;
+        let h = self.model.read_for_session(&laid.x, &laid.ids, &laid.pos, &mut self.live.state, trace)?;
         #[cfg(feature = "cuda")]
         if let Some(cs) = self.live.state.cuda.as_mut() {
             cs.set_last_hidden(&h.narrow(0, laid.ids.len() - 1, 1)?)?;
@@ -265,10 +364,57 @@ impl Session {
         let token = match pick {
             Pick::Best => {
                 #[cfg(feature = "cuda")]
+                if let Some(win) = self.mtp_window.as_mut()
+                    && win.consumed < win.queued_outputs.len()
+                {
+                    let read_tok = self.live.unread.expect("active mtp window requires unread token");
+                    let next = win.queued_outputs[win.consumed];
+                    win.consumed += 1;
+                    self.live.state.last = [self.live.state.last[1], read_tok];
+                    self.live.state.tokens += 1;
+                    self.live.position += 1;
+                    self.cuda_has_last = true;
+                    self.live.last = None;
+                    self.live.unread = Some(next);
+                    return Ok(next);
+                }
+                #[cfg(feature = "cuda")]
+                if self.cuda_pool.is_some()
+                    && self.model.can_use_cuda_mtp()
+                    && let Some(tok) = self.live.unread
+                {
+                    self.flush_mtp_to_logical()?;
+                    let can_spec = self.live.state.cuda.as_ref().is_some_and(|cs| {
+                        cs.kv_len == cs.mtp_kv_len && cs.kv_len.saturating_add(self.model.mtp_k() + 1) <= cs.layout.cap
+                    });
+                    if can_spec {
+                        let res = self.model.spec_decode_step(tok, self.live.position, &mut self.live.state, self.mtp_force_accept)?;
+                        self.mtp_cycles += 1;
+                        self.mtp_drafted += res.draft_tokens.len();
+                        self.mtp_accepted += res.accepted;
+                        let first = res.tokens[0];
+                        self.live.state.last = [self.live.state.last[1], tok];
+                        self.live.state.tokens += 1;
+                        self.live.position += 1;
+                        self.cuda_has_last = true;
+                        self.live.last = None;
+                        self.live.unread = Some(first);
+                        if res.tokens.len() > 1 {
+                            self.mtp_window = Some(MtpWindow {
+                                base_kv_len: res.base_kv_len,
+                                queued_outputs: res.tokens,
+                                consumed: 1,
+                            });
+                        }
+                        return Ok(first);
+                    }
+                }
+                #[cfg(feature = "cuda")]
                 if self.cuda_pool.is_some()
                     && self.model.can_use_cuda_graph()
                     && let Some(tok) = self.live.unread
                 {
+                    self.flush_mtp_to_logical()?;
                     // Single-graph zero-allocation fast path: embed -> 40 layers -> last_mix -> lm_head -> argmax -> u32.
                     let next = self.model.decode_step_and_pick(tok, self.live.position, &mut self.live.state)?;
                     self.live.position += 1;
@@ -312,17 +458,26 @@ impl Session {
         let id = SnapshotId(self.next_id);
         self.next_id += 1;
         #[cfg(feature = "cuda")]
-        if let (Some(pool), Some(cs)) = (self.cuda_pool.as_mut(), self.live.state.cuda.as_ref()) {
-            let slot = if self.cuda_snaps.len() >= self.keep {
-                let (_, evicted_slot, _) = self.cuda_snaps.pop_front().expect("cuda_snaps non-empty");
-                evicted_slot
-            } else {
-                pool.alloc_slot().expect("free snapshot pool slot")
-            };
-            pool.save_slot(cs, slot).expect("CudaSnapshotPool::save_slot failed");
+        if self.cuda_pool.is_some() && self.live.state.cuda.is_some() {
             let meta = self.capture_cuda_meta();
-            self.cuda_snaps.push_back((id, slot, meta));
-            return id;
+            let deferred = self
+                .mtp_window
+                .as_ref()
+                .filter(|w| w.consumed < w.queued_outputs.len())
+                .map(|w| w.consumed);
+            if let (Some(pool), Some(cs)) = (self.cuda_pool.as_mut(), self.live.state.cuda.as_ref()) {
+                let slot = if self.cuda_snaps.len() >= self.keep {
+                    let (_, evicted_slot, _, _) = self.cuda_snaps.pop_front().expect("cuda_snaps non-empty");
+                    evicted_slot
+                } else {
+                    pool.alloc_slot().expect("free snapshot pool slot")
+                };
+                if deferred.is_none() {
+                    pool.save_slot(cs, slot).expect("CudaSnapshotPool::save_slot failed");
+                }
+                self.cuda_snaps.push_back((id, slot, meta, deferred));
+                return id;
+            }
         }
         self.snapshots.push_back((id, self.live.clone()));
         if self.snapshots.len() > self.keep {
@@ -335,13 +490,52 @@ impl Session {
     /// to is about to be overwritten.
     pub fn rollback(&mut self, id: SnapshotId) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(pool) = self.cuda_pool.as_mut() {
-            let at = self.cuda_snaps.iter().position(|(i, _, _)| *i == id).context("this snapshot is gone")?;
-            for (_, slot, _) in self.cuda_snaps.drain(at + 1..) {
-                pool.release_slot(slot);
+        if self.cuda_pool.is_some() {
+            let at = self.cuda_snaps.iter().position(|(i, _, _, _)| *i == id).context("this snapshot is gone")?;
+            {
+                let pool = self.cuda_pool.as_mut().unwrap();
+                for (_, slot, _, _) in self.cuda_snaps.drain(at + 1..) {
+                    pool.release_slot(slot);
+                }
             }
-            let (_, slot, meta) = self.cuda_snaps[at].clone();
-            if let Some(cs) = self.live.state.cuda.as_mut() {
+            let (_, slot, meta, deferred) = self.cuda_snaps[at].clone();
+            if let Some(target_step) = deferred {
+                let win = self.mtp_window.take().context("deferred snapshot missing active MTP window")?;
+                // Materialize any earlier deferred snapshots `0..at` before dropping `mtp_window`.
+                let mut earlier: Vec<(usize, usize)> = Vec::new();
+                for entry in self.cuda_snaps.iter_mut().take(at) {
+                    if let Some(step) = entry.3.take() {
+                        earlier.push((entry.1, step));
+                    }
+                }
+                if !earlier.is_empty() {
+                    earlier.sort_by_key(|&(_, step)| step);
+                    let pool = self.cuda_pool.as_mut().unwrap();
+                    self.model.materialize_mtp_snapshots(&mut self.live.state, pool, win.base_kv_len, &earlier)?;
+                }
+                // Rewind active_buf to `target_step` and persist into `slots[slot]` so `id` stays valid for reuse.
+                self.model.rewind_mtp_prefix(&mut self.live.state, win.base_kv_len, target_step)?;
+                if let (Some(pool), Some(cs)) = (self.cuda_pool.as_mut(), self.live.state.cuda.as_ref()) {
+                    pool.save_slot(cs, slot)?;
+                }
+                self.cuda_snaps[at].3 = None;
+                self.apply_cuda_meta(&meta);
+                return Ok(());
+            }
+            if let Some(win) = self.mtp_window.take() {
+                let mut earlier: Vec<(usize, usize)> = Vec::new();
+                for entry in self.cuda_snaps.iter_mut().take(at) {
+                    if let Some(step) = entry.3.take() {
+                        earlier.push((entry.1, step));
+                    }
+                }
+                if !earlier.is_empty() {
+                    earlier.sort_by_key(|&(_, step)| step);
+                    let pool = self.cuda_pool.as_mut().unwrap();
+                    self.model.materialize_mtp_snapshots(&mut self.live.state, pool, win.base_kv_len, &earlier)?;
+                }
+            }
+            if let (Some(pool), Some(cs)) = (self.cuda_pool.as_ref(), self.live.state.cuda.as_mut()) {
                 pool.restore_slot(cs, slot)?;
             }
             self.apply_cuda_meta(&meta);
@@ -371,7 +565,8 @@ impl Session {
         #[cfg(feature = "cuda")]
         if let Some(pool) = self.cuda_pool.as_mut() {
             let meta = self.cuda_base.clone().context("no starting point was set")?;
-            for (_, slot, _) in self.cuda_snaps.drain(..) {
+            self.mtp_window = None;
+            for (_, slot, _, _) in self.cuda_snaps.drain(..) {
                 pool.release_slot(slot);
             }
             if let Some(cs) = self.live.state.cuda.as_mut() {
@@ -392,6 +587,21 @@ impl Session {
 
     /// Every value the model remembers, for exact comparison in tests.
     pub fn values(&self) -> Result<Vec<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if let Some(win) = &self.mtp_window
+            && win.consumed < win.queued_outputs.len()
+            && let Some(cs) = self.live.state.cuda.as_ref()
+            && let Some(plan) = cs.mtp_plan.as_ref()
+        {
+            let (mut v, last_h) = plan.values_at_prefix(cs, win.base_kv_len, win.consumed)?;
+            v.push(Tensor::new(&[self.live.state.last[0], self.live.state.last[1], self.live.state.tokens as u32], &Device::Cpu)?);
+            if self.cuda_has_last {
+                v.push(last_h);
+            }
+            let (unread, r) = (self.live.unread.unwrap_or(u32::MAX), self.live.random);
+            v.push(Tensor::new(&[self.live.position, unread, r as u32, (r >> 32) as u32], &Device::Cpu)?);
+            return Ok(v);
+        }
         let mut v = self.live.state.values()?;
         v.extend(self.live_last_tensor()?);
         let (unread, r) = (self.live.unread.unwrap_or(u32::MAX), self.live.random);

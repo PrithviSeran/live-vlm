@@ -1,0 +1,35 @@
+loaded /workspace/qwen4 in 61 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+the prompt, 908 tokens, read in 0.68 s. That includes whatever the first use of the GPU costs.
+writing, 64 tokens one at a time: 5.1 ms a token, 196.6 tokens a second
+
+the same, each part waited for, which itself costs: 10.9 ms a token. Part by part:
+                                                                    ms  share   ms a layer
+  looking the token up                                            0.03     0%             
+  setting up: positions, and the copies the layers mix            0.04     0%             
+  the n-gram embedding                                            0.11     1%    0.107 x 1
+  mixing the copies, before the mixer                             1.46    13%   0.037 x 40
+  the recurrent mixer                                             2.06    19%   0.069 x 30
+  attention                                                       0.82     7%   0.082 x 10
+  mixing the copies, before the experts                           1.36    12%   0.034 x 40
+  the experts                                                     2.90    27%   0.072 x 40
+  adding back                                                     1.79    16%   0.022 x 80
+  the last mix                                                    0.04     0%             
+  scores for every token there is                                 0.25     2%             
+  choosing the next token                                         0.02     0%             
+
+reading, many tokens in one call:
+    tokens    ms a call     ms a token  tokens a second
+         1          4.8           4.83              207
+         4         28.0           7.00              143
+        16         37.5           2.35              426
+        64         78.4           1.23              816
+       256        161.6           0.63             1584
+      1024        584.9           0.57             1751
+
+writing as the loop does, through a session with a mark before each token: 5.3 ms a token, 187.1 tokens a second
+  MTP stats (prose, K=2): 31 cycles, 34/62 drafts accepted (1.10 avg accepted/cycle, 2.10 tok/cycle)
+writing XML tool call through a session (with per-token mark): 4.6 ms a token, 215.7 tokens a second
+  MTP stats (XML tool call, K=2): 28 cycles, 37/56 drafts accepted (1.32 avg accepted/cycle, 2.32 tok/cycle)
+  sample: "I'm unable to click the Settings icon at (50, 50) because the screen is completely black — no UI elements are visible. Could you check if the application is running or if the screen needs to be refreshed?<tool_call>\n<function=click>\n<parameter=coordinate>\n[50"
+the context was 3920 tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.

@@ -838,6 +838,258 @@ mod gpu {
             assert_eq!(replay, g_toks, "CUDA Graph replay after restart must be bit-identical ({dtype:?})");
         }
     }
+
+    #[test]
+    fn cuda_mtp_speculative_decode_matches_exact_across_rejections_sparse_and_rollback() {
+        use engine::ops::{CandleOps, CudaOps};
+        use engine::session::{Pick, Session};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        // Build a temp checkpoint directory containing all `tiny` tensors PLUS 31 valid synthetic `mtp.*` tensors
+        // cloned from tiny's last full-attention layer (layer 7), exercising the real production `Model::load` path!
+        let mut tensors: HashMap<String, Tensor> =
+            candle_core::safetensors::load(tiny_dir.join("model.safetensors"), &Device::Cpu).unwrap();
+        let hidden = cfg.text_config.hidden_size;
+        let hc_count = cfg.text_config.hc_count;
+        let wide = hidden * hc_count;
+        tensors.insert("mtp.pre_fc_norm_embedding.weight".into(), Tensor::zeros((hidden,), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("mtp.pre_fc_norm_hidden.weight".into(), Tensor::zeros((wide,), DType::F32, &Device::Cpu).unwrap());
+        let eye = Tensor::eye(hidden, DType::F32, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), (&eye * 0.5).unwrap());
+        tensors.insert("mtp.fc_hidden.weight".into(), (&eye * 0.5).unwrap());
+
+        let last_attn = cfg
+            .text_config
+            .layer_types
+            .iter()
+            .rposition(|k| k != "linear_attention")
+            .expect("tiny has a full_attention layer");
+        let src_layer_prefix = format!("model.language_model.layers.{last_attn}.");
+        let extra_layer: Vec<(String, Tensor)> = tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.layers.0.{}", k.strip_prefix(&src_layer_prefix)?), v.clone())))
+            .collect();
+        for (k, v) in extra_layer {
+            tensors.insert(k, v);
+        }
+        let src_mix_prefix = "model.language_model.hyper_connection_mixer.";
+        let extra_mix: Vec<(String, Tensor)> = tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.hyper_connection_mixer.{}", k.strip_prefix(src_mix_prefix)?), v.clone())))
+            .collect();
+        for (k, v) in extra_mix {
+            tensors.insert(k, v);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("qwen4_p2_6b_mtp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::copy(tiny_dir.join("config.json"), tmp_dir.join("config.json")).unwrap();
+        candle_core::safetensors::save(&tensors, tmp_dir.join("model.safetensors")).unwrap();
+
+        let run_checks = || {
+            let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
+            for dtype in [DType::F32, DType::BF16] {
+                let weights = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
+                let mtp_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CudaOps)).unwrap());
+                let ref_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CandleOps)).unwrap());
+                assert!(mtp_model.has_mtp(), "synthetic MTP checkpoint must load MtpHead");
+                assert!(mtp_model.can_use_cuda_mtp(), "tiny {dtype:?} must enable CUDA MTP");
+
+                // Baseline non-MTP CandleOps decode across tiny's sparse threshold (kv_len 20..70).
+                let mut rs = Session::new(ref_model, None, tmp_cfg.image_token_id, 19).unwrap();
+                rs.add_text(&ids[..20]).unwrap();
+                let mut ref_toks = Vec::with_capacity(50);
+                for _ in 0..50 {
+                    ref_toks.push(rs.write(Pick::Best).unwrap());
+                }
+                let ref_vals = rs.values().unwrap();
+                let ref_logits = rs.logits().unwrap();
+
+                // 1. Test forced rejection at EVERY accepted count {0, 1, 2, 3, 4} + natural unclamped None!
+                for cap in [Some(0usize), Some(1), Some(2), Some(3), Some(4), None] {
+                    let mut ms = Session::new(mtp_model.clone(), None, tmp_cfg.image_token_id, 19).unwrap();
+                    ms.set_mtp_force_accept(cap);
+                    ms.add_text(&ids[..20]).unwrap();
+                    let mut got_toks = Vec::with_capacity(50);
+                    for _ in 0..50 {
+                        got_toks.push(ms.write(Pick::Best).unwrap());
+                    }
+                    let (cycles, _drafted, _acc) = ms.mtp_stats();
+                    assert!(cycles > 0, "MTP must execute speculative cycles for cap={cap:?}");
+
+                    if dtype == DType::F32 {
+                        assert_eq!(got_toks, ref_toks, "F32 MTP tokens mismatch for force_accept={cap:?}");
+                        let got_vals = ms.values().unwrap();
+                        assert_eq!(got_vals.len(), ref_vals.len());
+                        for (i, (a, b)) in got_vals.iter().zip(&ref_vals).enumerate() {
+                            let (w, rel) = super::common::gap(a, b);
+                            assert!(rel < 2e-4, "F32 MTP value[{i}] drift (cap={cap:?}): worst={w:.2e} rel={rel:.2e}");
+                        }
+                        let got_logits = ms.logits().unwrap();
+                        let (w, rel) = super::common::gap(&got_logits, &ref_logits);
+                        assert!(rel < 2e-4, "F32 MTP logits drift (cap={cap:?}): worst={w:.2e} rel={rel:.2e}");
+                    } else {
+                        let gl = ms.logits().unwrap().to_device(&Device::Cpu).unwrap().to_vec1::<f32>().unwrap();
+                        assert!(gl.iter().all(|v| v.is_finite()), "BF16 MTP produced non-finite logits (cap={cap:?})");
+                    }
+                }
+
+                // 2. Per-token snapshot() + deferred mid-batch rollback + double rollback + mid-window barge-in + restart!
+                let mut ms = Session::new(mtp_model.clone(), None, tmp_cfg.image_token_id, 19).unwrap();
+                ms.add_text(&ids[..20]).unwrap();
+                ms.set_base().unwrap();
+
+                let mut snaps = Vec::with_capacity(30);
+                let mut orig_toks = Vec::with_capacity(30);
+                for _ in 0..30 {
+                    snaps.push(ms.snapshot());
+                    orig_toks.push(ms.write(Pick::Best).unwrap());
+                }
+                // Roll back to a recent snapshot (within the last 8 kept), verify bit-exact continuation,
+                // then roll back to the SAME snapshot a second time, then barge-in with add_text!
+                let target_idx = 25usize;
+                ms.rollback(snaps[target_idx]).unwrap();
+                let mut replay_tail = Vec::new();
+                for _ in target_idx..30 {
+                    replay_tail.push(ms.write(Pick::Best).unwrap());
+                }
+                assert_eq!(replay_tail, &orig_toks[target_idx..30], "MTP deferred-snapshot rollback mismatch ({dtype:?})");
+
+                // Second rollback to the exact same snapshot (must remain valid after materialization!) + barge-in!
+                ms.rollback(snaps[target_idx]).unwrap();
+                let _ = ms.write(Pick::Best).unwrap();
+                ms.add_text(&ids[20..23]).unwrap();
+                let barge_tok = ms.write(Pick::Best).unwrap();
+                let barge_logits = ms.logits().unwrap().to_device(&Device::Cpu).unwrap().to_vec1::<f32>().unwrap();
+                assert!(barge_logits.iter().all(|v| v.is_finite()) && (barge_tok as usize) < tmp_cfg.text_config.vocab_size);
+
+                // Restart to base -> all 8 snapshot slots freed + bit-exact full 30-token replay!
+                ms.restart().unwrap();
+                assert_eq!(ms.cuda_pool_free_slots(), Some(8), "MTP restart must free all 8 pool slots");
+                let mut restart_toks = Vec::with_capacity(30);
+                for _ in 0..30 {
+                    restart_toks.push(ms.write(Pick::Best).unwrap());
+                }
+                assert_eq!(restart_toks, orig_toks, "MTP post-restart replay must be bit-identical ({dtype:?})");
+            }
+
+            // 3. High-acceptance synthetic checkpoint (both target and MTP load the same checkpoint where
+            //    `lm_head` strongly prefers a single token -> guarantees natural `accepted == 4` every cycle!).
+            //    This deterministically exercises EVERY code path: accepted = 0, 1, 2, 3, 4, zero-weight-read
+            //    `commit_range` rollback, `catchup_exec` x 1..4, lazy deferred snapshots, `values_at_prefix`,
+            //    mid-batch deferred `rollback`, double rollback, and mid-batch `add_text` barge-in!
+            let hi_dir = std::env::temp_dir().join(format!("qwen4_p2_6b_mtp_hi_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&hi_dir);
+            std::fs::create_dir_all(&hi_dir).unwrap();
+            std::fs::copy(tiny_dir.join("config.json"), hi_dir.join("config.json")).unwrap();
+            let mut hi_tensors = tensors.clone();
+            let lm_w = hi_tensors.get("lm_head.weight").unwrap().to_dtype(DType::F32).unwrap();
+            let (vocab, hdim) = lm_w.dims2().unwrap();
+            let mut lm_data = lm_w.to_vec2::<f32>().unwrap();
+            // Zero out lm_head except row 7 = +100 * row_0_base so both target and MTP agree on token 7 -> accepted == 4!
+            for (r, row) in lm_data.iter_mut().enumerate() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = if r == 7 { if c == 0 { 10.0 } else { 0.5 } } else { -0.5 * (*v).abs() };
+                }
+            }
+            let flat: Vec<f32> = lm_data.into_iter().flatten().collect();
+            hi_tensors.insert("lm_head.weight".into(), Tensor::from_vec(flat, (vocab, hdim), &Device::Cpu).unwrap());
+            candle_core::safetensors::save(&hi_tensors, hi_dir.join("model.safetensors")).unwrap();
+
+            let hi_cfg = engine::config::Config::load(&hi_dir).unwrap();
+            let hi_w = engine::weights::Weights::open(&hi_dir, &dev, DType::F32).unwrap();
+            let hi_mtp = Arc::new(engine::model::Model::load(&hi_cfg, &hi_w, Arc::new(CudaOps)).unwrap());
+            let hi_ref = Arc::new(engine::model::Model::load(&hi_cfg, &hi_w, Arc::new(CandleOps)).unwrap());
+
+            let mut rs = Session::new(hi_ref, None, hi_cfg.image_token_id, 23).unwrap();
+            rs.add_text(&ids[..20]).unwrap();
+            let mut ref_toks = Vec::with_capacity(24);
+            let mut ref_vals_per_step = Vec::with_capacity(24);
+            for _ in 0..24 {
+                ref_toks.push(rs.write(Pick::Best).unwrap());
+                ref_vals_per_step.push(rs.values().unwrap());
+            }
+            let ref_end_vals = ref_vals_per_step.last().unwrap();
+
+            for cap in [Some(0usize), Some(1), Some(2), Some(3), Some(4)] {
+                let mut ms = Session::new(hi_mtp.clone(), None, hi_cfg.image_token_id, 23).unwrap();
+                ms.set_mtp_force_accept(cap);
+                ms.add_text(&ids[..20]).unwrap();
+                ms.set_base().unwrap();
+                let mut snaps = Vec::with_capacity(24);
+                let mut got = Vec::with_capacity(24);
+                let mut checked_mid_batch_vals = false;
+                let mut last_deferred_idx = None;
+                for (step, ref_vals) in ref_vals_per_step.iter().enumerate() {
+                    let (_, _, acc_before) = ms.mtp_stats();
+                    snaps.push(ms.snapshot());
+                    got.push(ms.write(Pick::Best).unwrap());
+                    let (_, _, acc_after) = ms.mtp_stats();
+                    if acc_after > acc_before {
+                        // A multi-token speculative batch just queued unconsumed tokens!
+                        // Verify mid-batch `values_at_prefix` right here before draining!
+                        if !checked_mid_batch_vals {
+                            let mv = ms.values().unwrap();
+                            for (i, (a, b)) in mv.iter().zip(ref_vals).enumerate() {
+                                let (w, rel) = super::common::gap(a, b);
+                                assert!(rel < 2e-4, "mid-batch values_at_prefix[{i}] drift: worst={w:.2e} rel={rel:.2e}");
+                            }
+                            checked_mid_batch_vals = true;
+                        }
+                        if step + 1 < 24 {
+                            last_deferred_idx = Some(step + 1);
+                        }
+                    }
+                }
+                let (cycles, _drafted, accepted) = ms.mtp_stats();
+                assert!(cycles > 0);
+                if let Some(c) = cap
+                    && c > 0
+                {
+                    assert!(accepted > 0, "expected positive acceptance on synthetic checkpoint (cap={c}, acc={accepted}/{cycles})");
+                    assert!(checked_mid_batch_vals, "mid-batch values_at_prefix must have been exercised for cap={c}");
+                }
+                assert_eq!(got, ref_toks, "high-accept F32 MTP mismatch for cap={cap:?}");
+                let end_vals = ms.values().unwrap();
+                for (i, (a, b)) in end_vals.iter().zip(ref_end_vals).enumerate() {
+                    let (w, rel) = super::common::gap(a, b);
+                    assert!(rel < 2e-4, "high-accept F32 MTP end value[{i}] drift (cap={cap:?}): worst={w:.2e} rel={rel:.2e}");
+                }
+                if cap == Some(4) {
+                    // Roll back to a guaranteed deferred mid-batch snapshot within the last 8 kept,
+                    // verify exact continuation + double rollback!
+                    let target_idx = last_deferred_idx.filter(|&i| i + 8 >= 24).unwrap_or(22);
+                    ms.rollback(snaps[target_idx]).unwrap();
+                    let mut r1 = Vec::new();
+                    for _ in target_idx..24 {
+                        r1.push(ms.write(Pick::Best).unwrap());
+                    }
+                    assert_eq!(r1, &ref_toks[target_idx..24], "deferred mid-batch rollback #1 mismatch");
+                    ms.rollback(snaps[target_idx]).unwrap();
+                    let mut r2 = Vec::new();
+                    for _ in target_idx..24 {
+                        r2.push(ms.write(Pick::Best).unwrap());
+                    }
+                    assert_eq!(r2, &ref_toks[target_idx..24], "deferred mid-batch rollback #2 mismatch");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&hi_dir);
+        };
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_checks));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 #[test]

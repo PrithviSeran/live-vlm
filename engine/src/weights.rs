@@ -51,6 +51,11 @@ impl Weights {
         Ok(self.raw(name, &self.device)?.to_dtype(self.dtype)?)
     }
 
+    /// Whether a tensor with `name` exists in the checkpoint.
+    pub fn has(&self, name: &str) -> bool {
+        self.files.get(name).is_ok()
+    }
+
     /// A tensor exactly as stored.
     pub fn raw(&self, name: &str, device: &Device) -> Result<Tensor> {
         self.files.load(name, device).with_context(|| format!("loading {name}"))

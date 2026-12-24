@@ -346,6 +346,7 @@ impl Recurrent {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn forward_cuda(&self, x: &Tensor, cs: &mut crate::cuda::state::CudaState, rec_idx: usize) -> Result<Tensor> {
         let t = x.dim(0)?;
         let proj = x.matmul(&self.in_proj_all.t()?)?;
@@ -408,6 +409,7 @@ impl Attention {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn forward_cuda(
         &self,
         x: &Tensor,
@@ -690,7 +692,12 @@ impl Ngram {
 
     #[cfg(feature = "cuda")]
     fn gather_1tok_bytes(&self, id: u32, last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
-        let rows = self.rows(&[id], last);
+        self.gather_batch_bytes(&[id], last, target_dtype, dst)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gather_batch_bytes(&self, ids: &[u32], last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
+        let rows = self.rows(ids, last);
         let row_bytes = self.width * target_dtype.size_in_bytes();
         dst.clear();
         dst.reserve(rows.len() * row_bytes);
@@ -741,6 +748,7 @@ impl Ngram {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn forward_cuda(&self, x: &Tensor, ids: &[u32], last: [u32; 2], cs: &mut crate::cuda::state::CudaState) -> Result<Tensor> {
         let t = ids.len();
         let e = self.lookup(&self.rows(ids, last), t, x)?;
@@ -775,6 +783,103 @@ struct Layer {
     moe: Moe,
 }
 
+/// Native Qwen4 Multi-Token Prediction (MTP) 1-layer draft head (`mtp.*` in shards 31..33).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct MtpHead {
+    pre_fc_norm_embedding: RmsNorm,
+    pre_fc_norm_hidden: RmsNorm,
+    fc_embedding: Linear,
+    fc_hidden: Linear,
+    mix_in: StreamMix,
+    attn: Attention,
+    moe_in: StreamMix,
+    moe: Moe,
+    last_mix: StreamMix,
+    hc_count: usize,
+    hidden: usize,
+    eps: f64,
+}
+
+impl MtpHead {
+    fn load(w: &Weights, c: &TextConfig) -> Result<Option<Self>> {
+        if !w.has("mtp.fc_embedding.weight") {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            pre_fc_norm_embedding: RmsNorm::load(w, "mtp.pre_fc_norm_embedding", 1, c.rms_norm_eps)?,
+            pre_fc_norm_hidden: RmsNorm::load(w, "mtp.pre_fc_norm_hidden", 1, c.rms_norm_eps)?,
+            fc_embedding: Linear::load(w, "mtp.fc_embedding", false)?,
+            fc_hidden: Linear::load(w, "mtp.fc_hidden", false)?,
+            mix_in: StreamMix::load(w, "mtp.layers.0.attn_hyper_connection", c, true)?,
+            attn: Attention::load(w, "mtp.layers.0.self_attn", c)?,
+            moe_in: StreamMix::load(w, "mtp.layers.0.mlp_hyper_connection", c, true)?,
+            moe: Moe::load(w, "mtp.layers.0.mlp", c)?,
+            last_mix: StreamMix::load(w, "mtp.hyper_connection_mixer", c, false)?,
+            hc_count: c.hc_count,
+            hidden: c.hidden_size,
+            eps: c.rms_norm_eps,
+        }))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn fuse_input(&self, x: &Tensor, h_hc: &Tensor) -> Result<Tensor> {
+        let t = x.dim(0)?;
+        let e = self.fc_embedding.forward(&self.pre_fc_norm_embedding.forward(x)?)?;
+        let h_norm = self.pre_fc_norm_hidden.forward(h_hc)?;
+        let h_proj = self
+            .fc_hidden
+            .forward(&h_norm.reshape((t * self.hc_count, self.hidden))?)?
+            .reshape((t, self.hc_count, self.hidden))?;
+        Ok(h_proj.broadcast_add(&e.unsqueeze(1)?)?.reshape((t, self.hc_count * self.hidden))?)
+    }
+
+    /// Populates MTP's dedicated 1-layer KV/index slab + `mtp_tail` on CUDA for `T >= 1` tokens.
+    /// Returns `(mtp_hc_out [T, hc*hidden], mtp_last [T, hidden])` when `with_last` is true.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cuda(
+        &self,
+        x: &Tensor,
+        h_hc: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cs: &mut crate::cuda::state::CudaState,
+        ops: &dyn Ops,
+        with_last: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let t = x.dim(0)?;
+        let mut h = self.fuse_input(x, h_hc)?;
+        let (input, back) = self.mix_in.forward(&h)?;
+        let proj = input.matmul(&self.attn.qkv_search_proj.t()?)?;
+        let y = crate::cuda::attn_forward_mtp_state(
+            &proj,
+            cos,
+            sin,
+            self.attn.q_norm.scale(),
+            self.attn.k_norm.scale(),
+            self.attn.search_q_norm.scale(),
+            self.attn.search_k_norm.scale(),
+            cs,
+            self.attn.heads,
+            self.attn.kv_heads,
+            self.attn.dim,
+            self.attn.search_heads,
+            self.attn.search_dim,
+            self.attn.limit,
+            self.attn.group,
+            self.attn.q_norm.eps(),
+        )?;
+        let y = self.attn.out.forward(&y)?;
+        h = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
+        let (input, back) = self.moe_in.forward(&h)?;
+        let y = self.moe.forward(&input, ops)?;
+        h = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
+        cs.mtp_kv_len += t;
+        let last = if with_last { Some(self.last_mix.forward(&h)?.0) } else { None };
+        Ok((h, last))
+    }
+}
+
 // ---------------------------------------------------------------- model
 
 pub struct Model {
@@ -783,6 +888,7 @@ pub struct Model {
     layers: Vec<Layer>,
     last_mix: StreamMix,
     head: Linear,
+    mtp: Option<MtpHead>,
     ops: Arc<dyn Ops>,
     device: Device,
     dtype: DType,
@@ -816,17 +922,35 @@ impl Model {
                 (axis, 1.0 / base.powf((2 * i) as f32 / rotary as f32))
             })
             .collect();
+        let mtp = MtpHead::load(w, c)?;
         Ok(Self {
             embed: w.get(&format!("{root}.embed_tokens.weight"))?,
             layers,
             last_mix: StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?,
             head: Linear::load(w, "lm_head", false)?,
+            mtp,
             ops,
             device: w.device.clone(),
             dtype: w.dtype,
             inv_freq,
             config: c.clone(),
         })
+    }
+
+    /// Whether this checkpoint includes the native Qwen4 MTP draft head.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Configured MTP speculative draft depth `K` (`ENGINE_MTP_K`, default 3 when MTP weights are present, 0 disables).
+    pub fn mtp_k(&self) -> usize {
+        if self.mtp.is_none() {
+            return 0;
+        }
+        match std::env::var("ENGINE_MTP_K") {
+            Ok(v) => v.trim().parse::<usize>().unwrap_or(3).min(7),
+            Err(_) => 3,
+        }
     }
 
     /// The state before anything has been read.
@@ -873,6 +997,7 @@ impl Model {
                 self.dtype,
                 cap,
                 c.hidden_size,
+                c.hc_count,
                 c.linear_num_value_heads,
                 c.linear_key_head_dim,
                 c.linear_value_head_dim,
@@ -884,6 +1009,7 @@ impl Model {
                 2 * self.inv_freq.len(),
                 c.indexer_compress_ratio,
                 ngram_shape,
+                self.mtp.is_some(),
             )?);
             let cs = CudaState::new(cuda_dev, layout)?;
             return Ok(State {
@@ -949,20 +1075,29 @@ impl Model {
     /// Reads more input into `state` and returns the final hidden values, `[tokens, hidden]`. `x` is the input
     /// embeddings; `ids` are the matching token ids (the placeholder id for image tokens).
     pub fn read(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, trace: Option<&mut Trace>) -> Result<Tensor> {
-        self.run(x, ids, pos, state, trace, None, None)
+        self.run(x, ids, pos, state, trace, None, None, false)
+    }
+
+    /// Like `read`, additionally keeping the native MTP 1-layer KV cache and `pending_h` in sync when MTP is active.
+    pub(crate) fn read_for_session(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, trace: Option<&mut Trace>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        let sync_mtp = self.mtp.is_some() && self.mtp_k() > 0;
+        #[cfg(not(feature = "cuda"))]
+        let sync_mtp = false;
+        self.run(x, ids, pos, state, trace, None, None, sync_mtp)
     }
 
     /// `read`, with every layer after the first given `given["layers.N"]` in place of what the layer before it made.
     /// Given the official code's own values there, each layer is tried by itself, and a difference in one layer does
     /// not travel into the next.
     pub fn read_alone(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, given: &Trace, trace: &mut Trace) -> Result<Tensor> {
-        self.run(x, ids, pos, state, Some(trace), Some(given), None)
+        self.run(x, ids, pos, state, Some(trace), Some(given), None, false)
     }
 
     /// `read`, adding to `spent` the seconds each kind of part took. A GPU is handed work and carries on; only reading
     /// a value back waits for it. So one value is read back after every part, which costs a little each time.
     pub fn read_timed(&self, x: &Tensor, ids: &[u32], pos: &Positions, state: &mut State, spent: &mut BTreeMap<&'static str, f64>) -> Result<Tensor> {
-        self.run(x, ids, pos, state, None, None, Some(spent))
+        self.run(x, ids, pos, state, None, None, Some(spent), false)
     }
 
     #[cfg(feature = "cuda")]
@@ -1001,10 +1136,47 @@ impl Model {
     }
 
     #[cfg(feature = "cuda")]
-    fn ensure_decode_plan(&self, cs: &mut crate::cuda::state::CudaState) -> Result<()> {
-        if cs.decode_plan.as_ref().is_some_and(|p| p.matches_state(cs)) {
-            return Ok(());
+    pub fn can_use_cuda_mtp(&self) -> bool {
+        let k = self.mtp_k();
+        if k == 0 || !self.can_use_cuda_graph() {
+            return false;
         }
+        let Some(mtp) = &self.mtp else { return false; };
+        let v_tokens = k + 1;
+        let ngram_keep = (self.config.ple_conv_kernel_size.saturating_sub(1)) * self.config.ngram_size;
+        let a = &mtp.attn;
+        let max_inner = self
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.experts.down.dim(2).ok())
+            .chain(mtp.moe.experts.down.dim(2).ok())
+            .fold(0usize, usize::max);
+        let max_topk = self
+            .layers
+            .iter()
+            .map(|l| l.moe.top_k)
+            .fold(mtp.moe.top_k, usize::max);
+        !mtp.fc_embedding.has_bias()
+            && !mtp.fc_hidden.has_bias()
+            && !a.out.has_bias()
+            && a.dim <= 256
+            && a.search_dim <= 256
+            && a.group > 0
+            && a.limit >= a.group
+            && a.limit.is_multiple_of(a.group)
+            && a.kv_heads > 0
+            && a.heads.is_multiple_of(a.kv_heads)
+            && a.heads / a.kv_heads <= 32
+            && !mtp.moe.router_and_sg.has_bias()
+            && mtp.moe.shared_matches_moe
+            && max_topk <= 32
+            && self.config.linear_conv_kernel_dim.saturating_sub(1) <= 8
+            && ngram_keep <= 16
+            && v_tokens * self.config.hidden_size.max(max_inner) * self.dtype.size_in_bytes() <= 48 * 1024
+    }
+
+    #[cfg(feature = "cuda")]
+    fn build_decode_plan_spec(&self) -> Result<crate::cuda::graph::DecodePlanSpec> {
         use crate::cuda::graph::*;
         let sm = |s: &StreamMix| StreamMixSpec {
             norm_scale: s.norm.scale().clone(),
@@ -1078,7 +1250,7 @@ impl Model {
                 moe,
             });
         }
-        let spec = DecodePlanSpec {
+        Ok(DecodePlanSpec {
             dtype: self.dtype,
             hidden: self.config.hidden_size,
             hc_count: self.config.hc_count,
@@ -1089,10 +1261,152 @@ impl Model {
             layers,
             last_mix: sm(&self.last_mix),
             lm_head_w: self.head.weight().clone(),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn build_mtp_plan_spec(&self) -> Result<crate::cuda::mtp::MtpPlanSpec> {
+        use crate::cuda::graph::{AttentionSpec, MoeSpec, StreamMixSpec};
+        use crate::cuda::mtp::MtpPlanSpec;
+        let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("Model has no MTP head"))?;
+        let sm = |s: &StreamMix| StreamMixSpec {
+            norm_scale: s.norm.scale().clone(),
+            down_and_back: s.down_and_back.clone(),
+            up: s.up.clone(),
+            lowrank: s.lowrank,
+            has_back: s.has_back,
+            streams: s.streams,
+            eps: s.norm.eps(),
         };
-        let plan = CudaDecodePlan::build(&spec, cs)?;
+        let a = &mtp.attn;
+        Ok(MtpPlanSpec {
+            pre_fc_norm_emb_scale: mtp.pre_fc_norm_embedding.scale().clone(),
+            pre_fc_norm_hid_scale: mtp.pre_fc_norm_hidden.scale().clone(),
+            fc_embedding_w: mtp.fc_embedding.weight().clone(),
+            fc_hidden_w: mtp.fc_hidden.weight().clone(),
+            mix_in: sm(&mtp.mix_in),
+            attn: AttentionSpec {
+                qkv_search_proj: a.qkv_search_proj.clone(),
+                out_w: a.out.weight().clone(),
+                q_scale: a.q_norm.scale().clone(),
+                k_scale: a.k_norm.scale().clone(),
+                sq_scale: a.search_q_norm.scale().clone(),
+                sk_scale: a.search_k_norm.scale().clone(),
+                heads: a.heads,
+                kv_heads: a.kv_heads,
+                dim: a.dim,
+                search_heads: a.search_heads,
+                search_dim: a.search_dim,
+                limit: a.limit,
+                group: a.group,
+                eps: a.q_norm.eps(),
+            },
+            moe_in: sm(&mtp.moe_in),
+            moe: MoeSpec {
+                router_and_sg_w: mtp.moe.router_and_sg.weight().clone(),
+                gate_up: mtp.moe.experts.gate_up.clone(),
+                down: mtp.moe.experts.down.clone(),
+                shared_gate_up: mtp.moe.shared_gate_up.clone(),
+                shared_down: mtp.moe.shared_down.clone(),
+                num_experts: mtp.moe.num_experts,
+                top_k: mtp.moe.top_k,
+                inner: mtp.moe.experts.down.dim(2)?,
+            },
+            last_mix: sm(&mtp.last_mix),
+            eps: mtp.eps,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ensure_decode_plan(&self, cs: &mut crate::cuda::state::CudaState) -> Result<()> {
+        if cs.decode_plan.as_ref().is_some_and(|p| p.matches_state(cs)) {
+            return Ok(());
+        }
+        let spec = self.build_decode_plan_spec()?;
+        let plan = crate::cuda::graph::CudaDecodePlan::build(&spec, cs)?;
         cs.decode_plan = Some(Box::new(plan));
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ensure_mtp_plan(&self, cs: &mut crate::cuda::state::CudaState, k_draft: usize) -> Result<()> {
+        if cs.mtp_plan.as_ref().is_some_and(|p| p.matches_state(cs, k_draft)) {
+            return Ok(());
+        }
+        let spec = self.build_decode_plan_spec()?;
+        let mtp_spec = self.build_mtp_plan_spec()?;
+        let plan = crate::cuda::mtp::CudaMtpPlan::build(&spec, &mtp_spec, cs, k_draft)?;
+        cs.mtp_plan = Some(Box::new(plan));
+        Ok(())
+    }
+
+    /// Runs one full native MTP `K`-draft + `V = K + 1` single-pass verify + zero-weight-read rollback + MTP catch-up cycle.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn spec_decode_step(
+        &self,
+        cur_tok: u32,
+        pos0: u32,
+        state: &mut State,
+        force_accept: Option<usize>,
+    ) -> Result<crate::cuda::mtp::SpecBatchResult> {
+        let k_draft = self.mtp_k();
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("spec_decode_step requires CudaState"))?;
+        self.ensure_mtp_plan(cs, k_draft)?;
+        let ngram_opt = self.layers.iter().find_map(|l| l.ngram.as_ref());
+        let dtype = self.dtype;
+        let last2 = state.last;
+        let mut plan = cs.mtp_plan.take().expect("mtp_plan built");
+        let res = plan.spec_step(
+            cs,
+            cur_tok,
+            pos0,
+            last2,
+            |ids, l2, dst| {
+                if let Some(n) = ngram_opt {
+                    n.gather_batch_bytes(ids, l2, dtype, dst)?;
+                }
+                Ok(())
+            },
+            force_accept,
+        );
+        cs.mtp_plan = Some(plan);
+        res
+    }
+
+    /// Rewinds `state.cuda` back to `base_kv_len + prefix_steps` inside the active speculative window.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn rewind_mtp_prefix(&self, state: &mut State, base_kv_len: usize, prefix_steps: usize) -> Result<()> {
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("rewind_mtp_prefix requires CudaState"))?;
+        let mut plan = cs.mtp_plan.take().ok_or_else(|| anyhow::anyhow!("missing mtp_plan for rewind"))?;
+        let res = plan.rewind_active_to_prefix(cs, base_kv_len, prefix_steps);
+        cs.mtp_plan = Some(plan);
+        res
+    }
+
+    /// Incrementally materializes deferred snapshots from the active speculative window into `pool`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn materialize_mtp_snapshots(
+        &self,
+        state: &mut State,
+        pool: &mut crate::cuda::state::CudaSnapshotPool,
+        base_kv_len: usize,
+        pending: &[(usize, usize)],
+    ) -> Result<()> {
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("materialize_mtp_snapshots requires CudaState"))?;
+        let plan = cs.mtp_plan.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_plan for materialize"))?;
+        plan.materialize_deferred_snapshots(pool, base_kv_len, pending)
+    }
+
+    /// Eager reference 1-step MTP forward (for `tests/cuda_p2.rs` parity checks against `draft_exec`).
+    #[cfg(feature = "cuda")]
+    pub fn mtp_reference_step(&self, tok_id: u32, pos: u32, h_hc: &Tensor, state: &mut State) -> Result<(Tensor, Tensor)> {
+        let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("Model has no MTP head"))?;
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("mtp_reference_step requires CudaState"))?;
+        let x = self.embed(&[tok_id])?;
+        let (cos, sin) = self.rotation(&text_positions(pos, 1))?;
+        let (hc_out, last) = mtp.forward_cuda(&x, h_hc, &cos, &sin, cs, self.ops.as_ref(), true)?;
+        let logits = self.logits(&last.expect("with_last"))?;
+        Ok((hc_out, logits))
     }
 
     /// Zero-allocation single-graph decode + greedy argmax for `Session::write(Pick::Best)`.
@@ -1131,11 +1445,14 @@ impl Model {
         mut trace: Option<&mut Trace>,
         given: Option<&Trace>,
         mut spent: Option<&mut BTreeMap<&'static str, f64>>,
+        sync_mtp: bool,
     ) -> Result<Tensor> {
         let t = ids.len();
         ensure!(t > 0 && x.dim(0)? == t && pos.iter().all(|p| p.len() == t), "ids, positions and embeddings must line up");
+        #[cfg(not(feature = "cuda"))]
+        let _ = sync_mtp;
         #[cfg(feature = "cuda")]
-        if t == 1 && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph()
+        if t == 1 && !sync_mtp && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph()
             && let Some(cs) = state.cuda.as_mut()
         {
             cs.check_capacity(1)?;
@@ -1217,6 +1534,20 @@ impl Model {
                 note(if timed { "add_back" } else { "layer" }, Some(i), &h)?;
             }
             cs.kv_len += t;
+            if sync_mtp && cs.layout.has_mtp && given.is_none() && cs.mtp_kv_len + t == cs.kv_len
+                && let Some(mtp) = &self.mtp
+            {
+                let prev_h = cs.get_pending_h()?;
+                let mtp_h = if t == 1 {
+                    prev_h
+                } else {
+                    Tensor::cat(&[&prev_h, &h.narrow(0, 0, t - 1)?], 0)?
+                };
+                mtp.forward_cuda(x, &mtp_h, &cos, &sin, cs, ops, false)?;
+                cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
+            } else if cs.layout.has_mtp {
+                cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
+            }
             state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
             state.tokens += t;
             let out = self.last_mix.forward(&h)?.0;
