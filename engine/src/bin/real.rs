@@ -1509,6 +1509,66 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         am_us * bw_scale / 1000.0,
         (sm_us * 81.0 + ab_us * 80.0 + ng_us + am_us) * bw_scale / 1000.0,
     );
+
+    // Stage P2.4: Synthetic Qwen4 Gated DeltaNet (key_heads=16, heads=32, kd=128, vd=128, hidden=2048, kernel=4).
+    let (g_kh, g_h, g_kd, g_vd, g_hid, g_kern) = (16usize, 32usize, 128usize, 128usize, 2048usize, 4usize);
+    let g_qkv = 2 * g_kh * g_kd + g_h * g_vd;
+    let g_z = g_h * g_vd;
+    let g_proj_cols = g_qkv + g_z + 2 * g_h;
+    let g_in_w = Tensor::randn(0f32, 0.02f32, (g_proj_cols, g_hid), &dev)?.to_dtype(dt)?;
+    let g_out_w = Tensor::randn(0f32, 0.02f32, (g_z, g_hid), &dev)?.to_dtype(dt)?;
+    let g_conv_w = Tensor::randn(0f32, 0.1f32, (g_kern, g_qkv), &dev)?.to_dtype(dt)?;
+    let g_past = Tensor::randn(0f32, 0.2f32, (g_kern - 1, g_qkv), &dev)?.to_dtype(dt)?;
+    let g_state = Tensor::randn(0f32, 0.1f32, (g_h, g_kd, g_vd), &dev)?;
+    let g_decay = Tensor::ones((g_h,), DType::F32, &dev)?;
+    let g_dt_bias = Tensor::zeros((g_h,), DType::F32, &dev)?;
+    let g_norm = Tensor::ones((g_vd,), DType::F32, &dev)?;
+    let g_x1 = Tensor::randn(0f32, 0.5f32, (1, g_hid), &dev)?.to_dtype(dt)?;
+    let g_proj1 = g_x1.matmul(&g_in_w.t()?)?;
+
+    let gdn_kern_bytes = (2 * g_h * g_kd * g_vd * 4 + (g_proj_cols + g_z + (g_kern + 2 * (g_kern - 1)) * g_qkv) * dt.size_in_bytes()) as f64;
+    let gdn_kern_us = time_op(&mut flusher, "gdn decode kernels [1, 32x128x128]", gdn_kern_bytes, &|| {
+        let (o, s, p) = engine::cuda::gdn_decode_step(&g_proj1, &g_past, &g_conv_w, &g_state, &g_decay, &g_dt_bias, &g_norm, g_kh, g_h, g_kd, g_vd, 1e-6)?;
+        Ok(vec![o, s, p])
+    })?;
+
+    let gdn_full_bytes = gdn_kern_bytes + ((g_proj_cols * g_hid + g_z * g_hid) * dt.size_in_bytes()) as f64;
+    let gdn_full_us = time_op(&mut flusher, "gdn decode full layer [1, in+out]", gdn_full_bytes, &|| {
+        let p = g_x1.matmul(&g_in_w.t()?)?;
+        let (gated, s, cp) = engine::cuda::gdn_decode_step(&p, &g_past, &g_conv_w, &g_state, &g_decay, &g_dt_bias, &g_norm, g_kh, g_h, g_kd, g_vd, 1e-6)?;
+        let out = gated.matmul(&g_out_w)?;
+        Ok(vec![p, gated, s, cp, out])
+    })?;
+
+    let g_x120 = Tensor::randn(0f32, 0.5f32, (120, g_hid), &dev)?.to_dtype(dt)?;
+    let gdn_120_bytes = gdn_full_bytes + ((120 * (g_hid + g_proj_cols + g_z + g_hid)) * dt.size_in_bytes()) as f64;
+    let gdn_120_us = time_op(&mut flusher, "gdn prefill full layer [120 tok]", gdn_120_bytes, &|| {
+        let p = g_x120.matmul(&g_in_w.t()?)?;
+        let (q, k, v, dec, beta, cp) = engine::cuda::gdn_prefill_prep(&p, &g_past, &g_conv_w, &g_decay, &g_dt_bias, g_kh, g_h, g_kd, g_vd)?;
+        let (y, s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &g_state)?;
+        let gated = engine::cuda::gdn_gated_rmsnorm(&y, &p, &g_norm, g_qkv, 1e-6)?;
+        let out = gated.matmul(&g_out_w)?;
+        Ok(vec![p, q, k, v, dec, beta, cp, y, s, gated, out])
+    })?;
+
+    let g_x1024 = Tensor::randn(0f32, 0.5f32, (1024, g_hid), &dev)?.to_dtype(dt)?;
+    let gdn_1024_bytes = gdn_full_bytes + ((1024 * (g_hid + g_proj_cols + g_z + g_hid)) * dt.size_in_bytes()) as f64;
+    let gdn_1024_us = time_op(&mut flusher, "gdn prefill full layer [1024 tok]", gdn_1024_bytes, &|| {
+        let p = g_x1024.matmul(&g_in_w.t()?)?;
+        let (q, k, v, dec, beta, cp) = engine::cuda::gdn_prefill_prep(&p, &g_past, &g_conv_w, &g_decay, &g_dt_bias, g_kh, g_h, g_kd, g_vd)?;
+        let (y, s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &g_state)?;
+        let gated = engine::cuda::gdn_gated_rmsnorm(&y, &p, &g_norm, g_qkv, 1e-6)?;
+        let out = gated.matmul(&g_out_w)?;
+        Ok(vec![p, q, k, v, dec, beta, cp, y, s, gated, out])
+    })?;
+
+    println!(
+        "\nGDN 30-layer H200 projection: decode {:.2} ms/tok (kernels {:.2} ms), prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms",
+        gdn_full_us * bw_scale * 30.0 / 1000.0,
+        gdn_kern_us * bw_scale * 30.0 / 1000.0,
+        gdn_120_us * bw_scale * 30.0 / 1000.0,
+        gdn_1024_us * bw_scale * 30.0 / 1000.0,
+    );
     Ok(())
 }
 

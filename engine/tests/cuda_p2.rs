@@ -453,6 +453,186 @@ mod gpu {
         let nan_vs_neginf = Tensor::from_vec(vec![f32::NAN, f32::NEG_INFINITY, f32::NAN], (1, 3), &dev).unwrap();
         assert_eq!(engine::cuda::argmax_u32(&nan_vs_neginf).unwrap(), 1);
     }
+
+    #[test]
+    fn gdn_cuda_matches_candle_decode_and_prefill() {
+        use engine::nn::{causal_conv, l2norm, rms, sigmoid, softplus};
+        use engine::ops::{CandleOps, DeltaInput, Ops};
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+
+        // 1. Standalone IEEE-FP32 gdn_delta_rule parity against CandleOps (tiny, non-multiple-of-16, and Qwen4 shapes).
+        for &(heads, kd, vd, tok_counts) in &[
+            (4usize, 16usize, 16usize, &[1usize, 2, 3, 17, 64, 65, 130][..]),
+            (4usize, 20usize, 13usize, &[1usize, 7, 70][..]),
+            (32usize, 128usize, 128usize, &[1usize, 5, 64, 130][..]),
+        ] {
+            let s_v: Vec<f32> = (0..heads * kd * vd).map(|i| ((i as f32) * 0.031).sin() * 0.25).collect();
+            let state = Tensor::from_vec(s_v, (heads, kd, vd), &dev).unwrap();
+
+            for &t in tok_counts {
+                let q_v: Vec<f32> = (0..heads * t * kd).map(|i| ((i as f32) * 0.071).sin() * 0.15).collect();
+                let k_v: Vec<f32> = (0..heads * t * kd).map(|i| ((i as f32) * 0.053).cos() * 0.15).collect();
+                let v_v: Vec<f32> = (0..heads * t * vd).map(|i| ((i as f32) * 0.089).sin() * 0.4 + 0.05).collect();
+                let d_v: Vec<f32> = (0..heads * t).map(|i| -0.05 - ((i as f32) * 0.17).sin().abs() * 0.4).collect();
+                let b_v: Vec<f32> = (0..heads * t).map(|i| 0.1 + ((i as f32) * 0.23).cos().abs() * 0.8).collect();
+
+                let q = Tensor::from_vec(q_v, (heads, t, kd), &dev).unwrap();
+                let k = Tensor::from_vec(k_v, (heads, t, kd), &dev).unwrap();
+                let v = Tensor::from_vec(v_v, (heads, t, vd), &dev).unwrap();
+                let decay = Tensor::from_vec(d_v, (heads, t), &dev).unwrap();
+                let beta = Tensor::from_vec(b_v, (heads, t), &dev).unwrap();
+
+                let input = DeltaInput {
+                    query: q.clone(),
+                    key: k.clone(),
+                    value: v.clone(),
+                    decay: decay.clone(),
+                    beta: beta.clone(),
+                };
+                let (want_y, want_s) = CandleOps.delta_rule(&input, &state).unwrap();
+                let (got_y, got_s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &decay, &beta, &state).unwrap();
+
+                let (yw, yr) = super::common::gap(&got_y, &want_y);
+                assert!(yr < 1e-4, "gdn_delta_rule y (H={heads},kd={kd},vd={vd},T={t}): worst={yw:.2e} rel={yr:.2e}");
+                let (sw, sr) = super::common::gap(&got_s, &want_s);
+                assert!(sr < 1e-4, "gdn_delta_rule state (H={heads},kd={kd},vd={vd},T={t}): worst={sw:.2e} rel={sr:.2e}");
+            }
+        }
+
+        // 2. Full Recurrent path (conv1d + SiLU + L2-norm + delta_rule + gated RMSNorm) for T=1 decode & T>1 prefill,
+        //    covering keep==0 (kernel=1), tiny (2/4, 16x16), and Qwen4 (16/32, 128x128) in F32 & BF16.
+        for &(key_heads, heads, kd, vd, kernel, tok_counts) in &[
+            (2usize, 4usize, 16usize, 16usize, 1usize, &[1usize, 5][..]),
+            (2usize, 4usize, 16usize, 16usize, 4usize, &[1usize, 2, 3, 17, 70][..]),
+            (16usize, 32usize, 128usize, 128usize, 4usize, &[1usize, 17][..]),
+        ] {
+            let qkv_dim = 2 * key_heads * kd + heads * vd;
+            let z_dim = heads * vd;
+            let proj_cols = qkv_dim + z_dim + 2 * heads;
+            let keep = kernel - 1;
+            let share = heads / key_heads;
+            let keys = key_heads * kd;
+
+            let cw_v: Vec<f32> = (0..kernel * qkv_dim).map(|i| ((i as f32) * 0.067).sin() * 0.3).collect();
+            let past_v: Vec<f32> = (0..keep * qkv_dim).map(|i| ((i as f32) * 0.11).cos() * 0.5).collect();
+            let state_v: Vec<f32> = (0..heads * kd * vd).map(|i| ((i as f32) * 0.041).sin() * 0.2).collect();
+            let decay_w = Tensor::from_vec((0..heads).map(|i| 0.3 + (i as f32) * 0.02).collect::<Vec<_>>(), (heads,), &dev).unwrap();
+            let dt_bias = Tensor::from_vec((0..heads).map(|i| -0.5 + ((i as f32) * 0.19).sin() * 0.4).collect::<Vec<_>>(), (heads,), &dev).unwrap();
+            let norm_w = Tensor::from_vec((0..vd).map(|i| 0.9 + ((i as f32) * 0.13).cos() * 0.2).collect::<Vec<_>>(), (vd,), &dev).unwrap();
+            let state = Tensor::from_vec(state_v, (heads, kd, vd), &dev).unwrap();
+
+            for (dtype, tol) in [(DType::F32, 1e-4_f32), (DType::BF16, 2.0e-2_f32)] {
+                let conv_w = Tensor::from_vec(cw_v.clone(), (kernel, qkv_dim), &dev).unwrap().to_dtype(dtype).unwrap();
+                let past = if keep > 0 {
+                    Tensor::from_vec(past_v.clone(), (keep, qkv_dim), &dev).unwrap().to_dtype(dtype).unwrap()
+                } else {
+                    Tensor::zeros((1, qkv_dim), dtype, &dev).unwrap().narrow(0, 0, 0).unwrap()
+                };
+
+                for &t in tok_counts {
+                    let proj_v: Vec<f32> = (0..t * proj_cols).map(|i| ((i as f32) * 0.13).sin() * 0.9 + 0.1).collect();
+                    let proj = Tensor::from_vec(proj_v, (t, proj_cols), &dev).unwrap().to_dtype(dtype).unwrap();
+
+                    // Exact FP32-accumulated reference on dtype-quantized inputs (avoids 4x BF16 conv rounding amplified by L2-norm).
+                    let qkv = proj.narrow(1, 0, qkv_dim).unwrap();
+                    let z = proj.narrow(1, qkv_dim, z_dim).unwrap();
+                    let a = proj.narrow(1, qkv_dim + z_dim, heads).unwrap();
+                    let b = proj.narrow(1, qkv_dim + z_dim + heads, heads).unwrap();
+                    let (qkv_f, cw_f) = (qkv.to_dtype(DType::F32).unwrap(), conv_w.to_dtype(DType::F32).unwrap());
+                    let (ref_mixed, ref_past) = if keep > 0 {
+                        let (m, _) = causal_conv(&qkv_f, &past.to_dtype(DType::F32).unwrap(), &cw_f, 1).unwrap();
+                        let (_, p) = causal_conv(&qkv, &past, &conv_w, 1).unwrap();
+                        (m, Some(p))
+                    } else {
+                        (qkv_f.broadcast_mul(&cw_f.get(0).unwrap()).unwrap(), None)
+                    };
+                    let ref_mixed = ref_mixed.silu().unwrap();
+                    let split = |from: usize| {
+                        let h = ref_mixed.narrow(1, from, keys).unwrap().reshape((t, key_heads, 1, kd)).unwrap();
+                        let h = h.broadcast_as((t, key_heads, share, kd)).unwrap().reshape((t, heads, kd)).unwrap();
+                        l2norm(&h.transpose(0, 1).unwrap().contiguous().unwrap()).unwrap()
+                    };
+                    let ref_val = ref_mixed.narrow(1, 2 * keys, heads * vd).unwrap().reshape((t, heads, vd)).unwrap();
+                    let ref_rate = softplus(&a.to_dtype(DType::F32).unwrap().broadcast_add(&dt_bias).unwrap()).unwrap();
+                    let ref_in = DeltaInput {
+                        query: (split(0) * (kd as f64).powf(-0.5)).unwrap(),
+                        key: split(keys),
+                        value: ref_val.transpose(0, 1).unwrap().contiguous().unwrap(),
+                        decay: ref_rate.broadcast_mul(&decay_w).unwrap().neg().unwrap().t().unwrap().contiguous().unwrap(),
+                        beta: sigmoid(&b.to_dtype(DType::F32).unwrap()).unwrap().t().unwrap().contiguous().unwrap(),
+                    };
+                    let (ref_y, ref_state) = CandleOps.delta_rule(&ref_in, &state).unwrap();
+                    let ref_y = rms(&ref_y.transpose(0, 1).unwrap().contiguous().unwrap(), 1e-6).unwrap().broadcast_mul(&norm_w).unwrap();
+                    let ref_gate = sigmoid(&z.to_dtype(DType::F32).unwrap().reshape((t, heads, vd)).unwrap()).unwrap();
+                    let ref_out = (ref_y * ref_gate).unwrap().flatten_from(1).unwrap().to_dtype(dtype).unwrap();
+
+                    let (got_out, got_state, got_past) = if t == 1 {
+                        engine::cuda::gdn_decode_step(&proj, &past, &conv_w, &state, &decay_w, &dt_bias, &norm_w, key_heads, heads, kd, vd, 1e-6).unwrap()
+                    } else {
+                        let (q, k, v, dec, beta, np) = engine::cuda::gdn_prefill_prep(&proj, &past, &conv_w, &decay_w, &dt_bias, key_heads, heads, kd, vd).unwrap();
+                        let (y, ns) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &state).unwrap();
+                        let out = engine::cuda::gdn_gated_rmsnorm(&y, &proj, &norm_w, qkv_dim, 1e-6).unwrap();
+                        (out, ns, np)
+                    };
+
+                    let (ow, or) = super::common::gap(&got_out, &ref_out);
+                    assert!(or < tol, "gdn out (H={heads},K={kernel},T={t},{dtype:?}): worst={ow:.2e} rel={or:.2e}");
+                    let (sw, sr) = super::common::gap(&got_state, &ref_state);
+                    assert!(sr < tol, "gdn state (H={heads},K={kernel},T={t},{dtype:?}): worst={sw:.2e} rel={sr:.2e}");
+                    if let Some(ref_past) = ref_past {
+                        let (pw, pr) = super::common::gap(&got_past, &ref_past);
+                        assert!(pr < 1e-5, "gdn past (H={heads},K={kernel},T={t},{dtype:?}): worst={pw:.2e} rel={pr:.2e}");
+                    } else {
+                        assert_eq!(got_past.dims(), &[0, qkv_dim]);
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-split consistency: T=95 all-at-once vs sequential splits [1, 4, 17, 73] (exercises both decode & prefill!).
+        let (kh, h, kd, vd, kernel, total_t) = (2usize, 4usize, 16usize, 16usize, 4usize, 95usize);
+        let qkv_dim = 2 * kh * kd + h * vd;
+        let proj_cols = qkv_dim + h * vd + 2 * h;
+        let conv_w = Tensor::from_vec((0..kernel * qkv_dim).map(|i| ((i as f32) * 0.05).sin() * 0.25).collect::<Vec<_>>(), (kernel, qkv_dim), &dev).unwrap();
+        let past0 = Tensor::zeros((kernel - 1, qkv_dim), DType::F32, &dev).unwrap();
+        let state0 = Tensor::zeros((h, kd, vd), DType::F32, &dev).unwrap();
+        let decay_w = Tensor::ones((h,), DType::F32, &dev).unwrap();
+        let dt_bias = Tensor::zeros((h,), DType::F32, &dev).unwrap();
+        let norm_w = Tensor::ones((vd,), DType::F32, &dev).unwrap();
+        let proj_all = Tensor::from_vec((0..total_t * proj_cols).map(|i| ((i as f32) * 0.09).sin() * 0.7).collect::<Vec<_>>(), (total_t, proj_cols), &dev).unwrap();
+
+        let (q_all, k_all, v_all, d_all, b_all, past_all) = engine::cuda::gdn_prefill_prep(&proj_all, &past0, &conv_w, &decay_w, &dt_bias, kh, h, kd, vd).unwrap();
+        let (y_all, state_all) = engine::cuda::gdn_delta_rule(&q_all, &k_all, &v_all, &d_all, &b_all, &state0).unwrap();
+        let out_all = engine::cuda::gdn_gated_rmsnorm(&y_all, &proj_all, &norm_w, qkv_dim, 1e-6).unwrap();
+
+        let mut cur_state = state0;
+        let mut cur_past = past0;
+        let mut outs = Vec::new();
+        let mut off = 0usize;
+        for &len in &[1usize, 4, 17, 73] {
+            let p = proj_all.narrow(0, off, len).unwrap();
+            let (o, ns, np) = if len == 1 {
+                engine::cuda::gdn_decode_step(&p, &cur_past, &conv_w, &cur_state, &decay_w, &dt_bias, &norm_w, kh, h, kd, vd, 1e-6).unwrap()
+            } else {
+                let (q, k, v, d, b, np) = engine::cuda::gdn_prefill_prep(&p, &cur_past, &conv_w, &decay_w, &dt_bias, kh, h, kd, vd).unwrap();
+                let (y, ns) = engine::cuda::gdn_delta_rule(&q, &k, &v, &d, &b, &cur_state).unwrap();
+                let o = engine::cuda::gdn_gated_rmsnorm(&y, &p, &norm_w, qkv_dim, 1e-6).unwrap();
+                (o, ns, np)
+            };
+            outs.push(o);
+            cur_state = ns;
+            cur_past = np;
+            off += len;
+        }
+        let out_split = Tensor::cat(&outs, 0).unwrap();
+        let (ow, or) = super::common::gap(&out_split, &out_all);
+        assert!(or < 1e-5, "gdn split output drift: worst={ow:.2e} rel={or:.2e}");
+        let (sw, sr) = super::common::gap(&cur_state, &state_all);
+        assert!(sr < 1e-5, "gdn split state drift: worst={sw:.2e} rel={sr:.2e}");
+        let (pw, pr) = super::common::gap(&cur_past, &past_all);
+        assert!(pr < 1e-6, "gdn split past drift: worst={pw:.2e} rel={pr:.2e}");
+    }
 }
 
 #[test]

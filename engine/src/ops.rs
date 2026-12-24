@@ -43,6 +43,11 @@ pub trait Ops: Send + Sync {
     fn use_fused_moe(&self) -> bool {
         false
     }
+
+    /// Whether `Recurrent::forward` may use fused CUDA Gated DeltaNet kernels (conv1d + delta rule + gated RMSNorm).
+    fn use_fused_gdn(&self) -> bool {
+        false
+    }
 }
 
 /// Phase 1: plain Candle. Correct and portable, not fast.
@@ -55,6 +60,12 @@ pub struct CudaOps;
 #[cfg(feature = "cuda")]
 impl Ops for CudaOps {
     fn delta_rule(&self, x: &DeltaInput, state: &Tensor) -> Result<(Tensor, Tensor)> {
+        if state.device().is_cuda()
+            && state.dtype() == DType::F32
+            && x.key.dim(2)? <= 128
+        {
+            return crate::cuda::gdn_delta_rule(&x.query, &x.key, &x.value, &x.decay, &x.beta, state);
+        }
         CandleOps.delta_rule(x, state)
     }
 
@@ -70,6 +81,10 @@ impl Ops for CudaOps {
     }
 
     fn use_fused_moe(&self) -> bool {
+        true
+    }
+
+    fn use_fused_gdn(&self) -> bool {
         true
     }
 }

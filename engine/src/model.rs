@@ -198,10 +198,8 @@ fn add_back(streams: &Tensor, out: &Tensor, back: &Tensor) -> Result<Tensor> {
 }
 
 struct Recurrent {
-    qkv: Linear,
-    z: Linear,
-    a: Linear,
-    b: Linear,
+    /// Packed native `[qkv_dim + z_dim + 2 * heads, hidden]` weight (`in_proj_{qkv,z,a,b}` stacked for 1 GEMM).
+    in_proj_all: Tensor,
     out: Linear,
     conv: Tensor,
     decay: Tensor,
@@ -218,11 +216,13 @@ impl Recurrent {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
         let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
+        let qkv_w = w.get(&format!("{name}.in_proj_qkv.weight"))?;
+        let z_w = w.get(&format!("{name}.in_proj_z.weight"))?;
+        let a_w = w.get(&format!("{name}.in_proj_a.weight"))?;
+        let b_w = w.get(&format!("{name}.in_proj_b.weight"))?;
+        let in_proj_all = Tensor::cat(&[&qkv_w, &z_w, &a_w, &b_w], 0)?;
         Ok(Self {
-            qkv: lin("in_proj_qkv")?,
-            z: lin("in_proj_z")?,
-            a: lin("in_proj_a")?,
-            b: lin("in_proj_b")?,
+            in_proj_all,
             out: lin("out_proj")?,
             conv: conv_weight(w, &format!("{name}.conv1d"))?,
             decay: f32_of("A_log")?.exp()?,
@@ -242,7 +242,59 @@ impl Recurrent {
 
     fn forward(&self, x: &Tensor, memory: &mut Tensor, conv: &mut Tensor, ops: &dyn Ops) -> Result<Tensor> {
         let t = x.dim(0)?;
-        let (mixed, past) = causal_conv(&self.qkv.forward(x)?, conv, &self.conv, 1)?;
+        let qkv_dim = self.channels();
+        let z_dim = self.heads * self.vd;
+        let proj = x.matmul(&self.in_proj_all.t()?)?;
+
+        #[cfg(feature = "cuda")]
+        if ops.use_fused_gdn()
+            && self.kd <= 128
+            && x.device().is_cuda()
+            && matches!(x.dtype(), DType::F32 | DType::BF16)
+        {
+            if t == 1 {
+                let (gated, new_mem, new_conv) = crate::cuda::gdn_decode_step(
+                    &proj,
+                    conv,
+                    &self.conv,
+                    memory,
+                    &self.decay,
+                    &self.dt_bias,
+                    &self.norm,
+                    self.key_heads,
+                    self.heads,
+                    self.kd,
+                    self.vd,
+                    self.eps,
+                )?;
+                *memory = new_mem;
+                *conv = new_conv;
+                return self.out.forward(&gated);
+            }
+            let (q, k, v, decay, beta, new_conv) = crate::cuda::gdn_prefill_prep(
+                &proj,
+                conv,
+                &self.conv,
+                &self.decay,
+                &self.dt_bias,
+                self.key_heads,
+                self.heads,
+                self.kd,
+                self.vd,
+            )?;
+            *conv = new_conv;
+            let input = DeltaInput { query: q, key: k, value: v, decay, beta };
+            let (y, new_mem) = ops.delta_rule(&input, memory)?;
+            *memory = new_mem;
+            let gated = crate::cuda::gdn_gated_rmsnorm(&y, &proj, &self.norm, qkv_dim, self.eps)?;
+            return self.out.forward(&gated);
+        }
+
+        let qkv = proj.narrow(1, 0, qkv_dim)?;
+        let z = proj.narrow(1, qkv_dim, z_dim)?;
+        let a = proj.narrow(1, qkv_dim + z_dim, self.heads)?;
+        let b = proj.narrow(1, qkv_dim + z_dim + self.heads, self.heads)?;
+        let (mixed, past) = causal_conv(&qkv, conv, &self.conv, 1)?;
         *conv = past;
         let mixed = mixed.silu()?.to_dtype(DType::F32)?;
         let keys = self.key_heads * self.kd;
@@ -254,18 +306,18 @@ impl Recurrent {
             l2norm(&h.transpose(0, 1)?.contiguous()?)
         };
         let value = mixed.narrow(1, 2 * keys, self.heads * self.vd)?.reshape((t, self.heads, self.vd))?;
-        let rate = softplus(&self.a.forward(x)?.to_dtype(DType::F32)?.broadcast_add(&self.dt_bias)?)?;
+        let rate = softplus(&a.to_dtype(DType::F32)?.broadcast_add(&self.dt_bias)?)?;
         let input = DeltaInput {
             query: (split(0)? * (self.kd as f64).powf(-0.5))?,
             key: split(keys)?,
             value: value.transpose(0, 1)?.contiguous()?,
             decay: rate.broadcast_mul(&self.decay)?.neg()?.t()?.contiguous()?,
-            beta: sigmoid(&self.b.forward(x)?)?.to_dtype(DType::F32)?.t()?.contiguous()?,
+            beta: sigmoid(&b)?.to_dtype(DType::F32)?.t()?.contiguous()?,
         };
         let (y, new) = ops.delta_rule(&input, memory)?;
         *memory = new;
         let y = rms(&y.transpose(0, 1)?.contiguous()?, self.eps)?.broadcast_mul(&self.norm)?;
-        let gate = sigmoid(&self.z.forward(x)?.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
+        let gate = sigmoid(&z.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
         self.out.forward(&(y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?)
     }
 }

@@ -30,6 +30,21 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
+__device__ __forceinline__ float block_reduce_sum(float val) {
+    __shared__ float smem[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    val = warp_reduce_sum(val);
+    if (lane == 0) smem[warp] = val;
+    __syncthreads();
+    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+    if (warp == 0) total = warp_reduce_sum(total);
+    if (threadIdx.x == 0) smem[0] = total;
+    __syncthreads();
+    return smem[0];
+}
+
 }  // namespace qwen4
 
 extern "C" {
