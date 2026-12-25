@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Overlap grace window after a proactive mid-sentence interjection so trailing user syllables don't
+/// immediately cancel the model's interjection before it finishes speaking.
+const INTERJECT_GRACE: Duration = Duration::from_millis(1800);
 
 struct State {
     stdin: ChildStdin,
@@ -27,6 +32,8 @@ struct State {
     suppress_dup: bool,
     /// Whether we are currently inside an open assistant spoken turn.
     in_turn: bool,
+    /// Active overlap grace deadline for a proactive mid-sentence interjection.
+    interject_until: Option<Instant>,
 }
 
 /// Manages the local MLX Caramel-2 subprocess and enforces a clean single-utterance state machine:
@@ -123,6 +130,7 @@ impl LocalVoice {
                 started_speaking: false,
                 suppress_dup: false,
                 in_turn: false,
+                interject_until: None,
             }),
             playback,
             child: Mutex::new(Some(child)),
@@ -183,15 +191,30 @@ impl LocalVoice {
         st.suppress_dup = false;
     }
 
+    /// Marks the current assistant turn as a proactive mid-sentence interjection, enabling a brief
+    /// overlap grace window so trailing user words don't immediately clip the interjection.
+    pub fn on_interject(&self) {
+        self.state.lock().unwrap().interject_until = Some(Instant::now() + INTERJECT_GRACE);
+    }
+
+    /// Clears any active interjection overlap grace once the user finishes speaking (`Out::Pause`).
+    pub fn on_pause(&self) {
+        self.state.lock().unwrap().interject_until = None;
+    }
+
     /// Immediately cancels any in-flight synthesis and flushes CoreAudio playback (5 ms fade-out).
     pub fn cancel(&self, reason: &str) {
+        let mut st = self.state.lock().unwrap();
+        if reason != "typed" && st.interject_until.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        st.interject_until = None;
         let rem = self.playback.queued_samples();
         let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.playback.stop(new_ep);
         if rem > 0 {
             eprintln!("[local-tts: cancelled ({reason}), cut {:.2}s remaining]", rem as f64 / RATE as f64);
         }
-        let mut st = self.state.lock().unwrap();
         st.turn_buf.clear();
         st.full_turn.clear();
         st.in_turn = false;

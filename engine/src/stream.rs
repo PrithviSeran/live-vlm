@@ -115,6 +115,8 @@ pub enum Out {
     Sound { epoch: u64 },
     /// Immediately stop and flush queued playback for any utterance epoch older than `epoch`.
     StopSound { epoch: u64 },
+    /// The model is proactively interjecting mid-sentence while the user is speaking (signals overlap grace).
+    Interject,
 }
 
 /// One opening, and what the model made of it. Kept for the report: it decides nothing.
@@ -240,6 +242,12 @@ pub struct Settings {
     /// In `Regions` mode, force a fresh full-screen frame after this many consecutive crop-only updates, on a new user
     /// turn after crop updates, and after a repeat-guard nudge (`0` disables).
     pub full_refresh_every: usize,
+    /// Mid-sentence speculative peek cadence: when `> 0`, while the user is speaking (`self.hearing`), offer a fast
+    /// zero-think opening every `peek_words` words so the model can proactively interject (rewinding cleanly on silence).
+    pub peek_words: usize,
+    /// When true, a turn whose only output is `[silent]` is rewound cleanly as `Out::Quiet` (lets models stay silent
+    /// even when EOS probability immediately after `</think>` is near zero).
+    pub silent_sentinel: bool,
 }
 
 impl Default for Settings {
@@ -261,6 +269,8 @@ impl Default for Settings {
             compact_hard_tokens: 0,
             think_mode: ThinkMode::Auto,
             full_refresh_every: 0,
+            peek_words: 0,
+            silent_sentinel: false,
         }
     }
 }
@@ -280,6 +290,7 @@ impl Settings {
         self.compact_hard_tokens = 28_000;
         self.think_mode = ThinkMode::Adaptive { followup_max: 256 };
         self.full_refresh_every = 3;
+        self.silent_sentinel = true;
         self
     }
 }
@@ -330,6 +341,14 @@ struct Turn<K> {
     thought_limit: usize,
     /// Short summaries of actions emitted during this turn (for compaction history).
     actions: Vec<String>,
+    /// True when opened speculatively mid-sentence while `self.hearing == true`.
+    peek: bool,
+    /// True once a speculative peek emitted real speech/actions (proactive interjection).
+    interjected: bool,
+    /// Buffers leading text while checking if the model is writing the `[silent]` sentinel.
+    silent_buf: String,
+    /// True once leading output has diverged from `[silent]` (zero-latency pass-through afterwards).
+    silent_resolved: bool,
 }
 
 /// The user's words as they arrive, typed and spoken, in the order they came.
@@ -435,6 +454,12 @@ pub struct Stream<M: Mind> {
     active_app: Option<String>,
     /// Last OS frontmost app/window label already shown to the model in context.
     last_shown_app: Option<String>,
+    /// Keys currently held down via non-blocking `Action::SetKeys`.
+    held_keys: Vec<String>,
+    /// True if the most recently dispatched action was non-blocking `Action::SetKeys` (enables 50 ms fast settle).
+    last_action_nonblocking: bool,
+    /// Spoken words arrived since the last mid-sentence speculative peek.
+    words_since_peek: usize,
     /// Number of context compactions performed in this session.
     pub compactions: usize,
     /// Every opening so far, for the report.
@@ -494,6 +519,9 @@ impl<M: Mind> Stream<M> {
             frames_read: 0,
             active_app: None,
             last_shown_app: None,
+            held_keys: vec![],
+            last_action_nonblocking: false,
+            words_since_peek: 0,
             compactions: 0,
             openings: vec![],
             tok,
@@ -538,7 +566,8 @@ impl<M: Mind> Stream<M> {
                 if self.reported(id) {
                     self.acted_at = at;
                     self.results.push_back(None);
-                    self.settle = Some(now + self.set.patience);
+                    let wait = if self.last_action_nonblocking { self.set.patience.min(0.05) } else { self.set.patience };
+                    self.settle = Some(now + wait);
                 }
             }
             Event::Refused { id, why } => {
@@ -643,8 +672,13 @@ impl<M: Mind> Stream<M> {
 
     fn work(&mut self, now: f64, out: &mut Vec<Out>) -> Result<bool> {
         self.note_holds(now);
-        // 1. The user's words come first. They stop the model if it is writing, and are read at once.
-        if matches!(self.said.front(), Some(Said::Typed(_) | Said::Word(_))) {
+        // 1. The user's words come first. Typed input always interrupts immediately; spoken words interrupt normal
+        // turns, but let an in-flight mid-sentence peek/interjection finish (~15 tokens) so trailing user syllables
+        // don't cancel a proactive interjection before it lands.
+        let in_peek = self.turn.as_ref().is_some_and(|t| t.peek);
+        if matches!(self.said.front(), Some(Said::Typed(_)))
+            || (!in_peek && matches!(self.said.front(), Some(Said::Word(_))))
+        {
             self.interrupt(now, out)?;
             // What came of an action goes right after the call, where the model expects it, unless the user is in the
             // middle of a sentence: that is not broken in two.
@@ -654,8 +688,9 @@ impl<M: Mind> Stream<M> {
             self.read_words()?;
             return Ok(true);
         }
-        if let Some(Said::Pause) = self.said.front() {
+        if !in_peek && matches!(self.said.front(), Some(Said::Pause)) {
             self.said.pop_front();
+            self.words_since_peek = 0;
             // A pause with nothing said before it means nothing.
             if std::mem::replace(&mut self.hearing, false) {
                 let spoken = std::mem::take(&mut self.heard_buf);
@@ -685,8 +720,14 @@ impl<M: Mind> Stream<M> {
             self.write_token(now, out)?;
             return Ok(true);
         }
-        // 3. While someone is speaking the model does not write; optionally hold frames so speech stays unbroken.
+        // 3. While someone is speaking, optionally run a fast zero-think mid-sentence peek every `peek_words` words;
+        // otherwise hold or read frames without writing.
         if self.hearing {
+            if self.set.peek_words > 0 && self.words_since_peek >= self.set.peek_words {
+                self.words_since_peek = 0;
+                self.open_peek(now)?;
+                return Ok(true);
+            }
             return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame() };
         }
         // 4. What came of its actions.
@@ -806,6 +847,9 @@ impl<M: Mind> Stream<M> {
         self.compactions += 1;
         self.last_compact_openings = self.openings.len();
         self.last_shown_app = None;
+        self.held_keys.clear();
+        self.last_action_nonblocking = false;
+        self.words_since_peek = 0;
         self.suppress_idle_open = !mid_task;
         self.news = mid_task;
 
@@ -872,6 +916,7 @@ impl<M: Mind> Stream<M> {
                     ids.extend(self.tok.text(&words));
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
+                    self.words_since_peek = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                         self.force_full_frame = true;
                         let at = self.seen.unwrap_or(0.0);
@@ -887,11 +932,13 @@ impl<M: Mind> Stream<M> {
                         ids.extend(self.tok.text("Heard:"));
                         self.hearing = true;
                         self.heard_buf.clear();
+                        self.words_since_peek = 0;
                     }
                     if !self.heard_buf.is_empty() {
                         self.heard_buf.push(' ');
                     }
                     self.heard_buf.push_str(&word);
+                    self.words_since_peek += 1;
                     ids.extend(self.tok.text(&format!(" {word}")));
                 }
                 _ => unreachable!(),
@@ -913,8 +960,15 @@ impl<M: Mind> Stream<M> {
             match result.as_deref() {
                 Some(msg) => ids.extend(self.tok.text(msg)),
                 None => {
+                    let mut meta = vec![];
                     if let Some(app) = &self.active_app {
-                        ids.extend(self.tok.text(&format!("Active app: {app}")));
+                        meta.push(format!("Active app: {app}"));
+                    }
+                    if !self.held_keys.is_empty() {
+                        meta.push(format!("Held keys: {}", self.held_keys.join(", ")));
+                    }
+                    if !meta.is_empty() {
+                        ids.extend(self.tok.text(&meta.join("\n")));
                     }
                 }
             }
@@ -946,12 +1000,16 @@ impl<M: Mind> Stream<M> {
                         let is_full = item.region.is_some_and(|(f, _)| f) || first_frame;
                         is_full || self.last_shown_app.as_deref() != Some(app.as_str())
                     });
-                    self.input(&mut before, item.region.is_some() || has_app_line);
+                    let has_held_line = !self.held_keys.is_empty();
+                    self.input(&mut before, item.region.is_some() || has_app_line || has_held_line);
                     if has_app_line {
                         if let Some(app) = self.active_app.clone() {
                             before.extend(self.tok.text(&format!("Active app: {app}\n")));
                             self.last_shown_app = Some(app);
                         }
+                    }
+                    if has_held_line {
+                        before.extend(self.tok.text(&format!("Held keys: {}\n", self.held_keys.join(", "))));
                     }
                 } else {
                     before.extend(self.tok.scaffold("<|vision_end|>"));
@@ -1010,9 +1068,14 @@ impl<M: Mind> Stream<M> {
         let Some(frame) = self.slot.take_if(|f| f.at >= acted_at) else { return Ok(false) };
         // Worked out on a copy: the model's screen moves on when the model reads, and this may never be read.
         let first_frame = self.shown.has().is_none();
+        let refresh_every = if !self.held_keys.is_empty() {
+            self.set.full_refresh_every.saturating_mul(4)
+        } else {
+            self.set.full_refresh_every
+        };
         let need_full = self.set.frame_mode == FrameMode::Regions
             && !first_frame
-            && (self.force_full_frame || (self.set.full_refresh_every > 0 && self.crops_since_full >= self.set.full_refresh_every));
+            && (self.force_full_frame || (refresh_every > 0 && self.crops_since_full >= refresh_every));
         let mut after = self.shown.clone();
         let squares = after.frame(&frame.image).squares;
         self.dropped_frames += self.encoded.take().is_some() as usize;
@@ -1097,11 +1160,57 @@ impl<M: Mind> Stream<M> {
             repeat_stopped: false,
             thought_limit,
             actions: vec![],
+            peek: false,
+            interjected: false,
+            silent_buf: String::new(),
+            silent_resolved: !self.set.silent_sentinel,
         });
         (self.news, self.asked) = (false, false);
         self.partial.clear();
         self.turn_said.clear();
         Ok(())
+    }
+
+    /// Opens a fast zero-think speculative turn while the user is still mid-sentence. If the model stays silent
+    /// (`<|im_end|>` or `[silent]`), the opening is rolled back with zero trace and `self.hearing` remains unbroken.
+    fn open_peek(&mut self, now: f64) -> Result<()> {
+        let (opened, before) = (self.mind.mark(), self.stood);
+        let close = if before.input { END } else { before.owed };
+        let ids = self.tok.scaffold(&format!("{close}{START}assistant\n<think></think>"));
+        self.read(&[Part::Text(ids)])?;
+        self.stood = Stood { input: false, text: false, owed: "" };
+        self.turn = Some(Turn {
+            opened,
+            before,
+            part: Writing::Words,
+            note: Opening { at: now, ..Opening::default() },
+            cancelled: false,
+            repeat_warned: false,
+            repeat_stopped: false,
+            thought_limit: 0,
+            actions: vec![],
+            peek: true,
+            interjected: false,
+            silent_buf: String::new(),
+            silent_resolved: !self.set.silent_sentinel,
+        });
+        self.partial.clear();
+        self.turn_said.clear();
+        Ok(())
+    }
+
+    /// Commits a speculative mid-sentence peek as an active proactive interjection right before its first real output.
+    fn commit_interjection(&mut self, turn: &mut Turn<M::Mark>, out: &mut Vec<Out>) {
+        if turn.peek && !turn.interjected {
+            turn.interjected = true;
+            let partial = std::mem::take(&mut self.heard_buf);
+            if !partial.trim().is_empty() {
+                self.push_conversation(format!("User (spoken, interrupted): {}", clip(partial.trim(), 240)));
+            }
+            self.hearing = false;
+            self.active = true;
+            out.push(Out::Interject);
+        }
     }
 
     fn write_token(&mut self, now: f64, out: &mut Vec<Out>) -> Result<()> {
@@ -1139,19 +1248,85 @@ impl<M: Mind> Stream<M> {
                 let mark = self.mind.mark();
                 let t = self.write()?;
                 if t == self.end {
+                    if !turn.silent_resolved {
+                        // Flush any remaining UTF-8 bytes into `silent_buf` before checking the sentinel.
+                        if !self.partial.is_empty() {
+                            turn.silent_buf.push_str(&String::from_utf8_lossy(&self.partial));
+                            self.partial.clear();
+                        }
+                        let trimmed = turn.silent_buf.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[silent]") {
+                            turn.silent_buf.clear();
+                            if turn.note.said == 0 && turn.note.calls == 0 {
+                                turn.note.kept = false;
+                            }
+                        } else {
+                            let text = std::mem::take(&mut turn.silent_buf);
+                            turn.silent_resolved = true;
+                            turn.note.kept = true;
+                            turn.note.said += 1;
+                            turn.note.first.get_or_insert(now);
+                            self.commit_interjection(&mut turn, out);
+                            self.turn_said.push_str(&text);
+                            out.push(Out::Say(text));
+                        }
+                    }
                     return self.finish(turn, "\n", now, out);
                 } else if t == self.call_open {
-                    self.flush(out, true);
+                    if !turn.silent_resolved {
+                        if !self.partial.is_empty() {
+                            turn.silent_buf.push_str(&String::from_utf8_lossy(&self.partial));
+                            self.partial.clear();
+                        }
+                        let text = std::mem::take(&mut turn.silent_buf);
+                        turn.silent_resolved = true;
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("[silent]") {
+                            turn.note.kept = true;
+                            turn.note.said += 1;
+                            turn.note.first.get_or_insert(now);
+                            self.commit_interjection(&mut turn, out);
+                            self.turn_said.push_str(&text);
+                            out.push(Out::Say(text));
+                        }
+                    } else {
+                        self.flush(out, true);
+                    }
                     self.call.clear();
                     turn.part = Writing::Call { mark, tokens: 0 };
                 } else if self.tok.is_control(t) {
                     // A stray marker would garble the conversation. It is taken back, and the turn ends there.
                     self.back(mark)?;
                     return self.finish(turn, END, now, out);
+                } else if !turn.silent_resolved {
+                    self.partial.extend(self.tok.token_bytes(t));
+                    let whole = match std::str::from_utf8(&self.partial) {
+                        Ok(_) => self.partial.len(),
+                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        Err(_) => self.partial.len(),
+                    };
+                    if whole > 0 {
+                        let chunk = String::from_utf8_lossy(&self.partial[..whole]).into_owned();
+                        self.partial.drain(..whole);
+                        turn.silent_buf.push_str(&chunk);
+                    }
+                    let trimmed = turn.silent_buf.trim_start();
+                    let still_prefix = trimmed.is_empty() || "[silent]".starts_with(&trimmed.to_ascii_lowercase());
+                    if !still_prefix {
+                        let text = std::mem::take(&mut turn.silent_buf);
+                        turn.silent_resolved = true;
+                        turn.note.kept = true;
+                        turn.note.said += 1;
+                        turn.note.first.get_or_insert(now);
+                        self.commit_interjection(&mut turn, out);
+                        self.turn_said.push_str(&text);
+                        out.push(Out::Say(text));
+                    }
                 } else {
                     turn.note.kept = true;
                     turn.note.said += 1;
                     turn.note.first.get_or_insert(now);
+                    self.commit_interjection(&mut turn, out);
                     self.put(t, out, true);
                 }
             }
@@ -1223,9 +1398,23 @@ impl<M: Mind> Stream<M> {
                                 self.next_id += 1;
                                 self.pending.push(id);
                                 self.cancels = 0;
+                                match &action {
+                                    Action::SetKeys(keys) => {
+                                        self.held_keys = keys.clone();
+                                        self.last_action_nonblocking = true;
+                                    }
+                                    Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
+                                        self.held_keys.clear();
+                                        self.last_action_nonblocking = false;
+                                    }
+                                    _ => {
+                                        self.last_action_nonblocking = false;
+                                    }
+                                }
                                 turn.note.calls += 1;
                                 turn.note.first.get_or_insert(now);
                                 turn.actions.push(action.short());
+                                self.commit_interjection(&mut turn, out);
                                 out.push(Out::Act { id, action });
                             }
                         }
@@ -1256,8 +1445,8 @@ impl<M: Mind> Stream<M> {
     /// as it did before the opening. `owed` is what closes the turn otherwise: only a line break if the model ended
     /// it itself.
     fn finish(&mut self, mut turn: Turn<M::Mark>, owed: &'static str, now: f64, out: &mut Vec<Out>) -> Result<()> {
-        self.flush(out, !matches!(turn.part, Writing::Thought { .. }));
         if turn.note.kept {
+            self.flush(out, !matches!(turn.part, Writing::Thought { .. }));
             self.stood = Stood { input: false, text: false, owed };
             let said = std::mem::take(&mut self.turn_said);
             if !said.trim().is_empty() {
@@ -1268,6 +1457,7 @@ impl<M: Mind> Stream<M> {
             }
             out.push(Out::End);
         } else {
+            self.partial.clear();
             self.turn_said.clear();
             self.back(turn.opened)?;
             self.stood = turn.before;
@@ -1281,7 +1471,7 @@ impl<M: Mind> Stream<M> {
         if turn.repeat_stopped {
             self.active = false;
             self.news = false;
-        } else if done_acting {
+        } else if done_acting && !turn.peek {
             self.recent_actions.clear();
             self.repeat_cycle.clear();
             self.active = false;
@@ -1343,8 +1533,9 @@ impl<M: Mind> Stream<M> {
     /// (`period = 2..=5`) action cycle beyond `max_repeats`.
     fn detect_repeat_loop(&self, next: &Action) -> Option<(Vec<Action>, usize, String)> {
         let n = self.recent_actions.len();
-        // Period 1: identical consecutive action (`Scroll`/`Key` get 3x, `HoldKey` gets 4x for continuous movement).
+        // Period 1: identical consecutive action (`Scroll`/`Key` get 3x, `HoldKey` gets 4x, `SetKeys` gets 10x).
         let single_limit = match next {
+            Action::SetKeys(..) => self.set.max_repeats.saturating_mul(10),
             Action::HoldKey(..) => self.set.max_repeats.saturating_mul(4),
             Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
             _ => self.set.max_repeats,
@@ -1353,8 +1544,8 @@ impl<M: Mind> Stream<M> {
             return Some((vec![next.clone()], single_limit, next.short()));
         }
         // Periods 2..=5: catches alternating loops such as `click -> escape -> click -> escape` or Spotlight retries.
-        // Pure keyboard cycles (e.g. game movement `d -> arrowright` or 2048 arrow cycles) get 3x headroom.
-        let is_key = |a: &Action| matches!(a, Action::Key(..) | Action::HoldKey(..));
+        // Pure keyboard cycles (e.g. game movement `d -> w+d -> d` or 2048 arrow cycles) get 3x headroom.
+        let is_key = |a: &Action| matches!(a, Action::Key(..) | Action::HoldKey(..) | Action::SetKeys(..));
         for p in 2..=5usize {
             let base_limit = self.set.max_repeats;
             let key_limit = base_limit.saturating_mul(3);

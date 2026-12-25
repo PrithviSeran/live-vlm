@@ -34,6 +34,8 @@ pub enum Action {
     Key(Vec<String>),
     /// Hold one or more keys down together for `duration_ms` (50..=3000 ms), e.g. game movement `["w", "d"]`.
     HoldKey(Vec<String>, u32),
+    /// Non-blocking held-key state: sets the exact keys currently held down (`[]` releases all held keys).
+    SetKeys(Vec<String>),
 }
 
 /// What one parameter of a tool holds.
@@ -121,7 +123,7 @@ impl Action {
             .ok_or_else(|| "expected <function=name> XML format".to_string())?;
         let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
         let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
-        let lookup_name = if name == "hold_key" { "key" } else { name };
+        let lookup_name = if name == "hold_key" || name == "set_keys" { "key" } else { name };
         let tool = TOOLS.iter().find(|t| t.name == lookup_name).ok_or_else(|| format!("unknown function {name:?}"))?;
         let mut seen: HashMap<&str, &str> = HashMap::new();
         while !rest.is_empty() {
@@ -171,6 +173,25 @@ impl Action {
                 None => raw_n,
             };
             return Ok((Action::Scroll(pt, signed), region));
+        }
+        if name == "set_keys" {
+            let keys_raw = seen.remove("keys").ok_or_else(|| "missing parameter \"keys\"".to_string())?;
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for set_keys"));
+            }
+            let parsed = serde_json::from_str::<Vec<String>>(keys_raw.trim())
+                .map_err(|_| format!("invalid keys: expected JSON array like [\"w\", \"d\"] or [], got {:?}", keys_raw.trim()))?;
+            let mut dedup: Vec<String> = Vec::with_capacity(parsed.len());
+            for k in parsed {
+                let norm = k.trim().to_lowercase();
+                if norm.is_empty() {
+                    return Err("set_keys entries must be non-empty key names".into());
+                }
+                if !dedup.contains(&norm) {
+                    dedup.push(norm);
+                }
+            }
+            return Ok((Action::SetKeys(dedup), region));
         }
         if name == "key" || name == "hold_key" {
             let keys_raw = seen.remove("keys").ok_or_else(|| "missing parameter \"keys\"".to_string())?;
@@ -286,8 +307,8 @@ impl Action {
             Action::Right(p) => Action::Right(check_double_map(*p)?),
             Action::Drag(a, b) => Action::Drag(rect.map(*a), rect.map(*b)),
             Action::Scroll(p, n) => Action::Scroll(rect.map(*p), *n),
-            Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
-                return Err("type and key do not take a region parameter".into());
+            Action::Type(_) | Action::Key(_) | Action::HoldKey(..) | Action::SetKeys(_) => {
+                return Err("type, key, and set_keys do not take a region parameter".into());
             }
         })
     }
@@ -316,6 +337,9 @@ impl Action {
                     list(keys)
                 );
             }
+            Action::SetKeys(keys) => {
+                return format!("\n<function=set_keys>\n<parameter=keys>\n{}\n</parameter>\n</function>\n", list(keys));
+            }
         };
         let tool = TOOLS.iter().find(|t| t.name == name).expect("every action has a tool");
         let mut parameters = String::new();
@@ -339,6 +363,13 @@ impl Action {
             Action::Type(text) => format!("type {text:?}"),
             Action::Key(keys) => format!("key {}", keys.join("+")),
             Action::HoldKey(keys, ms) => format!("hold key {} for {ms}ms", keys.join("+")),
+            Action::SetKeys(keys) => {
+                if keys.is_empty() {
+                    "release all keys".into()
+                } else {
+                    format!("set keys {}", keys.join("+"))
+                }
+            }
         }
     }
 
@@ -497,5 +528,24 @@ mod tests {
         assert_eq!(Action::parse(hi), Some(Action::HoldKey(vec!["d".into()], 3000)));
         let alias = "<function=hold_key>\n<parameter=keys>\n[\"arrowright\"]\n</parameter>\n<parameter=duration_ms>\n250\n</parameter>\n</function>";
         assert_eq!(Action::parse(alias), Some(Action::HoldKey(vec!["arrowright".into()], 250)));
+    }
+
+    #[test]
+    fn set_keys_parses_nonblocking_state_and_empty_release() {
+        let move_right = Action::SetKeys(vec!["w".into(), "d".into()]);
+        assert_eq!(Action::parse(&move_right.call()), Some(move_right.clone()));
+        assert_eq!(move_right.short(), "set keys w+d");
+
+        let release = Action::SetKeys(vec![]);
+        assert_eq!(Action::parse(&release.call()), Some(release.clone()));
+        assert_eq!(release.short(), "release all keys");
+
+        let dup = "<function=set_keys>\n<parameter=keys>\n[\"D\", \"w\", \"d\"]\n</parameter>\n</function>";
+        assert_eq!(Action::parse(dup), Some(Action::SetKeys(vec!["d".into(), "w".into()])));
+
+        let bad_empty = "<function=set_keys>\n<parameter=keys>\n[\"\"]\n</parameter>\n</function>";
+        assert_eq!(Action::parse(bad_empty), None);
+        let bad_region = "<function=set_keys>\n<parameter=region>\n1\n</parameter>\n<parameter=keys>\n[\"d\"]\n</parameter>\n</function>";
+        assert_eq!(Action::parse_with_region(bad_region), None);
     }
 }

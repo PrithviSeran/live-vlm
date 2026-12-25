@@ -5,8 +5,8 @@ use anyhow::{Result, bail};
 use engine::action::Action;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,123 @@ static DRAG_EVENT_NUM: AtomicI64 = AtomicI64::new(1);
 static ACTING: AtomicBool = AtomicBool::new(false);
 static LAST_ACT_END_MS: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[derive(Default)]
+struct HeldKeyState {
+    /// Currently held non-modifier virtual keycodes (in press order).
+    main: Vec<u16>,
+    /// Currently held modifier `(keycode, flag_bit)` pairs (in press order).
+    modifiers: Vec<(u16, u64)>,
+    flags: u64,
+    last_updated: Option<Instant>,
+}
+
+static HELD_KEYS: OnceLock<Mutex<HeldKeyState>> = OnceLock::new();
+
+fn held_keys_lock() -> &'static Mutex<HeldKeyState> {
+    HELD_KEYS.get_or_init(|| Mutex::new(HeldKeyState::default()))
+}
+
+/// Pure diff helper: returns `(to_release, to_press)` preserving order.
+fn diff_keycodes(current: &[u16], desired: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    let to_release = current.iter().copied().filter(|k| !desired.contains(k)).collect();
+    let to_press = desired.iter().copied().filter(|k| !current.contains(k)).collect();
+    (to_release, to_press)
+}
+
+/// Immediately releases any keys currently held by `Action::SetKeys`. Safe and fast no-op if none are held.
+pub fn release_all_held_keys() {
+    let _ = apply_set_keys(&[]);
+}
+
+/// Auto-releases held keys if no `set_keys` update has arrived within `max_idle` (prevents stuck keys on stalls).
+pub fn maybe_release_stale_held_keys(max_idle: Duration) -> bool {
+    let stale = {
+        let st = held_keys_lock().lock().unwrap();
+        let any_held = !st.main.is_empty() || !st.modifiers.is_empty();
+        any_held && st.last_updated.is_some_and(|t| t.elapsed() >= max_idle)
+    };
+    if stale {
+        release_all_held_keys();
+    }
+    stale
+}
+
+/// Updates the OS held-key state to match `keys` without sleeping (zero-block real-time control).
+fn apply_set_keys(keys: &[String]) -> Result<()> {
+    let mut target_flags = 0u64;
+    let mut target_mods: Vec<(u16, u64)> = vec![];
+    let mut target_main: Vec<u16> = vec![];
+    for k in keys {
+        match k.as_str() {
+            "cmd" | "command" | "meta" | "super" if target_flags & FLAG_CMD == 0 => {
+                target_flags |= FLAG_CMD;
+                target_mods.push((KEY_CMD, FLAG_CMD));
+            }
+            "ctrl" | "control" if target_flags & FLAG_CTRL == 0 => {
+                target_flags |= FLAG_CTRL;
+                target_mods.push((KEY_CTRL, FLAG_CTRL));
+            }
+            "alt" | "opt" | "option" if target_flags & FLAG_ALT == 0 => {
+                target_flags |= FLAG_ALT;
+                target_mods.push((KEY_ALT, FLAG_ALT));
+            }
+            "shift" if target_flags & FLAG_SHIFT == 0 => {
+                target_flags |= FLAG_SHIFT;
+                target_mods.push((KEY_SHIFT, FLAG_SHIFT));
+            }
+            "cmd" | "command" | "meta" | "super"
+            | "ctrl" | "control"
+            | "alt" | "opt" | "option"
+            | "shift" => {}
+            other => {
+                let code = keycode(other)?;
+                if !target_main.contains(&code) {
+                    target_main.push(code);
+                }
+            }
+        }
+    }
+
+    let mut st = held_keys_lock().lock().unwrap();
+    if st.main == target_main && st.flags == target_flags {
+        if !st.main.is_empty() || !st.modifiers.is_empty() {
+            st.last_updated = Some(Instant::now());
+        }
+        return Ok(());
+    }
+
+    let (release_main, press_main) = diff_keycodes(&st.main, &target_main);
+    let cur_flags = st.flags;
+    for code in release_main.into_iter().rev() {
+        post_key(code, false, cur_flags)?;
+    }
+
+    // Update modifiers if changed.
+    let mut active_flags = st.flags;
+    for &(mod_code, bit) in st.modifiers.iter().rev() {
+        if target_flags & bit == 0 {
+            active_flags &= !bit;
+            post_flags(mod_code, active_flags)?;
+        }
+    }
+    for &(mod_code, bit) in &target_mods {
+        if st.flags & bit == 0 {
+            active_flags |= bit;
+            post_flags(mod_code, active_flags)?;
+        }
+    }
+
+    for code in press_main {
+        post_key(code, true, target_flags)?;
+    }
+
+    st.main = target_main;
+    st.modifiers = target_mods;
+    st.flags = target_flags;
+    st.last_updated = if st.main.is_empty() && st.modifiers.is_empty() { None } else { Some(Instant::now()) };
+    Ok(())
+}
 
 fn epoch_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -377,6 +494,9 @@ unsafe extern "C" fn takeover_callback(_proxy: *mut c_void, kind: u32, event: CG
         Some((prev_t, prev_kind)) => (at - prev_t) >= 1.0 || (prev_kind == "move" && label != "move"),
     };
     if should_emit {
+        if label == "key" || label == "mouse" {
+            release_all_held_keys();
+        }
         state.last_emit = Some((at, label));
         (state.on_input)(at, label);
     }
@@ -521,6 +641,7 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             sleep(Duration::from_millis(80));
         }
         Action::Type(text) => {
+            release_all_held_keys();
             for ch in text.chars() {
                 if let Some((code, flags)) = ascii_key(ch) {
                     post_key(code, true, flags)?;
@@ -536,7 +657,11 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             }
             sleep(Duration::from_millis(150));
         }
+        Action::SetKeys(keys) => {
+            apply_set_keys(keys)?;
+        }
         Action::Key(keys) | Action::HoldKey(keys, _) => {
+            release_all_held_keys();
             let hold_ms = match action {
                 Action::HoldKey(_, ms) => Some((*ms).clamp(50, 3000) as u64),
                 _ => None,
@@ -730,5 +855,17 @@ mod tests {
         // Non-ASCII falls back to single-character Unicode posting.
         assert_eq!(ascii_key('é'), None);
         assert_eq!(ascii_key('🚀'), None);
+    }
+
+    #[test]
+    fn diff_keycodes_releases_removed_and_presses_added_without_retapping_held() {
+        let (rel, press) = diff_keycodes(&[], &[0x02]);
+        assert_eq!((rel, press), (vec![], vec![0x02]));
+        let (rel, press) = diff_keycodes(&[0x02], &[0x0D, 0x02]);
+        assert_eq!((rel, press), (vec![], vec![0x0D]));
+        let (rel, press) = diff_keycodes(&[0x0D, 0x02], &[0x02]);
+        assert_eq!((rel, press), (vec![0x0D], vec![]));
+        let (rel, press) = diff_keycodes(&[0x02], &[]);
+        assert_eq!((rel, press), (vec![0x02], vec![]));
     }
 }

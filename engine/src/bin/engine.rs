@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
     let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode) = (None, None, None, false);
     let mut voice_cfg = VoiceConfig::default();
-    let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think) = (None, None, None, None, None);
+    let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think, mut peek_words) = (None, None, None, None, None, None);
     while let Some(a) = args.next() {
         if a == "--once" {
             once = true;
@@ -93,6 +93,7 @@ fn main() -> Result<()> {
             "--compact-idle" => compact_idle = Some(value()?.parse()?),
             "--compact-hard" => compact_hard = Some(value()?.parse()?),
             "--think" => think = Some(parse_think(&value()?)?),
+            "--peek-words" => peek_words = Some(value()?.parse()?),
             _ => bail!("unknown option {a}"),
         }
     }
@@ -114,6 +115,9 @@ fn main() -> Result<()> {
     }
     if let Some(v) = think {
         set.think_mode = v;
+    }
+    if let Some(v) = peek_words {
+        set.peek_words = v;
     }
     let tok = Arc::new(Tokenizer::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/qwen4"))?);
     if let Some(folder) = again {
@@ -314,6 +318,7 @@ enum Sound {
         start: Instant,
         epoch: Arc<AtomicU64>,
         speaking_until_ms: Arc<AtomicU64>,
+        interject_until_ms: Arc<AtomicU64>,
         voice: Option<VoiceHandle>,
         local_voice: Arc<AtomicBool>,
     },
@@ -345,17 +350,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start, epoch, speaking_until_ms, voice, local_voice } => {
+                Sound::Client { events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, voice, local_voice)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
-                    let Some((events, back, start, epoch, speaking_until_ms, voice, local_voice)) = &client else { continue };
+                    let Some((events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice)) = &client else { continue };
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -380,11 +385,13 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                     };
                     (heard, worked) = (heard + samples.len(), worked + before.elapsed().as_secs_f64());
                     // Sustained ~240 ms VAD speech-onset barge-in: cuts speaker playback ahead of `Event::Word`
-                    // (for server-side TTS, only while speaking; for local Mac TTS, client gates on its own local playback).
+                    // (suppressed during a brief proactive interjection overlap grace window so trailing user
+                    // syllables don't immediately clip the model's interjection).
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    let in_interject_grace = now_ms < interject_until_ms.load(Ordering::Acquire);
                     if let Some(rms) = speech_onset_rms {
-                        let now_ms = start.elapsed().as_millis() as u64;
                         let local = local_voice.load(Ordering::Acquire);
-                        if local || (voice.is_some() && now_ms < speaking_until_ms.load(Ordering::Acquire)) {
+                        if !in_interject_grace && (local || (voice.is_some() && now_ms < speaking_until_ms.load(Ordering::Acquire))) {
                             println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
                             speaking_until_ms.store(0, Ordering::Release);
                             let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -398,8 +405,8 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         match &event {
                             Event::Word(word) => {
                                 println!("\n[{:7.2}] heard: {word}", start.elapsed().as_secs_f64());
-                                // Immediately cancel any in-flight TTS playback without waiting for Qwen4's step.
-                                if voice.is_some() || local_voice.load(Ordering::Acquire) {
+                                // Immediately cancel any in-flight TTS playback unless inside interjection grace.
+                                if !in_interject_grace && (voice.is_some() || local_voice.load(Ordering::Acquire)) {
                                     speaking_until_ms.store(0, Ordering::Release);
                                     let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                                     if let Some(v) = voice {
@@ -410,6 +417,7 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                                 let _ = send(&mut *back.lock().unwrap(), &Out::Word(word.clone()), &[]);
                             }
                             Event::Pause => {
+                                interject_until_ms.store(0, Ordering::Release);
                                 let _ = send(&mut *back.lock().unwrap(), &Out::Pause, &[]);
                             }
                             _ => {}
@@ -602,6 +610,7 @@ fn serve<M: Mind>(
     let to_client = Arc::new(Mutex::new(client));
     let active_epoch = Arc::new(AtomicU64::new(1));
     let speaking_until_ms = Arc::new(AtomicU64::new(0));
+    let interject_until_ms = Arc::new(AtomicU64::new(0));
     let local_voice = Arc::new(AtomicBool::new(voice_mode));
     let (tx, rx) = mpsc::channel::<Incoming>();
     let mut receiver = Receiver::default();
@@ -620,6 +629,7 @@ fn serve<M: Mind>(
             start,
             epoch: active_epoch.clone(),
             speaking_until_ms: speaking_until_ms.clone(),
+            interject_until_ms: interject_until_ms.clone(),
             voice: voice.cloned(),
             local_voice: local_voice.clone(),
         })?;
@@ -681,6 +691,8 @@ fn serve<M: Mind>(
             "compact_idle_tokens": set.compact_idle_tokens,
             "compact_hard_tokens": set.compact_hard_tokens,
             "quiet_when_idle": set.quiet_when_idle,
+            "peek_words": set.peek_words,
+            "silent_sentinel": set.silent_sentinel,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;
@@ -765,6 +777,10 @@ fn serve<M: Mind>(
             }
         }
         for o in &out {
+            if matches!(o, Out::Interject) {
+                let until = start.elapsed().as_millis() as u64 + 1800;
+                interject_until_ms.store(until, Ordering::Release);
+            }
             if let Some(tr) = &mut tracer {
                 tr.on_out(o, after, &stream.openings, stream.compactions, stream.mind.context_tokens());
             }

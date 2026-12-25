@@ -149,6 +149,13 @@ fn main() -> Result<()> {
     if execute {
         act::check_access()?;
     }
+    struct HeldKeysGuard;
+    impl Drop for HeldKeysGuard {
+        fn drop(&mut self) {
+            act::release_all_held_keys();
+        }
+    }
+    let _held_keys_guard = HeldKeysGuard;
     let stream = TcpStream::connect(("127.0.0.1", port)).context("the engine is not running")?;
     stream.set_nodelay(true)?;
     let (width, height) = source.size();
@@ -247,6 +254,9 @@ fn main() -> Result<()> {
     };
     let stop = counts.as_ref().map(|c| std::path::PathBuf::from(format!("{c}.stop")));
     while start.elapsed().as_secs_f64() < seconds && !stop.as_ref().is_some_and(|s| s.exists()) {
+        if execute && act::maybe_release_stale_held_keys(Duration::from_secs(4)) {
+            println!("[{:7.2}] [watchdog] auto-released stale held keys after 4 s idle", start.elapsed().as_secs_f64());
+        }
         let now = start.elapsed().as_secs_f64();
         if now < next {
             std::thread::sleep(Duration::from_secs_f64(next - now));
@@ -412,7 +422,18 @@ impl Line {
                     lv.on_end();
                 }
             }
-            Out::Pause | Out::Hello => {}
+            Out::Interject => {
+                if let Some(lv) = &self.local_voice {
+                    lv.on_interject();
+                }
+                println!("[{now:7.2}] [proactive interjection]");
+            }
+            Out::Pause => {
+                if let Some(lv) = &self.local_voice {
+                    lv.on_pause();
+                }
+            }
+            Out::Hello => {}
             Out::Quiet => println!("[{now:7.2}] (it looked and had nothing to say)"),
             other => println!("[{now:7.2}] {other:?}"),
         }
@@ -436,5 +457,12 @@ fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), l
         Action::Type(t) => format!("type {t:?}"),
         Action::Key(k) => format!("press {}", k.join("+")),
         Action::HoldKey(k, ms) => format!("hold {} for {ms}ms", k.join("+")),
+        Action::SetKeys(k) => {
+            if k.is_empty() {
+                "release all held keys".into()
+            } else {
+                format!("hold keys {} (non-blocking)", k.join("+"))
+            }
+        }
     }
 }

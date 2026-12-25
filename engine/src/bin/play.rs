@@ -306,7 +306,7 @@ fn play(loaded: &LoadedCase, folder: &Path, sound: bool, limit: f64, wait: f64, 
                 // that were said, that is once the ears have made them out and noticed the pause after them.
                 Out::End | Out::Quiet if !spoken || (!heard.is_empty() && paused) => over = Some((at - asked, at)),
                 Out::Cancelled(why) => cancelled.push(why),
-                Out::End | Out::Quiet | Out::Hello | Out::Sound { .. } | Out::StopSound { .. } => {}
+                Out::End | Out::Quiet | Out::Hello | Out::Sound { .. } | Out::StopSound { .. } | Out::Interject => {}
             }
         }
         let over = over.map(|o| o.0);

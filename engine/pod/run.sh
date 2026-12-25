@@ -95,7 +95,7 @@ case "${1:-}" in
     target/release/play --cases assets/cases --wait 900 --limit "${LIMIT:-90}" --out results/play.json | tee results/play.txt
     ;;
   serve)
-    target/release/engine --model "$MODEL" --ears assets/stt --device cuda --dtype "$DTYPE" --port 7878 ${VOICE:+--voice "$VOICE"} ${VOICE_MODE:+--voice-mode} ${SPEAKER:+--speaker "$SPEAKER"} ${TTS_INSTRUCT:+--tts-instruct "$TTS_INSTRUCT"} ${TTS_STEPS:+--tts-steps "$TTS_STEPS"} ${REGIONS:+--regions} ${LIVE:+--live} ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"} ${THINK:+--think "$THINK"} ${COMPACT_IDLE:+--compact-idle "$COMPACT_IDLE"} ${COMPACT_HARD:+--compact-hard "$COMPACT_HARD"} ${DIFF_THRESHOLD:+--diff-threshold "$DIFF_THRESHOLD"} ${TRACE_DIR:+--trace-dir "$TRACE_DIR"}
+    target/release/engine --model "$MODEL" --ears assets/stt --device cuda --dtype "$DTYPE" --port 7878 ${VOICE:+--voice "$VOICE"} ${VOICE_MODE:+--voice-mode} ${SPEAKER:+--speaker "$SPEAKER"} ${TTS_INSTRUCT:+--tts-instruct "$TTS_INSTRUCT"} ${TTS_STEPS:+--tts-steps "$TTS_STEPS"} ${REGIONS:+--regions} ${LIVE:+--live} ${PEEK_WORDS:+--peek-words "$PEEK_WORDS"} ${MAX_THOUGHT:+--max-thought "$MAX_THOUGHT"} ${THINK:+--think "$THINK"} ${COMPACT_IDLE:+--compact-idle "$COMPACT_IDLE"} ${COMPACT_HARD:+--compact-hard "$COMPACT_HARD"} ${DIFF_THRESHOLD:+--diff-threshold "$DIFF_THRESHOLD"} ${TRACE_DIR:+--trace-dir "$TRACE_DIR"}
     ;;
   where)
     # The check at the start of `learn` found the engine and the official code picking another next token at 11 of

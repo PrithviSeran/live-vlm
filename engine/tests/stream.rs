@@ -1764,3 +1764,124 @@ fn compaction_waits_for_pending_actions_and_unanswered_user_prompts() {
     // Compaction may run cleanly AFTER the pending action resolves and the turn finishes, never before.
     check_format(&r.stream.mind.transcript());
 }
+
+/// `[silent]` sentinel lets models stay silent cleanly even after `<think>...</think>` when EOS probability is ~0:
+/// the turn is rewound with zero trace and emits `Out::Quiet` (never `Out::Say`), while normal text and non-silent
+/// bracketed text (`[ok]`) stream normally.
+#[test]
+fn silent_sentinel_rewinds_turn_and_suppresses_speech() {
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        if body.contains("bracket reply") {
+            "</think>[ok] heard you.<|im_end|>".into()
+        } else if body.contains("stay quiet here") {
+            "Not needed, staying quiet.</think>[silent]<|im_end|>".into()
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+    let mut set = Settings::default();
+    set.silent_sentinel = true;
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.2, "stay quiet here"),
+        typed(1.5, "bracket reply"),
+    ];
+    let mut r = Run::set(mind, &c, events, None, set);
+    r.until(4.0);
+    let (said, _) = r.sent();
+    assert_eq!(said, "[ok] heard you.", "silent turn must not leak [silent] into Out::Say");
+    assert!(!r.stream.mind.transcript().contains("[silent]"), "silent turn must be rewound out of transcript");
+    assert!(r.count(|o| *o == Out::Quiet) >= 1, "silent sentinel must emit Out::Quiet");
+    check_format(&r.stream.mind.transcript());
+}
+
+/// Mid-sentence speculative peek (`peek_words = 3`):
+/// - When the model returns `<|im_end|>` (or `[silent]`), the peek rolls back with zero trace and `Heard:` stays unbroken.
+/// - When the model chooses to speak mid-sentence (e.g. on trigger word `"A"`), it emits `Out::Interject` before
+///   `Out::Say`, finishes its short interjection without being killed by trailing user words, and subsequent words
+///   open a fresh `Heard:` turn cleanly.
+#[test]
+fn mid_sentence_peek_rewinds_on_silence_and_interjects_on_trigger() {
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        let already_interjected = body.contains("Gotcha, you said A!");
+        if !already_interjected && body.contains("letter A") {
+            // Zero-think peek already closed `<think></think>`, so write directly.
+            "Gotcha, you said A!<|im_end|>".into()
+        } else if body.contains("afterwards") {
+            "Heard the rest too.<|im_end|>".into()
+        } else {
+            "<|im_end|>".into()
+        }
+    });
+    let mut set = Settings {
+        hold_frames_while_hearing: true,
+        peek_words: 3,
+        silent_sentinel: true,
+        think_mode: engine::stream::ThinkMode::Off,
+        ..Settings::default()
+    };
+    set.quiet_when_idle = true;
+    let events = vec![
+        frame(0.0, &[]),
+        // First 3 words: peek fires and stays silent (must rewind cleanly).
+        (0.20, Event::Word("one".into())),
+        (0.30, Event::Word("two".into())),
+        (0.40, Event::Word("three".into())),
+        // Next 3 words contain trigger "letter A": peek fires and proactively interjects!
+        (0.60, Event::Word("the".into())),
+        (0.70, Event::Word("letter".into())),
+        (0.80, Event::Word("A".into())),
+        // Trailing user word arrives mid-interjection; interjection must finish cleanly, then read "afterwards".
+        (0.82, Event::Word("afterwards".into())),
+        (1.20, Event::Pause),
+    ];
+    let mut r = Run::set(mind, &c, events, None, set);
+    r.until(4.0);
+    let interject_pos = r.out.iter().position(|(_, o)| *o == Out::Interject).expect("expected Out::Interject");
+    let first_say_pos = r.out.iter().position(|(_, o)| matches!(o, Out::Say(_))).expect("expected Out::Say");
+    assert!(interject_pos < first_say_pos, "Out::Interject must precede the first Out::Say");
+    let (said, _) = r.sent();
+    assert!(said.contains("Gotcha, you said A!"), "interjection was cut or missing: {said:?}");
+    assert!(said.contains("Heard the rest too."), "post-interjection speech was lost: {said:?}");
+    let tr = r.stream.mind.transcript();
+    assert!(tr.contains("Heard: one two three the letter A"), "silent peek must keep Heard: unbroken: {tr}");
+    check_format(&tr);
+}
+
+/// Non-blocking `Action::SetKeys` reports `Held keys:` in context, settles quickly (<= 50 ms instead of 1.0 s),
+/// and clears cleanly when `set_keys([])` is called.
+#[test]
+fn nonblocking_set_keys_tracks_held_state_and_fast_settles() {
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        if body.matches("<|im_start|>tool").count() >= 2 {
+            "</think>Stopped moving.<|im_end|>".into()
+        } else if body.contains("Held keys: w, d") {
+            format!("</think>{}<|im_end|>", Action::SetKeys(vec![]).written())
+        } else if body.contains("Run and jump") {
+            format!("</think>{}<|im_end|>", Action::SetKeys(vec!["w".into(), "d".into()]).written())
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Run and jump")], None, set);
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, .. } => vec![(now + 0.01, Event::Performed { id: *id, at: now + 0.01 })],
+        _ => vec![],
+    });
+    r.until(2.0);
+    let acts = r.acts();
+    assert_eq!(acts, vec![Action::SetKeys(vec!["w".into(), "d".into()]), Action::SetKeys(vec![])]);
+    assert!(r.stream.mind.transcript().contains("Held keys: w, d"), "Held keys header missing from context");
+    assert_eq!(r.sent().0, "Stopped moving.");
+    // Both actions + final reply finished well inside 1.0 s (would have taken >2.0 s under blocking 1.0 s settle).
+    let last_end = r.out.iter().rev().find(|(_, o)| *o == Out::End).unwrap().0;
+    assert!(last_end < 1.2, "non-blocking SetKeys took too long to settle: {last_end:.2}s");
+    check_format(&r.stream.mind.transcript());
+}

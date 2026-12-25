@@ -31,8 +31,9 @@ All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom
 /// like natural phone conversation rather than terminal narration.
 pub const VOICE_INSTRUCTIONS: &str = "\
 \nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
+When nothing is needed from you or you should stay silent while listening, end your turn with no text or reply with `[silent]` only.
 To open or switch apps on macOS, prefer Spotlight (`cmd+space`, type the app name, press `return`) instead of clicking the Dock if the Dock is hidden or a click does not switch apps.
-For games or continuous movement, hold one or more keys down together by passing optional `duration_ms` (50 to 3000 ms, e.g. 500) to `key` (such as `[\"d\"]` or `[\"w\", \"d\"]` for 500 ms).";
+For games or continuous movement, prefer non-blocking `set_keys` (e.g. `set_keys([\"d\"])` or `set_keys([\"w\", \"d\"])` to keep moving while watching live frames, and `set_keys([])` to release all held keys), or pass `duration_ms` (50 to 3000 ms) to `key` for a timed hold.";
 
 /// Which framing of screen updates and tools the prompt describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,7 +59,7 @@ pub fn tools() -> Vec<String> {
 
 pub fn tools_for(mode: PromptMode) -> Vec<String> {
     let with_region = mode == PromptMode::RegionsLocal;
-    TOOLS
+    let mut out: Vec<String> = TOOLS
         .iter()
         .map(|t| {
             let mut properties: Vec<String> = vec![];
@@ -82,7 +83,14 @@ pub fn tools_for(mode: PromptMode) -> Vec<String> {
                 required.join(", ")
             )
         })
-        .collect()
+        .collect();
+    if mode != PromptMode::Squares {
+        out.push(
+            r#"{"type": "function", "function": {"name": "set_keys", "description": "Set the exact keys currently held down without blocking (e.g. [\"w\", \"d\"] to move continuously while watching live frames, or [] to release all held keys).", "parameters": {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}}}, "required": ["keys"]}}}"#
+                .into(),
+        );
+    }
+    out
 }
 
 /// The start of every conversation, in the pieces the official code makes of it: each with whether the engine's own
