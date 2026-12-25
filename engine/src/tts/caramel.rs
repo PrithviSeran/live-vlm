@@ -631,8 +631,9 @@ fn snake_raw(x: &Tensor, a: &Tensor) -> Result<Tensor> {
 }
 
 struct VocCausalConv {
-    weight: Tensor, // [out_c, in_c/groups, k]
-    bias: Tensor,   // [1, out_c, 1]
+    weight: Tensor,      // [out_c, in_c/groups, k]
+    weight_pw: Option<Tensor>, // [out_c, in_c] when k == 1 && groups == 1 (fast cuBLAS GEMM)
+    bias: Tensor,        // [1, out_c, 1]
     left_pad: usize,
     dilation: usize,
     groups: usize,
@@ -643,12 +644,23 @@ impl VocCausalConv {
     fn load(st: &MmapedSafetensors, w_name: &str, b_name: &str, dilation: usize, groups: usize, dev: &Device) -> Result<Self> {
         let w = st.load(w_name, dev)?.to_dtype(DType::F32)?.transpose(1, 2)?.contiguous()?;
         let out_c = w.dim(0)?;
+        let in_c = w.dim(1)?;
         let k = w.dim(2)?;
+        let weight_pw = if k == 1 && groups == 1 {
+            Some(w.reshape((out_c, in_c))?.contiguous()?)
+        } else {
+            None
+        };
         let b = st.load(b_name, dev)?.to_dtype(DType::F32)?.reshape((1, out_c, 1))?;
-        Ok(Self { weight: w, bias: b, left_pad: (k - 1) * dilation, dilation, groups })
+        Ok(Self { weight: w, weight_pw, bias: b, left_pad: (k - 1) * dilation, dilation, groups })
     }
 
     fn apply(&self, padded: &Tensor, out_t: usize) -> Result<Tensor> {
+        if let Some(w_pw) = &self.weight_pw {
+            // Fast pointwise 1x1 conv via single GEMM: [out_c, in_c] @ [in_c, out_t] -> [1, out_c, out_t].
+            let x2 = padded.squeeze(0)?.contiguous()?;
+            return Ok(w_pw.matmul(&x2)?.unsqueeze(0)?.broadcast_add(&self.bias)?);
+        }
         if self.groups > 1 && self.groups == self.weight.dim(0)? && self.weight.dim(1)? == 1 {
             let k = self.weight.dim(2)?;
             let mut acc: Option<Tensor> = None;
@@ -683,8 +695,10 @@ impl VocCausalConv {
 }
 
 struct VocTransConv {
-    weight: Tensor, // [in_c, out_c, k]
-    bias: Tensor,   // [1, out_c, 1]
+    weight: Tensor,            // [in_c, out_c, k]
+    weight_gemm: Option<Tensor>, // [out_c * 2 * stride, in_c] when k == 2 * stride (fast GEMM overlap-add)
+    out_c: usize,
+    bias: Tensor,              // [1, out_c, 1]
     stride: usize,
     trim: usize,
 }
@@ -692,16 +706,47 @@ struct VocTransConv {
 impl VocTransConv {
     /// Loads MLX-layout `[out_c, k, in_c]` and transposes to Candle `[in_c, out_c, k]`.
     fn load(st: &MmapedSafetensors, w_name: &str, b_name: &str, stride: usize, dev: &Device) -> Result<Self> {
-        let w = st.load(w_name, dev)?.to_dtype(DType::F32)?; // [out_c, k, in_c]
-        let out_c = w.dim(0)?;
-        let w = w.permute((2, 0, 1))?.contiguous()?; // [in_c, out_c, k]
-        let b = st.load(b_name, dev)?.to_dtype(DType::F32)?.reshape((1, out_c, 1))?;
+        let w_mlx = st.load(w_name, dev)?.to_dtype(DType::F32)?; // [out_c, k, in_c]
+        let (out_c, k, in_c) = w_mlx.dims3()?;
         let pad = stride.div_ceil(2);
         let trim = pad * 2 - (stride % 2);
-        Ok(Self { weight: w, bias: b, stride, trim })
+        let weight_gemm = if k == 2 * stride && trim == stride {
+            // [out_c, 2*stride, in_c] -> [out_c * 2 * stride, in_c]
+            Some(w_mlx.reshape((out_c * k, in_c))?.contiguous()?)
+        } else {
+            None
+        };
+        let w = w_mlx.permute((2, 0, 1))?.contiguous()?; // [in_c, out_c, k]
+        let b = st.load(b_name, dev)?.to_dtype(DType::F32)?.reshape((1, out_c, 1))?;
+        Ok(Self { weight: w, weight_gemm, out_c, bias: b, stride, trim })
     }
 
     fn forward_stream(&self, x: &Tensor, overlap: &mut Option<Tensor>) -> Result<Tensor> {
+        if let Some(wg) = &self.weight_gemm {
+            // Exact `conv_transpose1d` via single GEMM + half-stride overlap-add (avoids Candle's slow col2im1d).
+            let t = x.dim(2)?;
+            let out_len = t * self.stride;
+            let x2 = x.squeeze(0)?.contiguous()?; // [in_c, t]
+            let y = wg
+                .matmul(&x2)? // [out_c * 2 * stride, t]
+                .reshape((self.out_c, 2, self.stride, t))?
+                .transpose(2, 3)? // [out_c, 2, t, stride]
+                .contiguous()?
+                .reshape((1, self.out_c, 2, out_len))?;
+            let first = y.i((.., .., 0, ..))?;  // [1, out_c, t * stride]
+            let second = y.i((.., .., 1, ..))?; // [1, out_c, t * stride]
+            let prev = match overlap.take() {
+                Some(p) => p,
+                None => Tensor::zeros((1, self.out_c, self.stride), DType::F32, x.device())?,
+            };
+            let shifted = if out_len > self.stride {
+                Tensor::cat(&[&prev, &second.narrow(2, 0, out_len - self.stride)?], 2)?
+            } else {
+                prev
+            };
+            *overlap = Some(second.narrow(2, out_len - self.stride, self.stride)?.contiguous()?);
+            return Ok((first + shifted)?.broadcast_add(&self.bias)?);
+        }
         let y = x.conv_transpose1d(&self.weight, 0, 0, self.stride, 1, 1)?;
         if self.trim == 0 {
             return Ok(y.broadcast_add(&self.bias)?);
