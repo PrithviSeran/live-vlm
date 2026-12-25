@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use engine::action::Action;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -25,9 +26,13 @@ const RIGHT_DOWN: u32 = 3;
 const RIGHT_UP: u32 = 4;
 const MOUSE_MOVED: u32 = 5;
 const LEFT_DRAGGED: u32 = 6;
+const FLAGS_CHANGED: u32 = 12;
 const BTN_LEFT: u32 = 0;
 const BTN_RIGHT: u32 = 1;
+const FIELD_MOUSE_EVENT_NUMBER: u32 = 0;
 const FIELD_CLICK_STATE: u32 = 1;
+const FIELD_MOUSE_DELTA_X: u32 = 4;
+const FIELD_MOUSE_DELTA_Y: u32 = 5;
 const SCROLL_UNIT_LINE: u32 = 1;
 
 const FLAG_SHIFT: u64 = 1 << 17;
@@ -35,15 +40,24 @@ const FLAG_CTRL: u64 = 1 << 18;
 const FLAG_ALT: u64 = 1 << 19;
 const FLAG_CMD: u64 = 1 << 20;
 
+const KEY_CMD: u16 = 0x37;
+const KEY_SHIFT: u16 = 0x38;
+const KEY_ALT: u16 = 0x3A;
+const KEY_CTRL: u16 = 0x3B;
+
+static DRAG_EVENT_NUM: AtomicI64 = AtomicI64::new(1);
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventCreateMouseEvent(source: CGEventSourceRef, kind: u32, pos: CGPoint, button: u32) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, down: bool) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, len: usize, chars: *const u16);
     fn CGEventCreateScrollWheelEvent(source: CGEventSourceRef, units: u32, wheel_count: u32, wheel1: i32) -> CGEventRef;
+    fn CGEventSetType(event: CGEventRef, kind: u32);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGWarpMouseCursorPosition(pos: CGPoint) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -66,7 +80,18 @@ pub fn check_access() -> Result<()> {
 }
 
 fn post_mouse(kind: u32, pos: CGPoint, button: u32, clicks: Option<i64>) -> Result<()> {
-    // Safety: creates, posts, and releases a standalone CoreGraphics mouse event.
+    post_mouse_ext(kind, pos, button, clicks, None, None)
+}
+
+fn post_mouse_ext(
+    kind: u32,
+    pos: CGPoint,
+    button: u32,
+    clicks: Option<i64>,
+    event_num: Option<i64>,
+    delta: Option<(i64, i64)>,
+) -> Result<()> {
+    // Safety: creates, configures, posts, and releases a standalone CoreGraphics mouse event.
     unsafe {
         let ev = CGEventCreateMouseEvent(null_mut(), kind, pos, button);
         if ev.is_null() {
@@ -75,6 +100,28 @@ fn post_mouse(kind: u32, pos: CGPoint, button: u32, clicks: Option<i64>) -> Resu
         if let Some(c) = clicks {
             CGEventSetIntegerValueField(ev, FIELD_CLICK_STATE, c);
         }
+        if let Some(n) = event_num {
+            CGEventSetIntegerValueField(ev, FIELD_MOUSE_EVENT_NUMBER, n);
+        }
+        if let Some((dx, dy)) = delta {
+            CGEventSetIntegerValueField(ev, FIELD_MOUSE_DELTA_X, dx);
+            CGEventSetIntegerValueField(ev, FIELD_MOUSE_DELTA_Y, dy);
+        }
+        CGEventPost(HID_TAP, ev);
+        CFRelease(ev);
+    }
+    Ok(())
+}
+
+fn post_flags(mod_keycode: u16, flags: u64) -> Result<()> {
+    // Safety: creates a keyboard event, converts it to `kCGEventFlagsChanged`, posts, and releases it.
+    unsafe {
+        let ev = CGEventCreateKeyboardEvent(null_mut(), mod_keycode, flags != 0);
+        if ev.is_null() {
+            bail!("CGEventCreateKeyboardEvent returned null");
+        }
+        CGEventSetType(ev, FLAGS_CHANGED);
+        CGEventSetFlags(ev, flags);
         CGEventPost(HID_TAP, ev);
         CFRelease(ev);
     }
@@ -180,19 +227,30 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
         }
         Action::Drag(a, b) => {
             let (pa, pb) = (coord(*a), coord(*b));
-            post_mouse(MOUSE_MOVED, pa, BTN_LEFT, None)?;
-            sleep(Duration::from_millis(50));
-            post_mouse(LEFT_DOWN, pa, BTN_LEFT, Some(1))?;
-            sleep(Duration::from_millis(20));
-            let steps = 12;
+            let ev_num = DRAG_EVENT_NUM.fetch_add(1, Ordering::Relaxed);
+            // Safety: moves the cursor to the drag start point on the active display.
+            unsafe {
+                CGWarpMouseCursorPosition(pa);
+            }
+            post_mouse_ext(MOUSE_MOVED, pa, BTN_LEFT, None, None, None)?;
+            sleep(Duration::from_millis(60));
+            post_mouse_ext(LEFT_DOWN, pa, BTN_LEFT, Some(1), Some(ev_num), None)?;
+            // WindowServer needs a short hold on title bars before dragging so it latches the window move.
+            sleep(Duration::from_millis(90));
+            let steps = 20;
+            let mut prev = pa;
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let pt = CGPoint { x: pa.x + (pb.x - pa.x) * t, y: pa.y + (pb.y - pa.y) * t };
-                post_mouse(LEFT_DRAGGED, pt, BTN_LEFT, None)?;
-                sleep(Duration::from_millis(10));
+                let dx = (pt.x - prev.x).round() as i64;
+                let dy = (pt.y - prev.y).round() as i64;
+                post_mouse_ext(LEFT_DRAGGED, pt, BTN_LEFT, None, Some(ev_num), Some((dx, dy)))?;
+                prev = pt;
+                sleep(Duration::from_millis(15));
             }
-            post_mouse(LEFT_UP, pb, BTN_LEFT, Some(1))?;
-            sleep(Duration::from_millis(120));
+            sleep(Duration::from_millis(40));
+            post_mouse_ext(LEFT_UP, pb, BTN_LEFT, Some(1), Some(ev_num), None)?;
+            sleep(Duration::from_millis(150));
         }
         Action::Scroll(p, amount) => {
             let pt = coord(*p);
@@ -220,26 +278,57 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
         }
         Action::Key(keys) => {
             let mut flags = 0u64;
+            let mut modifiers: Vec<(u16, u64)> = vec![];
             let mut main_keys = vec![];
             for k in keys {
                 match k.as_str() {
-                    "cmd" | "command" | "meta" | "super" => flags |= FLAG_CMD,
-                    "ctrl" | "control" => flags |= FLAG_CTRL,
-                    "alt" | "opt" | "option" => flags |= FLAG_ALT,
-                    "shift" => flags |= FLAG_SHIFT,
+                    "cmd" | "command" | "meta" | "super" if flags & FLAG_CMD == 0 => {
+                        flags |= FLAG_CMD;
+                        modifiers.push((KEY_CMD, FLAG_CMD));
+                    }
+                    "ctrl" | "control" if flags & FLAG_CTRL == 0 => {
+                        flags |= FLAG_CTRL;
+                        modifiers.push((KEY_CTRL, FLAG_CTRL));
+                    }
+                    "alt" | "opt" | "option" if flags & FLAG_ALT == 0 => {
+                        flags |= FLAG_ALT;
+                        modifiers.push((KEY_ALT, FLAG_ALT));
+                    }
+                    "shift" if flags & FLAG_SHIFT == 0 => {
+                        flags |= FLAG_SHIFT;
+                        modifiers.push((KEY_SHIFT, FLAG_SHIFT));
+                    }
+                    "cmd" | "command" | "meta" | "super"
+                    | "ctrl" | "control"
+                    | "alt" | "opt" | "option"
+                    | "shift" => {}
                     other => main_keys.push(keycode(other)?),
                 }
             }
             if main_keys.is_empty() {
                 bail!("key combo {keys:?} has only modifiers");
             }
+            // Send explicit FlagsChanged down/up around combos so macOS system shortcuts (e.g. Cmd+Tab App Switcher)
+            // properly commit and release instead of leaving modifier HUDs stuck open.
+            let mut active = 0u64;
+            for &(mod_code, bit) in &modifiers {
+                active |= bit;
+                post_flags(mod_code, active)?;
+                sleep(Duration::from_millis(15));
+            }
             for &code in &main_keys {
                 post_key(code, true, flags)?;
-                sleep(Duration::from_millis(20));
+                sleep(Duration::from_millis(25));
                 post_key(code, false, flags)?;
+                sleep(Duration::from_millis(15));
             }
-            // Spotlight (Cmd+Space) needs extra time to open and take keyboard focus before typing arrives.
-            let settle_ms = if flags == FLAG_CMD && main_keys == [0x31] { 250 } else { 120 };
+            for &(mod_code, bit) in modifiers.iter().rev() {
+                active &= !bit;
+                post_flags(mod_code, active)?;
+                sleep(Duration::from_millis(15));
+            }
+            // Spotlight (Cmd+Space) and App Switcher (Cmd+Tab) need extra settle time before next capture.
+            let settle_ms = if flags == FLAG_CMD && (main_keys == [0x31] || main_keys == [0x30]) { 250 } else { 120 };
             sleep(Duration::from_millis(settle_ms));
         }
     }

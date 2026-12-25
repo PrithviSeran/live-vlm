@@ -1471,7 +1471,105 @@ fn live_repeat_guard_catches_multi_step_oscillation_cycles() {
     );
     let t = r.stream.mind.transcript();
     assert!(t.contains("Not carried out: you already repeated the 2-step loop (click 848 12 -> key escape) 2 times in a row."), "{t}");
+    assert!(t.contains("Full screen (region "), "repeat nudge should trigger a fresh Full screen refresh: {t}");
     check_format(&t);
+}
+
+#[test]
+fn live_repeat_guard_keeps_key_headroom_without_uniform_cycle_false_positive() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[]), typed(0.5, "Switch to Safari.")];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Key(vec!["cmd".into(), "tab".into()]).call())
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(20.0);
+
+    // Key gets 3x max_repeats = 6 presses before warning (must NOT trip at 4 as a 2-step `cmd+tab -> cmd+tab` cycle).
+    assert_eq!(r.acts().len(), 6, "expected 6 cmd+tab presses, got {:?}", r.acts());
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Not carried out: you already ran key cmd+tab 6 times in a row."), "{t}");
+    check_format(&t);
+}
+
+#[test]
+fn live_forces_full_screen_refresh_on_user_turn_after_crops_and_every_n_crops() {
+    let c = Clock::default();
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Open the first panel."),
+        // Small local change (crop #1) while task is active.
+        frame(2.0, &[(120, 120, 220)]),
+        // New user turn after a crop-only frame -> must trigger a Full screen refresh!
+        typed(4.0, "Where did the other window go?"),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Where did the other window go?") {
+            "</think>I see the full screen now.<|im_end|>".into()
+        } else if body.contains("Changed region 1") {
+            "</think>Done with panel.<|im_end|>".into()
+        } else {
+            format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((120, 120)).call_in(Some(0)))
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    r.until(8.0);
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Changed region 1"), "expected initial crop: {t}");
+    assert!(t.contains("Where did the other window go?\nFull screen (region 2 [0, 0, 1000, 1000]):"), "expected Full screen refresh on new user turn after crops: {t}");
+    check_format(&t);
+}
+
+#[test]
+fn compaction_preserves_conversation_and_goal_across_many_actions_and_short_fragments() {
+    let c = Clock::default();
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = step.clone();
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Put Antigravity on the left side and Safari on the right."),
+        // Short 3-word follow-up fragment must NOT overwrite current_goal!
+        frame(3.0, &[(100, 100, 200)]),
+        typed(3.5, "Blow the screen."),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        let k = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if body.contains("Context compacted mid-task") {
+            assert!(
+                body.contains("Current goal: Put Antigravity on the left side and Safari on the right."),
+                "short fragment overwrote current_goal: {body}"
+            );
+            assert!(
+                body.contains("User: Put Antigravity on the left side and Safari on the right."),
+                "many actions evicted user conversation history: {body}"
+            );
+            assert!(body.contains("User: Blow the screen."), "recent short utterance should still be in conversation: {body}");
+            "</think>Continuing dual-screen layout.<|im_end|>".into()
+        } else if k < 10 {
+            let x = 200 + (k as u16) * 30;
+            format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((x, 200)).call_in(Some(0)))
+        } else {
+            "</think>Finished.<|im_end|>".into()
+        }
+    });
+    let set = Settings {
+        frame_mode: engine::stream::FrameMode::Regions,
+        compact_idle_tokens: 0,
+        compact_hard_tokens: 2800,
+        ..Settings::default()
+    }
+    .with_live();
+    let set = Settings { compact_idle_tokens: 0, compact_hard_tokens: 2800, ..set };
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(25.0);
+    assert!(r.stream.compactions >= 1, "expected mid-task compaction");
+    assert!(r.sent().0.contains("Continuing dual-screen layout."), "got: {:?}", r.sent().0);
+    check_format(&r.stream.mind.transcript());
 }
 
 #[test]

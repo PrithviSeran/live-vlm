@@ -233,6 +233,9 @@ pub struct Settings {
     pub compact_hard_tokens: usize,
     /// Controls whether turns think freely, skip thinking (`Off`), or adapt based on user vs follow-up turns.
     pub think_mode: ThinkMode,
+    /// In `Regions` mode, force a fresh full-screen frame after this many consecutive crop-only updates, on a new user
+    /// turn after crop updates, and after a repeat-guard nudge (`0` disables).
+    pub full_refresh_every: usize,
 }
 
 impl Default for Settings {
@@ -253,14 +256,15 @@ impl Default for Settings {
             compact_idle_tokens: 0,
             compact_hard_tokens: 0,
             think_mode: ThinkMode::Auto,
+            full_refresh_every: 0,
         }
     }
 }
 
 impl Settings {
     /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
-    /// bounded two-tier context compaction (hard ceiling <= 32k tokens), and short follow-up thinking so the model can
-    /// verify whether each action landed.
+    /// periodic full-screen refreshes, bounded two-tier context compaction (hard ceiling <= 32k tokens), and follow-up
+    /// thinking so the model can inspect whether each action landed.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
         self.hold_frames_while_hearing = true;
@@ -268,7 +272,8 @@ impl Settings {
         self.max_repeats = 2;
         self.compact_idle_tokens = 16_000;
         self.compact_hard_tokens = 28_000;
-        self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
+        self.think_mode = ThinkMode::Adaptive { followup_max: 256 };
+        self.full_refresh_every = 5;
         self
     }
 }
@@ -373,12 +378,18 @@ pub struct Stream<M: Mind> {
     call: Vec<u8>,
     /// Spoken text emitted during the current turn (captured for rolling compaction history).
     turn_said: String,
-    /// Rolling text-only history of recent exchanges and actions (zero image data), injected after compaction.
-    history: VecDeque<String>,
-    /// Current in-progress spoken utterance buffer (flushed to `history` on `Pause`).
+    /// Rolling text-only history of recent User/Assistant dialogue (never evicted by tool actions).
+    conversation: VecDeque<String>,
+    /// Rolling text-only history of recent actions / tool refusals (kept separate from dialogue).
+    action_history: VecDeque<String>,
+    /// Current in-progress spoken utterance buffer (flushed to `conversation` on `Pause`).
     heard_buf: String,
-    /// Most recent user request (retained across mid-task compaction).
+    /// Most recent substantive user request (retained across mid-task compaction).
     current_goal: Option<String>,
+    /// Consecutive crop-only frames read since the last full-screen frame (`Regions` mode).
+    crops_since_full: usize,
+    /// Next frame read should emit a full-screen refresh even if only a small area changed (or nothing changed).
+    force_full_frame: bool,
     /// Opening count at the last compaction (prevents repeated back-to-back compaction loops).
     last_compact_openings: usize,
     /// Suppresses an unprompted opening after idle compaction re-seeds the baseline screen.
@@ -443,9 +454,12 @@ impl<M: Mind> Stream<M> {
             partial: vec![],
             call: vec![],
             turn_said: String::new(),
-            history: VecDeque::new(),
+            conversation: VecDeque::new(),
+            action_history: VecDeque::new(),
             heard_buf: String::new(),
             current_goal: None,
+            crops_since_full: 0,
+            force_full_frame: false,
             last_compact_openings: 0,
             suppress_idle_open: false,
             news: false,
@@ -507,7 +521,7 @@ impl<M: Mind> Stream<M> {
             }
             Event::Refused { id, why } => {
                 if self.reported(id) {
-                    self.push_history(format!("Tool refused: {}", clip(&why, 160)));
+                    self.push_action(format!("Tool refused: {}", clip(&why, 160)));
                     self.results.push_back(Some(format!("Not carried out: {why}")));
                 }
             }
@@ -605,15 +619,19 @@ impl<M: Mind> Stream<M> {
                 let spoken = spoken.trim();
                 if !spoken.is_empty() {
                     let clipped = clip(spoken, 240);
-                    self.current_goal = Some(clipped.clone());
-                    self.push_history(format!("User (spoken): {clipped}"));
+                    self.maybe_set_goal(&clipped);
+                    self.push_conversation(format!("User (spoken): {clipped}"));
                 }
                 self.asked = true;
                 self.active = true;
                 self.suppress_idle_open = false;
                 self.recent_actions.clear();
                 self.repeat_cycle.clear();
-                if self.set.quiet_when_idle || self.set.hold_frames_while_hearing {
+                if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
+                    self.force_full_frame = true;
+                    self.seed_full_refresh_slot(now);
+                }
+                if self.set.quiet_when_idle || self.set.hold_frames_while_hearing || self.force_full_frame {
                     self.looked = false;
                 }
             }
@@ -678,10 +696,40 @@ impl<M: Mind> Stream<M> {
 
     // ------------------------------------------------------------ compaction
 
-    fn push_history(&mut self, entry: String) {
-        self.history.push_back(entry);
-        while self.history.len() > 12 {
-            self.history.pop_front();
+    fn push_conversation(&mut self, entry: String) {
+        self.conversation.push_back(entry);
+        while self.conversation.len() > 8 {
+            self.conversation.pop_front();
+        }
+    }
+
+    fn push_action(&mut self, entry: String) {
+        self.action_history.push_back(entry);
+        while self.action_history.len() > 6 {
+            self.action_history.pop_front();
+        }
+    }
+
+    /// Updates `current_goal` only for substantive utterances (4+ words) or when no goal is set yet, so brief
+    /// acknowledgements or STT fragments (e.g. "Okay, cool.", "Blow the screen.") do not wipe out the active task.
+    fn maybe_set_goal(&mut self, text: &str) {
+        if self.current_goal.is_none() || text.split_whitespace().count() >= 4 {
+            self.current_goal = Some(text.to_string());
+        }
+    }
+
+    /// Ensures a frame is waiting in `self.slot` when a full-screen refresh has been requested so the refresh fires
+    /// even if the desktop pixels have not changed since the last frame.
+    fn seed_full_refresh_slot(&mut self, now: f64) {
+        if self.slot.is_none() {
+            if let Some(ready) = self.encoded.take() {
+                self.slot = Some(ready.frame);
+                self.times[SLOT] = self.times[ENCODED];
+            } else if let Some(img) = self.shown.has() {
+                let at = self.seen.unwrap_or(now).max(self.acted_at);
+                self.slot = Some(Frame { at, image: Arc::new(img.clone()) });
+                self.times[SLOT] = Timing { at, arrived: now, free: now, ..Timing::default() };
+            }
         }
     }
 
@@ -707,6 +755,8 @@ impl<M: Mind> Stream<M> {
         self.shown = Diff::new(UNIT, self.set.diff_threshold, if self.set.frame_mode == FrameMode::Regions { usize::MAX } else { self.set.budget }).without_moves();
         self.encoded = None;
         self.looked = false;
+        self.crops_since_full = 0;
+        self.force_full_frame = false;
         self.cancels = 0;
         self.settle = None;
         self.acted_at = f64::NEG_INFINITY;
@@ -724,8 +774,14 @@ impl<M: Mind> Stream<M> {
         } else {
             lines.push("Context compacted (older screenshots cleared). Recent conversation:".into());
         }
-        for item in &self.history {
+        for item in &self.conversation {
             lines.push(format!("- {item}"));
+        }
+        if !self.action_history.is_empty() {
+            lines.push("Recent actions:".into());
+            for item in &self.action_history {
+                lines.push(format!("- {item}"));
+            }
         }
         if lines.len() > 1 || mid_task {
             let mut ids = vec![];
@@ -759,17 +815,22 @@ impl<M: Mind> Stream<M> {
                 Some(Said::Typed(words)) => {
                     if !self.heard_buf.trim().is_empty() {
                         let flushed = clip(self.heard_buf.trim(), 240);
-                        self.push_history(format!("User (spoken): {flushed}"));
+                        self.push_conversation(format!("User (spoken): {flushed}"));
                         self.heard_buf.clear();
                     }
                     let clipped = clip(&words, 240);
-                    self.current_goal = Some(clipped.clone());
-                    self.push_history(format!("User: {clipped}"));
+                    self.maybe_set_goal(&clipped);
+                    self.push_conversation(format!("User: {clipped}"));
                     self.input(&mut ids, true);
                     ids.extend(self.tok.text(&words));
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
-                    if self.set.quiet_when_idle {
+                    if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
+                        self.force_full_frame = true;
+                        let at = self.seen.unwrap_or(0.0);
+                        self.seed_full_refresh_slot(at);
+                    }
+                    if self.set.quiet_when_idle || self.force_full_frame {
                         self.looked = false;
                     }
                 }
@@ -876,10 +937,13 @@ impl<M: Mind> Stream<M> {
         let Some(frame) = self.slot.take_if(|f| f.at >= acted_at) else { return Ok(false) };
         // Worked out on a copy: the model's screen moves on when the model reads, and this may never be read.
         let first_frame = self.shown.has().is_none();
+        let need_full = self.set.frame_mode == FrameMode::Regions
+            && !first_frame
+            && (self.force_full_frame || (self.set.full_refresh_every > 0 && self.crops_since_full >= self.set.full_refresh_every));
         let mut after = self.shown.clone();
         let squares = after.frame(&frame.image).squares;
         self.dropped_frames += self.encoded.take().is_some() as usize;
-        if squares.is_empty() {
+        if squares.is_empty() && !need_full {
             // The screen is as the model has it, perhaps again. There is nothing to read, and nothing was lost.
             self.shown = after;
             return Ok(false);
@@ -893,6 +957,10 @@ impl<M: Mind> Stream<M> {
                 let (cols, rows) = (frame.image.width / UNIT, frame.image.height / UNIT);
                 if first_frame {
                     let picture = self.mind.encode_full(&frame.image)?;
+                    vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]
+                } else if need_full {
+                    let picture = self.mind.encode_full(&frame.image)?;
+                    after.sync_full(&frame.image);
                     vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]
                 } else {
                     match cluster_regions(&squares, cols, rows, self.set.region_cfg) {
@@ -1063,6 +1131,10 @@ impl<M: Mind> Stream<M> {
                                     )
                                 };
                                 self.results.push_back(Some(msg));
+                                if self.set.full_refresh_every > 0 {
+                                    self.force_full_frame = true;
+                                    self.seed_full_refresh_slot(now);
+                                }
                             } else {
                                 self.repeat_cycle.clear();
                                 self.recent_actions.push_back(action.clone());
@@ -1111,10 +1183,10 @@ impl<M: Mind> Stream<M> {
             self.stood = Stood { input: false, text: false, owed };
             let said = std::mem::take(&mut self.turn_said);
             if !said.trim().is_empty() {
-                self.push_history(format!("Assistant: {}", clip(said.trim(), 240)));
+                self.push_conversation(format!("Assistant: {}", clip(said.trim(), 240)));
             }
             for act in turn.actions.drain(..) {
-                self.push_history(format!("Action: {act}"));
+                self.push_action(format!("Action: {act}"));
             }
             out.push(Out::End);
         } else {
@@ -1216,6 +1288,10 @@ impl<M: Mind> Stream<M> {
             let all_match = (p..need).all(|k| self.recent_actions[base + k] == self.recent_actions[base + k - p]);
             if all_match {
                 let cycle: Vec<Action> = (0..p).map(|k| self.recent_actions[base + k].clone()).collect();
+                // A uniform sequence `[K, K]` is period 1 (not a multi-step cycle); let period-1 limits govern it.
+                if cycle.iter().all(|a| a == &cycle[0]) {
+                    continue;
+                }
                 let desc = cycle.iter().map(Action::short).collect::<Vec<_>>().join(" -> ");
                 return Some((cycle, cycle_limit, desc));
             }

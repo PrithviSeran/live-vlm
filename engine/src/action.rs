@@ -169,6 +169,10 @@ impl Action {
             };
             return Ok((Action::Scroll(pt, signed), region));
         }
+        // Models occasionally emit a redundant `coordinate` alongside `start_coordinate` + `end_coordinate` on drag.
+        if name == "drag" && seen.contains_key("start_coordinate") && seen.contains_key("end_coordinate") {
+            seen.remove("coordinate");
+        }
         if seen.len() != tool.params.len() {
             let expected: Vec<&str> = tool.params.iter().map(|(k, _)| *k).collect();
             return Err(format!("expected parameters {expected:?} for {name}"));
@@ -182,7 +186,13 @@ impl Action {
             "click" => Action::Click(point("coordinate", values[0])?),
             "double_click" => Action::Double(point("coordinate", values[0])?),
             "right_click" => Action::Right(point("coordinate", values[0])?),
-            "drag" => Action::Drag(point("start_coordinate", values[0])?, point("end_coordinate", values[1])?),
+            "drag" => {
+                let (a, b) = (point("start_coordinate", values[0])?, point("end_coordinate", values[1])?);
+                if a == b {
+                    return Err("drag start_coordinate and end_coordinate must be different; use click to click in place".into());
+                }
+                Action::Drag(a, b)
+            }
             "type" => {
                 if values[0].is_empty() {
                     return Err("type text must not be empty".into());
@@ -317,6 +327,11 @@ mod tests {
             Action::parse("<function=drag>\n<parameter=start_coordinate>\n[920, 42]\n</parameter>\n<parameter=end_coordinate>\n500, 400\n</parameter>\n</function>"),
             Some(Action::Drag((920, 42), (500, 400)))
         );
+        // Redundant `coordinate` alongside start_coordinate + end_coordinate on drag is tolerated.
+        assert_eq!(
+            Action::parse("<function=drag>\n<parameter=coordinate>\n[966, 65]\n</parameter>\n<parameter=start_coordinate>\n[966, 65]\n</parameter>\n<parameter=end_coordinate>\n[250, 400]\n</parameter>\n</function>"),
+            Some(Action::Drag((966, 65), (250, 400)))
+        );
         assert_eq!(Action::parse("<function=click>\n<parameter=coordinate>\n(520, 310)\n</parameter>\n</function>"), Some(Action::Click((520, 310))));
         // Explicit scroll direction wins even if the model passes a negative amount; legacy 2-param scroll still parses.
         assert_eq!(
@@ -358,6 +373,7 @@ mod tests {
             call("type", &[("text", "hi"), ("region", "1")]),
             call("Click", &[("coordinate", "[5, 5]")]),
             call("drag", &[("start_coordinate", "[5, 5]")]),
+            call("drag", &[("start_coordinate", "[350, 113]"), ("end_coordinate", "[350, 113]")]),
             call("scroll", &[("coordinate", "[5, 5]"), ("amount", "0")]),
             call("scroll", &[("coordinate", "[5, 5]"), ("direction", "left"), ("amount", "5")]),
             call("type", &[("text", "")]),
