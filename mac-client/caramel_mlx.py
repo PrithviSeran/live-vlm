@@ -40,7 +40,7 @@ VOICES = ("caramel-2-female", "caramel-2-male")
 def sanitize_text(text: str) -> str:
     text = text.replace("`", "").replace("*", "")
     text = re.sub(r"\s*[—–]\s*", ", ", text)
-    text = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"').replace("…", "...")
+    text = text.replace("’", "'").replace("‘", "'").replace("“", "").replace("”", "").replace('"', "").replace("…", "...")
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -424,7 +424,7 @@ class Downsampler24k:
 
 
 class LocalCaramel:
-    def __init__(self, weights_dir: Path, steps: int = 7):
+    def __init__(self, weights_dir: Path, steps: int = 10):
         mx.set_memory_limit(6 * 1024**3)
         mx.set_cache_limit(256 * 1024**2)
         self.cfg = json.loads((weights_dir / "config.json").read_text())
@@ -533,13 +533,14 @@ class LocalCaramel:
             *[mx.pad(kv[1], [(0, 0), (0, 0), (0, pad), (0, 0)]) for kv in res_kvs],
         )
         prefix_cond = mx.zeros((1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
-        mx.random.seed(697)
+        mx.random.seed(123)
         noise = mx.random.normal((cap, 1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
         ar_step = self._get_ar_step(cache_len)
         mx.eval(lm_h, res_h, prefix_cond, noise, *caches)
 
         voc_state = {}
         ds = Downsampler24k()
+        last_sample = 0.0
         for i in range(cap):
             if cancelled():
                 break
@@ -555,12 +556,15 @@ class LocalCaramel:
 
             wav48 = self.vocoder.decode(pred, voc_state)
             pcm24 = ds.process(wav48)
-            # Patch-0 whisper/silence retry guard
+            # Patch-0 whisper/silence retry guard: regenerate the entire utterance noise tensor
+            # with a clean alternate MLX seed if patch 0 rolls dead-silent or non-finite.
             if i == 0 and not cancelled():
                 rms = float(np.sqrt(np.mean(pcm24 * pcm24))) if len(pcm24) else 0.0
-                if not math.isfinite(rms) or rms < 0.008:
-                    mx.random.seed(697 ^ 0x5A5A)
-                    alt_x = mx.random.normal((1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
+                if not math.isfinite(rms) or rms < 0.004:
+                    mx.random.seed(42)
+                    alt_noise = mx.random.normal((cap, 1, self.patch_size, self.feat_dim), dtype=mx.bfloat16)
+                    mx.eval(alt_noise)
+                    alt_x = alt_noise[0]
                     for j in range(self.zero, self.steps):
                         alt_x = self._flow_step(alt_x, both_mu, self.t_embs[j], both_cond, self.ws[j], self.dts[j])
                     alt_state = {}
@@ -568,10 +572,12 @@ class LocalCaramel:
                     alt_pcm = alt_ds.process(self.vocoder.decode(alt_x, alt_state))
                     alt_rms = float(np.sqrt(np.mean(alt_pcm * alt_pcm))) if len(alt_pcm) else 0.0
                     if math.isfinite(alt_rms) and alt_rms >= rms:
-                        pred, pcm24, voc_state, ds = alt_x, alt_pcm, alt_state, alt_ds
+                        noise, pred, pcm24, voc_state, ds = alt_noise, alt_x, alt_pcm, alt_state, alt_ds
 
             if cancelled():
                 break
+            if len(pcm24):
+                last_sample = float(pcm24[-1])
             yield pcm24
 
             out = ar_step(lm_h, pred, mx.array(prefix_len + i, dtype=mx.int32), *caches)
@@ -581,8 +587,12 @@ class LocalCaramel:
             if i > 2 and int(stop[0].item()) == 1:
                 break
         if not cancelled():
-            # Append 80 ms trailing silence so CoreAudio drains the final consonant cleanly.
-            yield np.zeros(1920, dtype=np.float32)
+            # Smooth 5 ms tail ramp from `last_sample` to 0 + 75 ms trailing silence so CoreAudio
+            # drains the final consonant cleanly without a click/pop even on abrupt single-word clips.
+            tail = np.zeros(1920, dtype=np.float32)
+            if abs(last_sample) > 1e-5:
+                tail[:120] = last_sample * np.linspace(1.0, 0.0, 120, dtype=np.float32)
+            yield tail
 
 
 def main():
@@ -591,7 +601,7 @@ def main():
         sys.exit(1)
     weights_dir = Path(sys.argv[1])
     speaker = sys.argv[2] if len(sys.argv) >= 3 else "caramel-2-female"
-    steps = int(sys.argv[3]) if len(sys.argv) >= 4 else 7
+    steps = int(sys.argv[3]) if len(sys.argv) >= 4 else 10
 
     eng = LocalCaramel(weights_dir, steps=steps)
     # Warm up compiled MLX graphs once before signalling READY

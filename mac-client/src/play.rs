@@ -11,6 +11,9 @@ use anyhow::{Result, bail};
 use engine::hear::RATE;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -207,6 +210,72 @@ struct CallbackState {
     unit: AudioUnit,
     queue: Arc<PlaybackQueue>,
     mic_tx: Option<mpsc::Sender<Vec<f32>>>,
+    record_tx: Option<mpsc::SyncSender<Vec<f32>>>,
+}
+
+/// Spawns a background thread that streams 24 kHz mono 16-bit PCM WAV frames to `path`.
+/// Updates the RIFF/data header every 250 ms so the WAV stays valid even if the process exits via Ctrl+C.
+fn spawn_wav_recorder(path: &Path) -> Result<mpsc::SyncSender<Vec<f32>>> {
+    let mut file = File::create(path)?;
+    write_wav_header(&mut file, 0)?;
+    file.flush()?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
+    std::thread::Builder::new()
+        .name("wav-recorder".into())
+        .spawn(move || {
+            let mut data_bytes: u32 = 0;
+            let mut last_hdr_bytes: u32 = 0;
+            let flush_interval_bytes: u32 = (RATE as u32 / 4) * 2; // 250 ms of 16-bit mono
+            let mut buf = Vec::with_capacity(4096);
+            while let Ok(samples) = rx.recv() {
+                buf.clear();
+                for s in samples {
+                    let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                if file.write_all(&buf).is_err() {
+                    break;
+                }
+                data_bytes = data_bytes.saturating_add(buf.len() as u32);
+                if data_bytes.saturating_sub(last_hdr_bytes) >= flush_interval_bytes {
+                    if update_wav_header(&mut file, data_bytes).is_err() {
+                        break;
+                    }
+                    last_hdr_bytes = data_bytes;
+                }
+            }
+            let _ = update_wav_header(&mut file, data_bytes);
+        })?;
+    Ok(tx)
+}
+
+fn write_wav_header(file: &mut File, data_bytes: u32) -> std::io::Result<()> {
+    let rate = RATE as u32;
+    let byte_rate = rate * 2;
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&36u32.saturating_add(data_bytes).to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    hdr[24..28].copy_from_slice(&rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align
+    hdr[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    file.write_all(&hdr)
+}
+
+fn update_wav_header(file: &mut File, data_bytes: u32) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&36u32.saturating_add(data_bytes).to_le_bytes())?;
+    file.seek(SeekFrom::Start(40))?;
+    file.write_all(&data_bytes.to_le_bytes())?;
+    file.seek(SeekFrom::End(0))?;
+    file.flush()
 }
 
 unsafe extern "C" fn output_render_cb(
@@ -224,6 +293,9 @@ unsafe extern "C" fn output_render_cb(
     if list.number_buffers >= 1 && !list.buffers[0].data.is_null() {
         let slice = unsafe { std::slice::from_raw_parts_mut(list.buffers[0].data as *mut f32, n) };
         state.queue.drain_into(slice);
+        if let Some(tx) = &state.record_tx {
+            let _ = tx.try_send(slice.to_vec());
+        }
         list.buffers[0].data_byte_size = (n * std::mem::size_of::<f32>()) as u32;
     }
     0
@@ -293,9 +365,14 @@ unsafe impl Sync for AudioIo {}
 
 impl AudioIo {
     /// Starts CoreAudio output. When `mic_tx` is `Some`, uses `VoiceProcessingIO` for hardware AEC
-    /// and delivers echo-cancelled 24 kHz mono microphone PCM on `mic_tx`.
-    pub fn start(mic_tx: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
+    /// and delivers echo-cancelled 24 kHz mono microphone PCM on `mic_tx`. When `record_path` is
+    /// `Some`, tees the exact rendered 24 kHz mono speaker output to a crash-safe WAV file.
+    pub fn start(mic_tx: Option<mpsc::Sender<Vec<f32>>>, record_path: Option<&Path>) -> Result<Self> {
         let with_aec = mic_tx.is_some();
+        let record_tx = match record_path {
+            Some(path) => Some(spawn_wav_recorder(path)?),
+            None => None,
+        };
         let desc = AudioComponentDescription {
             component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
             component_sub_type: if with_aec {
@@ -315,7 +392,7 @@ impl AudioIo {
         check(unsafe { AudioComponentInstanceNew(comp, &mut unit) }, "AudioComponentInstanceNew")?;
 
         let queue = Arc::new(PlaybackQueue::new());
-        let mut state = Box::new(CallbackState { unit, queue: queue.clone(), mic_tx });
+        let mut state = Box::new(CallbackState { unit, queue: queue.clone(), mic_tx, record_tx });
         let state_ptr = state.as_mut() as *mut CallbackState as *mut c_void;
 
         let setup = (|| -> Result<()> {
@@ -471,5 +548,23 @@ mod tests {
         let burst = vec![0.25; RATE * 6];
         q.push(2, &burst);
         assert_eq!(q.queued_samples(), RATE * 6);
+    }
+
+    #[test]
+    fn wav_recorder_writes_valid_24k_wav() {
+        let path = std::env::temp_dir().join(format!("mac-client-rec-test-{}.wav", std::process::id()));
+        let tx = spawn_wav_recorder(&path).unwrap();
+        let chunk = vec![0.5f32; RATE / 2]; // 0.5 s -> triggers periodic header update too
+        tx.send(chunk.clone()).unwrap();
+        tx.send(vec![-0.25f32; 100]).unwrap();
+        drop(tx);
+        // Wait briefly for writer thread to flush final header
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let decoded = engine::hear::wav(&bytes).unwrap();
+        assert_eq!(decoded.len(), chunk.len() + 100);
+        assert!((decoded[0] - 0.5).abs() < 1e-3);
+        assert!((decoded[chunk.len()] - (-0.25)).abs() < 1e-3);
     }
 }

@@ -59,7 +59,8 @@ fn main() -> Result<()> {
     let mut max_width = 0usize;
     let mut local_voice_dir: Option<PathBuf> = None;
     let mut speaker = "caramel-2-female".to_string();
-    let mut tts_steps = 7usize;
+    let mut tts_steps = 10usize;
+    let mut record_audio: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         if a == "--act" {
             execute = true;
@@ -94,6 +95,7 @@ fn main() -> Result<()> {
             }
             "--speaker" => speaker = value,
             "--tts-steps" => tts_steps = value.parse()?,
+            "--record-audio" => record_audio = Some(PathBuf::from(value)),
             _ => bail!("unknown option {a}"),
         }
     }
@@ -109,10 +111,11 @@ fn main() -> Result<()> {
         _ => None,
     };
     let audio_io = if speak {
-        let io = AudioIo::start(use_vpio_aec.then(|| to_engine.clone()))?;
+        let io = AudioIo::start(use_vpio_aec.then(|| to_engine.clone()), record_audio.as_deref())?;
         println!(
-            "audio playback enabled (24 kHz mono{})",
-            if use_vpio_aec { ", CoreAudio VoiceProcessingIO hardware AEC + mic" } else { "" }
+            "audio playback enabled (24 kHz mono{}{})",
+            if use_vpio_aec { ", CoreAudio VoiceProcessingIO hardware AEC + mic" } else { "" },
+            record_audio.as_ref().map(|p| format!(", recording speaker WAV to {}", p.display())).unwrap_or_default()
         );
         Some(io)
     } else {
