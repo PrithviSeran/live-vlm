@@ -406,6 +406,7 @@ fn voice_worker_streams_and_respects_epoch_barge_in() -> Result<()> {
 
     let back = Arc::new(Mutex::new(server));
     let epoch = Arc::new(AtomicU64::new(1));
+    let speaking_until_ms = Arc::new(AtomicU64::new(0));
     let resets = Arc::new(AtomicU64::new(0));
     let (tx, rx) = mpsc::channel();
 
@@ -413,7 +414,7 @@ fn voice_worker_streams_and_respects_epoch_barge_in() -> Result<()> {
     let cfg = VoiceConfig::default();
     let worker = std::thread::spawn(move || run_worker(&mut mock, &cfg, rx));
 
-    tx.send(VoiceCmd::Client { back, epoch: epoch.clone(), start: Instant::now() })?;
+    tx.send(VoiceCmd::Client { back, epoch: epoch.clone(), speaking_until_ms: speaking_until_ms.clone(), start: Instant::now() })?;
     // Epoch 1 emits 2 chunks on Text + 1 on Flush
     tx.send(VoiceCmd::Text { epoch: 1, text: "Hello ".into() })?;
     tx.send(VoiceCmd::Flush { epoch: 1 })?;

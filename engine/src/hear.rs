@@ -169,22 +169,24 @@ impl Ears {
         self.hear_with_vad(sound).map(|(events, _)| events)
     }
 
-    /// Like [`hear`], and also returns `true` on the rising edge of human speech onset (~160 ms, ahead of
-    /// the ~500 ms `audio_delay_seconds` word latency) so live TTS playback can cut immediately on barge-in.
-    pub fn hear_with_vad(&mut self, sound: &[f32]) -> Result<(Vec<Event>, bool)> {
+    /// Like [`hear`], and also returns `Some(rms)` on the rising edge of sustained human speech onset
+    /// (~240 ms, ahead of the ~500 ms `audio_delay_seconds` word latency) so live TTS playback can cut
+    /// promptly on barge-in without false-triggering on brief speaker echo transients or clicks.
+    pub fn hear_with_vad(&mut self, sound: &[f32]) -> Result<(Vec<Event>, Option<f32>)> {
         self.rest.extend(sound);
-        let (mut out, mut at, mut speech_started) = (vec![], 0, false);
+        let (mut out, mut at, mut speech_onset_rms) = (vec![], 0, None);
         while at + CHUNK <= self.rest.len() {
             let slice = &self.rest[at..at + CHUNK];
             let chunk_peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let chunk_rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
             let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
             let (words, finished_prob) = self.step_tensor(chunk)?;
             let finished = finished_prob > 0.5;
-            if finished_prob < 0.30 && chunk_peak > 0.015 {
+            if finished_prob < 0.20 && chunk_rms > 0.030 {
                 self.speech_onset_steps += 1;
-                if self.speech_onset_steps >= 2 && self.speech_barge_armed {
-                    speech_started = true;
+                if self.speech_onset_steps >= 3 && self.speech_barge_armed {
+                    speech_onset_rms = Some(chunk_rms);
                     self.speech_barge_armed = false;
                 }
             } else {
@@ -233,7 +235,7 @@ impl Ears {
             }
         }
         self.rest.drain(..at);
-        Ok((out, speech_started))
+        Ok((out, speech_onset_rms))
     }
 
     /// One piece of sound through the model: the words that came out, and the VAD "speaker finished" probability.

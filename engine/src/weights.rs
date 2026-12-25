@@ -16,7 +16,9 @@ pub fn place(device: &str, dtype: &str) -> Result<(Device, DType)> {
     let device = match device {
         "cpu" => Device::Cpu,
         "metal" => Device::new_metal(0)?,
-        "cuda" => Device::new_cuda(0)?,
+        // Use an explicit non-blocking CUDA stream so concurrent models (Qwen4 + TTS) overlap on the GPU
+        // and never implicitly serialize behind Kyutai STT's legacy stream 0.
+        "cuda" => Device::new_cuda_with_stream(0)?,
         other => bail!("unknown device {other}: cpu, metal or cuda"),
     };
     let dtype = match dtype {

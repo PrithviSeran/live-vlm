@@ -308,6 +308,7 @@ enum Sound {
         back: Arc<Mutex<TcpStream>>,
         start: Instant,
         epoch: Arc<AtomicU64>,
+        speaking_until_ms: Arc<AtomicU64>,
         voice: Option<VoiceHandle>,
     },
     Heard(Vec<f32>),
@@ -338,17 +339,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start, epoch, voice } => {
+                Sound::Client { events, back, start, epoch, speaking_until_ms, voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, voice)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, voice)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
-                    let Some((events, back, start, epoch, voice)) = &client else { continue };
+                    let Some((events, back, start, epoch, speaking_until_ms, voice)) = &client else { continue };
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -364,7 +365,7 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         zero_samples = 0;
                     }
                     let before = Instant::now();
-                    let (made_out, speech_started) = match ears.hear_with_vad(&samples) {
+                    let (made_out, speech_onset_rms) = match ears.hear_with_vad(&samples) {
                         Ok(res) => res,
                         Err(e) => {
                             println!("the ears failed on a piece of sound: {e:#}");
@@ -372,13 +373,18 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         }
                     };
                     (heard, worked) = (heard + samples.len(), worked + before.elapsed().as_secs_f64());
-                    // Instant ~160 ms VAD speech-onset barge-in: cuts speaker playback ~350 ms ahead of
-                    // `Event::Word` so macOS VoiceProcessingIO exits double-talk before word #2.
-                    if speech_started {
-                        if let Some(v) = voice {
-                            let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                            let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
-                            let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
+                    // Sustained ~240 ms VAD speech-onset barge-in: only fires while TTS audio is actively playing,
+                    // cutting speaker playback ahead of `Event::Word` without racing idle turns or clicks.
+                    if let Some(rms) = speech_onset_rms {
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        if now_ms < speaking_until_ms.load(Ordering::Acquire) {
+                            if let Some(v) = voice {
+                                println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
+                                speaking_until_ms.store(0, Ordering::Release);
+                                let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                                let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
+                            }
                         }
                     }
                     for event in made_out {
@@ -387,6 +393,7 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                                 println!("\n[{:7.2}] heard: {word}", start.elapsed().as_secs_f64());
                                 // Immediately cancel any in-flight TTS playback without waiting for Qwen4's step.
                                 if let Some(v) = voice {
+                                    speaking_until_ms.store(0, Ordering::Release);
                                     let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                                     let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
                                     let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
@@ -584,10 +591,16 @@ fn serve<M: Mind>(
     // The ears and voice write to the client as well, so each message goes out whole.
     let to_client = Arc::new(Mutex::new(client));
     let active_epoch = Arc::new(AtomicU64::new(1));
+    let speaking_until_ms = Arc::new(AtomicU64::new(0));
     let (tx, rx) = mpsc::channel::<Incoming>();
     let mut receiver = Receiver::default();
     if let Some(voice) = voice {
-        voice.tx.send(VoiceCmd::Client { back: to_client.clone(), epoch: active_epoch.clone(), start })?;
+        voice.tx.send(VoiceCmd::Client {
+            back: to_client.clone(),
+            epoch: active_epoch.clone(),
+            speaking_until_ms: speaking_until_ms.clone(),
+            start,
+        })?;
     }
     if let Some(ears) = ears {
         ears.send(Sound::Client {
@@ -595,6 +608,7 @@ fn serve<M: Mind>(
             back: to_client.clone(),
             start,
             epoch: active_epoch.clone(),
+            speaking_until_ms: speaking_until_ms.clone(),
             voice: voice.cloned(),
         })?;
     }
@@ -669,6 +683,7 @@ fn serve<M: Mind>(
                 Incoming::Event(e) => {
                     if matches!(e, Event::Typed(_) | Event::Heard(_)) {
                         if let Some(v) = voice {
+                            speaking_until_ms.store(0, Ordering::Release);
                             let new_epoch = active_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                             let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
                             let _ = send(&mut *to_client.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);

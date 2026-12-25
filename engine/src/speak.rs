@@ -72,10 +72,11 @@ impl Default for VoiceConfig {
 
 /// Commands delivered from the engine loop (or `listen()` on barge-in) to the `Voice` thread.
 pub enum VoiceCmd {
-    /// Bind a newly connected client and its shared epoch counter.
+    /// Bind a newly connected client, its shared epoch counter, and estimated playback end time (ms since `start`).
     Client {
         back: Arc<Mutex<TcpStream>>,
         epoch: Arc<AtomicU64>,
+        speaking_until_ms: Arc<AtomicU64>,
         start: Instant,
     },
     /// Streamed spoken text piece (`Out::Say`) tagged with the active utterance epoch.
@@ -159,7 +160,7 @@ pub fn spawn_voice(
 
 /// Runs the `Voice` worker loop (factored out so unit tests can drive it with a mock `Voice`).
 pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<VoiceCmd>) {
-    let mut client: Option<(Arc<Mutex<TcpStream>>, Arc<AtomicU64>, Instant)> = None;
+    let mut client: Option<(Arc<Mutex<TcpStream>>, Arc<AtomicU64>, Arc<AtomicU64>, Instant)> = None;
     let mut current_epoch: Option<u64> = None;
     let mut utt_start: Option<Instant> = None;
     let mut first_sent = false;
@@ -170,6 +171,8 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                           epoch: u64,
                           back: &Arc<Mutex<TcpStream>>,
                           shared_epoch: &Arc<AtomicU64>,
+                          speaking_until_ms: &Arc<AtomicU64>,
+                          session_start: Instant,
                           utt_start: &Option<Instant>,
                           first_sent: &mut bool,
                           samples_sent: &mut usize|
@@ -183,6 +186,10 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 println!(" [tts ttfa {:.0} ms]", t0.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        let now_ms = session_start.elapsed().as_millis() as u64;
+        let dur_ms = ((pcm.len() as u64) * 1000) / (RATE as u64);
+        let prev = speaking_until_ms.load(Ordering::Acquire);
+        speaking_until_ms.store(prev.max(now_ms) + dur_ms, Ordering::Release);
         *samples_sent += pcm.len();
         let bytes = to_bytes(&pcm);
         send(&mut *back.lock().unwrap(), &Out::Sound { epoch }, &bytes)
@@ -190,9 +197,10 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
 
     for cmd in rx {
         match cmd {
-            VoiceCmd::Client { back, epoch, start } => {
+            VoiceCmd::Client { back, epoch, speaking_until_ms, start } => {
                 let _ = voice.reset();
-                client = Some((back, epoch, start));
+                speaking_until_ms.store(0, Ordering::Release);
+                client = Some((back, epoch, speaking_until_ms, start));
                 current_epoch = None;
                 utt_start = None;
                 first_sent = false;
@@ -200,6 +208,9 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 samples_sent = 0;
             }
             VoiceCmd::Cancel { new_epoch } => {
+                if let Some((_, _, speaking_until_ms, _)) = &client {
+                    speaking_until_ms.store(0, Ordering::Release);
+                }
                 if current_epoch.is_some_and(|e| e < new_epoch) {
                     let _ = voice.reset();
                     current_epoch = None;
@@ -208,7 +219,7 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 }
             }
             VoiceCmd::Text { epoch, text } => {
-                let Some((back, shared_epoch, _)) = &client else { continue };
+                let Some((back, shared_epoch, speaking_until_ms, session_start)) = &client else { continue };
                 if shared_epoch.load(Ordering::Acquire) != epoch {
                     continue;
                 }
@@ -226,7 +237,17 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
                 let mut send_cb = |pcm: Vec<f32>| {
-                    emit_chunk(pcm, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent)
+                    emit_chunk(
+                        pcm,
+                        epoch,
+                        back,
+                        shared_epoch,
+                        speaking_until_ms,
+                        *session_start,
+                        &utt_start,
+                        &mut first_sent,
+                        &mut samples_sent,
+                    )
                 };
                 if let Err(e) = voice.push_text(&text, &cancelled, &mut send_cb) {
                     println!("voice push_text failed: {e:#}");
@@ -240,14 +261,24 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 }
             }
             VoiceCmd::Flush { epoch } => {
-                let Some((back, shared_epoch, _)) = &client else { continue };
+                let Some((back, shared_epoch, speaking_until_ms, session_start)) = &client else { continue };
                 if current_epoch != Some(epoch) || shared_epoch.load(Ordering::Acquire) != epoch {
                     continue;
                 }
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
                 let mut send_cb = |pcm: Vec<f32>| {
-                    emit_chunk(pcm, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent)
+                    emit_chunk(
+                        pcm,
+                        epoch,
+                        back,
+                        shared_epoch,
+                        speaking_until_ms,
+                        *session_start,
+                        &utt_start,
+                        &mut first_sent,
+                        &mut samples_sent,
+                    )
                 };
                 if let Err(e) = voice.finish(&cancelled, &mut send_cb) {
                     println!("voice finish failed: {e:#}");

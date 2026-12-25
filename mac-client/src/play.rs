@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex, mpsc};
 
 /// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
 const FADE_SAMPLES: usize = 120;
-/// Maximum queued playback audio (~2.0 s @ 24 kHz).
-const MAX_QUEUED: usize = RATE * 2;
+/// Maximum queued playback audio (~30 s @ 24 kHz, ~2.8 MB) so fast-than-real-time TTS (e.g.
+/// Caramel-2 at RTF ~0.3–0.5) never overflows and drops the middle of a multi-second reply.
+/// User barge-in still flushes the entire queue in 5 ms via [`PlaybackQueue::stop`].
+const MAX_QUEUED: usize = RATE * 30;
 
 /// Epoch-aware audio queue shared between the TCP receiver thread and CoreAudio's render callback.
 pub struct PlaybackQueue {
@@ -465,5 +467,10 @@ mod tests {
         let mut next = vec![0.0; 10];
         q.drain_into(&mut next);
         assert!(next.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Multi-second fast-than-real-time burst (6 s) must not drop samples mid-sentence
+        let burst = vec![0.25; RATE * 6];
+        q.push(2, &burst);
+        assert_eq!(q.queued_samples(), RATE * 6);
     }
 }

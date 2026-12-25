@@ -1262,10 +1262,11 @@ impl Caramel2 {
                 let vel = self.estimator.velocity(&x, &both_mu, &self.t_embs[j], &both_cond, &self.local_rope)?;
                 let pos_v = vel.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
                 let neg_v = vel.narrow(0, 1, 1)?.to_dtype(DType::F32)?;
-                let num = (&pos_v * &neg_v)?.sum_all()?.to_scalar::<f32>()?;
-                let den = (&neg_v * &neg_v)?.sum_all()?.to_scalar::<f32>()? + 1e-8;
-                let st = (num / den) as f64;
-                let base = (&neg_v * st)?;
+                // Compute rescaled CFG entirely on-device (avoids 2 GPU->CPU syncs per Euler step).
+                let num = (&pos_v * &neg_v)?.sum_all()?;
+                let den = ((&neg_v * &neg_v)?.sum_all()? + 1e-8)?;
+                let st = (num / den)?.reshape((1, 1, 1))?;
+                let base = neg_v.broadcast_mul(&st)?;
                 let guided = (&base + ((&pos_v - &base)? * (self.ws[j] as f64))?)?;
                 let xf = x.to_dtype(DType::F32)?;
                 x = (xf - (guided * (self.dts[j] as f64))?)?.to_dtype(self.dtype)?;
