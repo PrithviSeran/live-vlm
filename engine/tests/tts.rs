@@ -448,6 +448,7 @@ fn voice_worker_streams_and_respects_epoch_barge_in() -> Result<()> {
 #[test]
 fn sanitize_and_wav_roundtrip() -> Result<()> {
     assert_eq!(sanitize_for_tts("## **Done**\nOpened `Settings`."), "Done Opened Settings.");
+    assert_eq!(sanitize_for_tts("Done — that’s closed…  now!"), "Done, that's closed... now!");
     let samples: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.7).collect();
     let bytes = write_wav(&samples, RATE as u32);
     let decoded = wav(&bytes)?;

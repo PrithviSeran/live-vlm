@@ -452,7 +452,11 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             }
             sleep(Duration::from_millis(150));
         }
-        Action::Key(keys) => {
+        Action::Key(keys) | Action::HoldKey(keys, _) => {
+            let hold_ms = match action {
+                Action::HoldKey(_, ms) => Some((*ms).clamp(50, 3000) as u64),
+                _ => None,
+            };
             let mut flags = 0u64;
             let mut modifiers: Vec<(u16, u64)> = vec![];
             let mut main_keys = vec![];
@@ -492,19 +496,29 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
                 post_flags(mod_code, active)?;
                 sleep(Duration::from_millis(15));
             }
+            // Press all main keys down together (supports simultaneous movement like `["w", "d"]` in games),
+            // hold for `duration_ms` (or 35 ms for a crisp tap), then release all in reverse order.
             for &code in &main_keys {
                 post_key(code, true, flags)?;
-                sleep(Duration::from_millis(25));
-                post_key(code, false, flags)?;
-                sleep(Duration::from_millis(15));
             }
+            sleep(Duration::from_millis(hold_ms.unwrap_or(35)));
+            for &code in main_keys.iter().rev() {
+                post_key(code, false, flags)?;
+            }
+            sleep(Duration::from_millis(15));
             for &(mod_code, bit) in modifiers.iter().rev() {
                 active &= !bit;
                 post_flags(mod_code, active)?;
                 sleep(Duration::from_millis(15));
             }
             // Spotlight (Cmd+Space) and App Switcher (Cmd+Tab) need extra settle time before next capture.
-            let settle_ms = if flags == FLAG_CMD && (main_keys == [0x31] || main_keys == [0x30]) { 250 } else { 120 };
+            let settle_ms = if hold_ms.is_some() {
+                50
+            } else if flags == FLAG_CMD && (main_keys == [0x31] || main_keys == [0x30]) {
+                250
+            } else {
+                120
+            };
             sleep(Duration::from_millis(settle_ms));
         }
     }

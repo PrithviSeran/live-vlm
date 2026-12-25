@@ -750,7 +750,8 @@ impl Voice for Qwen3Tts {
     }
 }
 
-/// Strips residual markdown formatting so assistant replies sound natural when spoken aloud.
+/// Strips residual markdown and normalizes punctuation (em-dashes, curly quotes, ellipsis) so
+/// assistant replies sound natural and avoid stochastic TTS prosody glitches.
 pub fn sanitize_for_tts(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -765,7 +766,24 @@ pub fn sanitize_for_tts(text: &str) -> String {
                     chars.next();
                 }
             }
-            '\n' => {
+            '—' | '–' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                if !out.is_empty() && !out.ends_with([',', '.', '!', '?']) {
+                    out.push(',');
+                }
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+            }
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
+            '\n' | ' ' => {
                 if !out.ends_with(' ') && !out.is_empty() {
                     out.push(' ');
                 }
@@ -773,7 +791,7 @@ pub fn sanitize_for_tts(text: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    out.trim_end().to_string()
 }
 
 /// Sampling matching official Qwen3-TTS (`do_sample`, `temperature`, `top_k`, `top_p`, `repetition_penalty`,

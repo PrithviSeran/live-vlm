@@ -375,5 +375,6 @@ fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), l
         Action::Scroll(p, n) => format!("scroll {n} at {}", at(p)),
         Action::Type(t) => format!("type {t:?}"),
         Action::Key(k) => format!("press {}", k.join("+")),
+        Action::HoldKey(k, ms) => format!("hold {} for {ms}ms", k.join("+")),
     }
 }

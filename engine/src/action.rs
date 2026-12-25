@@ -32,6 +32,8 @@ pub enum Action {
     Type(String),
     /// The keys pressed together, in the order they go down: `["cmd", "s"]`. Names are kept in small letters.
     Key(Vec<String>),
+    /// Hold one or more keys down together for `duration_ms` (50..=3000 ms), e.g. game movement `["w", "d"]`.
+    HoldKey(Vec<String>, u32),
 }
 
 /// What one parameter of a tool holds.
@@ -119,7 +121,8 @@ impl Action {
             .ok_or_else(|| "expected <function=name> XML format".to_string())?;
         let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
         let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
-        let tool = TOOLS.iter().find(|t| t.name == name).ok_or_else(|| format!("unknown function {name:?}"))?;
+        let lookup_name = if name == "hold_key" { "key" } else { name };
+        let tool = TOOLS.iter().find(|t| t.name == lookup_name).ok_or_else(|| format!("unknown function {name:?}"))?;
         let mut seen: HashMap<&str, &str> = HashMap::new();
         while !rest.is_empty() {
             let after_open = rest.strip_prefix("<parameter=").ok_or_else(|| "malformed <parameter=...> block".to_string())?;
@@ -169,6 +172,29 @@ impl Action {
             };
             return Ok((Action::Scroll(pt, signed), region));
         }
+        if name == "key" || name == "hold_key" {
+            let keys_raw = seen.remove("keys").ok_or_else(|| "missing parameter \"keys\"".to_string())?;
+            let dur_raw = seen.remove("duration_ms").or_else(|| seen.remove("hold_ms"));
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for {name}"));
+            }
+            let parsed_keys = keys(keys_raw)?;
+            if let Some(d_str) = dur_raw {
+                let ms = d_str
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid duration_ms: expected integer milliseconds, got {:?}", d_str.trim()))?;
+                if ms <= 0 {
+                    return Err("duration_ms must be positive".into());
+                }
+                let clamped = ms.clamp(50, 3000) as u32;
+                return Ok((Action::HoldKey(parsed_keys, clamped), region));
+            }
+            if name == "hold_key" {
+                return Ok((Action::HoldKey(parsed_keys, 400), region));
+            }
+            return Ok((Action::Key(parsed_keys), region));
+        }
         // Models occasionally emit a redundant `coordinate` alongside `start_coordinate` + `end_coordinate` on drag.
         if name == "drag" && seen.contains_key("start_coordinate") && seen.contains_key("end_coordinate") {
             seen.remove("coordinate");
@@ -213,6 +239,18 @@ impl Action {
 
     /// Same as [`Action::resolve`], returning a concise error reason when `region` is stale or out of range.
     pub fn resolve_err(&self, region: usize, regions: &[Option<Rect>]) -> Result<Action, String> {
+        self.resolve_err_with_prev(region, regions, None)
+    }
+
+    /// Resolves crop-local coordinates while guarding against `RegionsLocal` double-mapping mistakes
+    /// (passing full-screen coordinates alongside a small edge crop `region = N`, which collapses clicks
+    /// onto the screen bezel).
+    pub fn resolve_err_with_prev(
+        &self,
+        region: usize,
+        regions: &[Option<Rect>],
+        prev_click: Option<Point>,
+    ) -> Result<Action, String> {
         if region == 0 {
             return Ok(self.clone());
         }
@@ -221,13 +259,36 @@ impl Action {
             Some(None) => return Err(format!("region {region} was superseded by a newer Full screen; use region 0 or a newer region")),
             None => return Err(format!("region {region} does not exist; use region 0 for full screen")),
         };
+        let [x0, y0, x1, y1] = rect.box_1000;
+        let small_crop = (x1.saturating_sub(x0) <= 500) || (y1.saturating_sub(y0) <= 500);
+        let check_double_map = |p: Point| -> Result<Point, String> {
+            let mapped = rect.map(p);
+            if small_crop && p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1 {
+                let collapsed_to_bezel = (mapped.0 >= 992 && p.0 < 992)
+                    || (mapped.0 <= 8 && p.0 > 8)
+                    || (mapped.1 <= 12 && p.1 > 12)
+                    || (mapped.1 >= 992 && p.1 < 992);
+                let matches_prev_global = prev_click.is_some_and(|prev| {
+                    prev.0.abs_diff(p.0) <= 25 && prev.1.abs_diff(p.1) <= 25
+                });
+                if collapsed_to_bezel || matches_prev_global {
+                    return Err(format!(
+                        "coordinate [{}, {}] looks like full-screen coordinates inside region {region} [{x0}, {y0}, {x1}, {y1}], which would double-map to [{}, {}]; pass region 0 for full-screen coordinates, or 0..1000 coordinates relative to region {region}",
+                        p.0, p.1, mapped.0, mapped.1
+                    ));
+                }
+            }
+            Ok(mapped)
+        };
         Ok(match self {
-            Action::Click(p) => Action::Click(rect.map(*p)),
-            Action::Double(p) => Action::Double(rect.map(*p)),
-            Action::Right(p) => Action::Right(rect.map(*p)),
+            Action::Click(p) => Action::Click(check_double_map(*p)?),
+            Action::Double(p) => Action::Double(check_double_map(*p)?),
+            Action::Right(p) => Action::Right(check_double_map(*p)?),
             Action::Drag(a, b) => Action::Drag(rect.map(*a), rect.map(*b)),
             Action::Scroll(p, n) => Action::Scroll(rect.map(*p), *n),
-            Action::Type(_) | Action::Key(_) => return Err("type and key do not take a region parameter".into()),
+            Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
+                return Err("type and key do not take a region parameter".into());
+            }
         })
     }
 
@@ -249,6 +310,12 @@ impl Action {
             Action::Scroll(p, n) => ("scroll", vec![point(p), if *n >= 0 { "down" } else { "up" }.into(), n.saturating_abs().to_string()]),
             Action::Type(text) => ("type", vec![text.clone()]),
             Action::Key(keys) => ("key", vec![list(keys)]),
+            Action::HoldKey(keys, ms) => {
+                return format!(
+                    "\n<function=key>\n<parameter=keys>\n{}\n</parameter>\n<parameter=duration_ms>\n{ms}\n</parameter>\n</function>\n",
+                    list(keys)
+                );
+            }
         };
         let tool = TOOLS.iter().find(|t| t.name == name).expect("every action has a tool");
         let mut parameters = String::new();
@@ -271,6 +338,7 @@ impl Action {
             Action::Scroll(p, n) => format!("scroll {} {} by {n}", p.0, p.1),
             Action::Type(text) => format!("type {text:?}"),
             Action::Key(keys) => format!("key {}", keys.join("+")),
+            Action::HoldKey(keys, ms) => format!("hold key {} for {ms}ms", keys.join("+")),
         }
     }
 
@@ -411,5 +479,23 @@ mod tests {
         assert_eq!(act.resolve(0, &regions), Some(Action::Click((955, 160))));
         assert_eq!(act.resolve(1, &regions), None);
         assert_eq!(act.resolve(9, &regions), None);
+
+        // Double-mapping guard catches full-screen coords [984, 65] passed with edge crop [800, 0, 1000, 130]
+        // (which would otherwise collapse onto [997, 8] in the top-right bezel), while allowing local [500, 500].
+        let edge = vec![Some(Rect::FULL), Some(Rect { box_1000: [800, 0, 1000, 130] })];
+        let err = Action::Click((984, 65)).resolve_err_with_prev(1, &edge, Some((979, 65))).unwrap_err();
+        assert!(err.contains("pass region 0"), "{err}");
+        assert_eq!(Action::Click((500, 500)).resolve_err_with_prev(1, &edge, Some((979, 65))), Ok(Action::Click((900, 65))));
+    }
+
+    #[test]
+    fn hold_key_parses_and_clamps_duration() {
+        let h = Action::HoldKey(vec!["w".into(), "d".into()], 500);
+        assert_eq!(Action::parse(&h.call()), Some(h.clone()));
+        assert_eq!(h.short(), "hold key w+d for 500ms");
+        let hi = "<function=key>\n<parameter=keys>\n[\"D\"]\n</parameter>\n<parameter=duration_ms>\n9000\n</parameter>\n</function>";
+        assert_eq!(Action::parse(hi), Some(Action::HoldKey(vec!["d".into()], 3000)));
+        let alias = "<function=hold_key>\n<parameter=keys>\n[\"arrowright\"]\n</parameter>\n<parameter=duration_ms>\n250\n</parameter>\n</function>";
+        assert_eq!(Action::parse(alias), Some(Action::HoldKey(vec!["arrowright".into()], 250)));
     }
 }

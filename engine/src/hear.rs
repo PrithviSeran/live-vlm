@@ -69,6 +69,9 @@ pub struct Ears {
     steps: usize,
     /// Consecutive 80 ms steps with no active speech and VAD reporting silence.
     quiet_steps: usize,
+    /// Consecutive 80 ms steps with `talking && finished` (debounces brief mid-sentence pauses
+    /// before emitting `Event::Pause`; 3 frames = 240 ms).
+    pause_steps: usize,
     /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`prs[FINISHED] < 0.30`)
     /// and audible mic energy, used to trigger ~160 ms barge-in ahead of `Event::Word`.
     speech_onset_steps: usize,
@@ -144,6 +147,7 @@ impl Ears {
             talking: false,
             steps: 0,
             quiet_steps: 0,
+            pause_steps: 0,
             speech_onset_steps: 0,
             speech_barge_armed: true,
             delay,
@@ -159,7 +163,8 @@ impl Ears {
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
         self.rest.clear();
-        (self.talking, self.steps, self.quiet_steps, self.speech_onset_steps, self.speech_barge_armed) = (false, 0, 0, 0, true);
+        (self.talking, self.steps, self.quiet_steps, self.pause_steps, self.speech_onset_steps, self.speech_barge_armed) =
+            (false, 0, 0, 0, 0, true);
         Ok(())
     }
 
@@ -195,23 +200,28 @@ impl Ears {
             self.talking |= !words.is_empty();
             out.extend(words.into_iter().map(Event::Word));
             if finished && self.talking {
-                // The last words are still on their way. Silence brings them out.
-                for _ in 0..self.behind {
-                    out.extend(self.step(&[0.0; CHUNK])?.0.into_iter().map(Event::Word));
-                }
-                self.talking = false;
-                self.quiet_steps = 0;
-                self.speech_onset_steps = 0;
-                self.speech_barge_armed = true;
-                out.push(Event::Pause);
-                if self.steps > FRESH_AFTER {
-                    let tail = self.rest.split_off(at);
-                    self.fresh()?;
-                    self.rest = tail;
-                    at = 0;
-                    continue;
+                self.pause_steps += 1;
+                if self.pause_steps >= 3 {
+                    // The last words are still on their way. Silence brings them out.
+                    for _ in 0..self.behind {
+                        out.extend(self.step(&[0.0; CHUNK])?.0.into_iter().map(Event::Word));
+                    }
+                    self.talking = false;
+                    self.quiet_steps = 0;
+                    self.pause_steps = 0;
+                    self.speech_onset_steps = 0;
+                    self.speech_barge_armed = true;
+                    out.push(Event::Pause);
+                    if self.steps > FRESH_AFTER {
+                        let tail = self.rest.split_off(at);
+                        self.fresh()?;
+                        self.rest = tail;
+                        at = 0;
+                        continue;
+                    }
                 }
             } else if !self.talking {
+                self.pause_steps = 0;
                 if finished {
                     self.quiet_steps += 1;
                     if self.quiet_steps >= 4 {
@@ -232,6 +242,7 @@ impl Ears {
                 }
             } else {
                 self.quiet_steps = 0;
+                self.pause_steps = 0;
             }
         }
         self.rest.drain(..at);

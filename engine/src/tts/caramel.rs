@@ -973,6 +973,7 @@ pub struct Caramel2 {
     flow_steps: usize,
     device: Device,
     dtype: DType,
+    base_seed: u64,
     rng: u64,
     // Active utterance buffer for `Voice` trait
     speaker: String,
@@ -1105,6 +1106,7 @@ impl Caramel2 {
             flow_steps,
             device: device.clone(),
             dtype,
+            base_seed: 697,
             rng: 697,
             speaker: "caramel-2-female".to_string(),
             tone: None,
@@ -1130,6 +1132,7 @@ impl Caramel2 {
     }
 
     pub fn with_seed(mut self, seed: u64) -> Self {
+        self.base_seed = seed;
         self.rng = seed;
         self
     }
@@ -1182,9 +1185,12 @@ impl Caramel2 {
     ) -> Result<()> {
         let cleaned = sanitize_for_tts(text);
         let trimmed = cleaned.trim();
-        if trimmed.is_empty() || cancelled() {
+        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) || cancelled() {
             return Ok(());
         }
+        // Reset RNG to curated base seed per utterance (matching `caramel.py`) so long sessions
+        // never drift into degenerate whisper/gibberish noise seeds.
+        self.rng = self.base_seed;
         let prompt_text = match style_prompt(tone) {
             Some(style) => format!("({style}){trimmed}"),
             None => trimmed.to_string(),
@@ -1257,26 +1263,49 @@ impl Caramel2 {
                 .unsqueeze(0)?; // [1, P, 1024]
             let both_cond = Tensor::cat(&[&cp, &cp], 0)?; // [2, P, 1024]
 
-            let mut x = self.sample_noise()?; // [1, P, 64]
-            for j in self.zero_steps..self.flow_steps {
-                let vel = self.estimator.velocity(&x, &both_mu, &self.t_embs[j], &both_cond, &self.local_rope)?;
-                let pos_v = vel.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
-                let neg_v = vel.narrow(0, 1, 1)?.to_dtype(DType::F32)?;
-                // Compute rescaled CFG entirely on-device (avoids 2 GPU->CPU syncs per Euler step).
-                let num = (&pos_v * &neg_v)?.sum_all()?;
-                let den = ((&neg_v * &neg_v)?.sum_all()? + 1e-8)?;
-                let st = (num / den)?.reshape((1, 1, 1))?;
-                let base = neg_v.broadcast_mul(&st)?;
-                let guided = (&base + ((&pos_v - &base)? * (self.ws[j] as f64))?)?;
-                let xf = x.to_dtype(DType::F32)?;
-                x = (xf - (guided * (self.dts[j] as f64))?)?.to_dtype(self.dtype)?;
-            }
-            let pred = x;
+            let run_flow = |this: &mut Self| -> Result<Tensor> {
+                let mut x = this.sample_noise()?; // [1, P, 64]
+                for j in this.zero_steps..this.flow_steps {
+                    let vel = this.estimator.velocity(&x, &both_mu, &this.t_embs[j], &both_cond, &this.local_rope)?;
+                    let pos_v = vel.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
+                    let neg_v = vel.narrow(0, 1, 1)?.to_dtype(DType::F32)?;
+                    // Compute rescaled CFG entirely on-device (avoids 2 GPU->CPU syncs per Euler step).
+                    let num = (&pos_v * &neg_v)?.sum_all()?;
+                    let den = ((&neg_v * &neg_v)?.sum_all()? + 1e-8)?;
+                    let st = (num / den)?.reshape((1, 1, 1))?;
+                    let base = neg_v.broadcast_mul(&st)?;
+                    let guided = (&base + ((&pos_v - &base)? * (this.ws[j] as f64))?)?;
+                    let xf = x.to_dtype(DType::F32)?;
+                    x = (xf - (guided * (this.dts[j] as f64))?)?.to_dtype(this.dtype)?;
+                }
+                Ok(x)
+            };
+
+            let mut pred = run_flow(self)?;
             self.stats.flow_s += t_flow.elapsed().as_secs_f64();
 
             // 2. Decode patch immediately -> 160 ms @ 24 kHz and emit via callback!
+            // Patch-0 quality gate: if the first patch rolls near-silent/whispery or non-finite audio,
+            // retry once with a fresh alternate seed before emitting.
             let t_voc = std::time::Instant::now();
-            let pcm24 = self.vocoder.decode_to_24k(&pred, &mut voc_state)?;
+            let mut pcm24 = self.vocoder.decode_to_24k(&pred, &mut voc_state)?;
+            if i == 0 {
+                let rms = (pcm24.iter().map(|&s| s * s).sum::<f32>() / pcm24.len().max(1) as f32).sqrt();
+                let bad = !rms.is_finite() || pcm24.iter().any(|s| !s.is_finite()) || rms < 0.008;
+                if bad && !cancelled() {
+                    let t_retry = std::time::Instant::now();
+                    self.rng = self.base_seed ^ 0x5A5A_1337;
+                    voc_state = self.vocoder.new_state();
+                    let alt_pred = run_flow(self)?;
+                    let alt_pcm = self.vocoder.decode_to_24k(&alt_pred, &mut voc_state)?;
+                    let alt_rms = (alt_pcm.iter().map(|&s| s * s).sum::<f32>() / alt_pcm.len().max(1) as f32).sqrt();
+                    if alt_rms.is_finite() && alt_pcm.iter().all(|s| s.is_finite()) && alt_rms >= rms {
+                        pred = alt_pred;
+                        pcm24 = alt_pcm;
+                    }
+                    self.stats.flow_s += t_retry.elapsed().as_secs_f64();
+                }
+            }
             self.stats.voc_s += t_voc.elapsed().as_secs_f64();
             self.stats.patches += 1;
             if !cancelled() {

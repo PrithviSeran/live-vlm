@@ -271,6 +271,8 @@ impl Settings {
     /// thinking so the model can inspect whether each action landed.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
+        self.target_change = 24.0;
+        self.max_cancels = 1;
         self.hold_frames_while_hearing = true;
         self.quiet_when_idle = true;
         self.max_repeats = 2;
@@ -1123,7 +1125,12 @@ impl<M: Mind> Stream<M> {
                 let t = self.write()?;
                 if t == self.call_close {
                     let text = String::from_utf8_lossy(&self.call).into_owned();
-                    let resolved = Action::parse_with_region_err(&text).and_then(|(a, r)| a.resolve_err(r, &self.regions));
+                    let prev_click = self.recent_actions.back().and_then(|a| match *a {
+                        Action::Click(p) | Action::Double(p) | Action::Right(p) => Some(p),
+                        _ => None,
+                    });
+                    let resolved = Action::parse_with_region_err(&text)
+                        .and_then(|(a, r)| a.resolve_err_with_prev(r, &self.regions, prev_click));
                     match resolved {
                         Ok(action) if self.cancels < self.set.max_cancels && self.target_moved(&action) => {
                             // What it pointed at has changed since it looked. The call is taken back, and it gets
@@ -1302,8 +1309,9 @@ impl<M: Mind> Stream<M> {
     /// (`period = 2..=5`) action cycle beyond `max_repeats`.
     fn detect_repeat_loop(&self, next: &Action) -> Option<(Vec<Action>, usize, String)> {
         let n = self.recent_actions.len();
-        // Period 1: identical consecutive action (`Scroll` and `Key` get 3x headroom for paging/backspacing).
+        // Period 1: identical consecutive action (`Scroll`/`Key` get 3x, `HoldKey` gets 4x for continuous movement).
         let single_limit = match next {
+            Action::HoldKey(..) => self.set.max_repeats.saturating_mul(4),
             Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
             _ => self.set.max_repeats,
         };
@@ -1311,26 +1319,43 @@ impl<M: Mind> Stream<M> {
             return Some((vec![next.clone()], single_limit, next.short()));
         }
         // Periods 2..=5: catches alternating loops such as `click -> escape -> click -> escape` or Spotlight retries.
-        let cycle_limit = self.set.max_repeats;
+        // Pure keyboard cycles (e.g. game movement `d -> arrowright` or 2048 arrow cycles) get 3x headroom.
+        let is_key = |a: &Action| matches!(a, Action::Key(..) | Action::HoldKey(..));
         for p in 2..=5usize {
-            let need = p * cycle_limit;
-            if n < need {
-                continue;
-            }
-            let base = n - need;
-            // `next` must match the start of the cycle, and each of the `cycle_limit` prior blocks must be identical.
-            if &self.recent_actions[base] != next {
-                continue;
-            }
-            let all_match = (p..need).all(|k| self.recent_actions[base + k] == self.recent_actions[base + k - p]);
-            if all_match {
+            let base_limit = self.set.max_repeats;
+            let key_limit = base_limit.saturating_mul(3);
+            let limit = if is_key(next) { key_limit } else { base_limit };
+            // Check at `base_limit` first for mixed/pointer cycles; only require `key_limit` if the whole cycle is keys.
+            let check_limit = |cycle_limit: usize| -> Option<(Vec<Action>, usize, String)> {
+                let need = p * cycle_limit;
+                if n < need {
+                    return None;
+                }
+                let base = n - need;
+                if &self.recent_actions[base] != next {
+                    return None;
+                }
+                let all_match = (p..need).all(|k| self.recent_actions[base + k] == self.recent_actions[base + k - p]);
+                if !all_match {
+                    return None;
+                }
                 let cycle: Vec<Action> = (0..p).map(|k| self.recent_actions[base + k].clone()).collect();
-                // A uniform sequence `[K, K]` is period 1 (not a multi-step cycle); let period-1 limits govern it.
                 if cycle.iter().all(|a| a == &cycle[0]) {
-                    continue;
+                    return None;
+                }
+                if cycle_limit == base_limit && cycle.iter().all(is_key) {
+                    return None;
                 }
                 let desc = cycle.iter().map(Action::short).collect::<Vec<_>>().join(" -> ");
-                return Some((cycle, cycle_limit, desc));
+                Some((cycle, cycle_limit, desc))
+            };
+            if let Some(hit) = check_limit(base_limit) {
+                return Some(hit);
+            }
+            if limit > base_limit {
+                if let Some(hit) = check_limit(limit) {
+                    return Some(hit);
+                }
             }
         }
         None

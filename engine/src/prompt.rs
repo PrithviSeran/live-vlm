@@ -25,12 +25,13 @@ You are a real-time assistant. You see live visual frames as they change, hear s
 The initial frame is the full screen: Region 0 [0, 0, 1000, 1000]. Later screen updates arrive either as a fresh Full screen (region N [0, 0, 1000, 1000]) or as cropped Changed region N [x0, y0, x1, y1] showing only the rectangular area that changed; everything outside changed regions stays as before.
 Words after \"Heard:\" were spoken nearby and may not be meant for you.
 What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
-All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000]). Whenever you click something unchanged on the full screen, pass `region` = 0 and give full-screen [x, y] in 0..1000.";
+All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000]). Whenever you click something unchanged on the full screen—or whenever you give full-screen [x, y] coordinates—always pass `region` = 0 (never pass full-screen coordinates with a non-zero `region`).";
 
 /// Appended to the system instructions only when live voice output (`--voice`) is active so replies sound
 /// like natural phone conversation rather than terminal narration.
 pub const VOICE_INSTRUCTIONS: &str = "\
-\nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.";
+\nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
+For games or continuous movement, hold one or more keys down together by passing optional `duration_ms` (50 to 3000 ms, e.g. 500) to `key` (such as `[\"d\"]` or `[\"w\", \"d\"]` for 500 ms).";
 
 /// Which framing of screen updates and tools the prompt describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +69,9 @@ pub fn tools_for(mode: PromptMode) -> Vec<String> {
             for (key, kind) in t.params {
                 properties.push(format!("\"{key}\": {}", kind.schema()));
                 required.push(format!("\"{key}\""));
+            }
+            if mode != PromptMode::Squares && t.name == "key" {
+                properties.push("\"duration_ms\": {\"type\": \"integer\", \"description\": \"Optional hold duration in milliseconds (50..3000) to keep keys held down together, e.g. for game movement\"}".into());
             }
             format!(
                 "{{\"type\": \"function\", \"function\": {{\"name\": \"{}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
