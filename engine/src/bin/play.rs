@@ -286,7 +286,7 @@ fn play(loaded: &LoadedCase, folder: &Path, sound: bool, limit: f64, wait: f64, 
                         deferred_refusals.push((id, why.clone()));
                     } else {
                         let mut reply = vec![];
-                        send(&mut reply, &ToEngine::Performed { id, at: line.now() }, &[])?;
+                        send(&mut reply, &ToEngine::Performed { id, at: line.now(), active_app: None }, &[])?;
                         line.send(&reply)?;
                     }
                 }

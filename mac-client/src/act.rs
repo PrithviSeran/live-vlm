@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGWarpMouseCursorPosition(pos: CGPoint) -> i32;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -117,6 +118,89 @@ unsafe extern "C" {
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRun();
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFStringCreateWithCString(alloc: *const c_void, c_str: *const std::ffi::c_char, encoding: u32) -> *const c_void;
+    fn CFStringGetCString(the_string: *const c_void, buffer: *mut std::ffi::c_char, buffer_size: isize, encoding: u32) -> bool;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+}
+
+/// Returns the frontmost macOS application and window title (e.g. `"Safari — Coolmath Games"`) via
+/// `CGWindowListCopyWindowInfo` (< 0.3 ms, zero subprocesses).
+pub fn active_app() -> Option<String> {
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+
+    unsafe fn cf_str(s: &std::ffi::CStr) -> *const c_void {
+        unsafe { CFStringCreateWithCString(null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
+    }
+    unsafe fn read_cf_string(ptr: *const c_void) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        let ok = unsafe { CFStringGetCString(ptr, buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len() as isize, K_CF_STRING_ENCODING_UTF8) };
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..len].to_vec()).ok()
+    }
+
+    // Safety: standard CoreGraphics/CoreFoundation read-only window-list query; all CF objects are released.
+    unsafe {
+        let list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if list.is_null() {
+            return None;
+        }
+        let k_layer = cf_str(c"kCGWindowLayer");
+        let k_owner = cf_str(c"kCGWindowOwnerName");
+        let k_name = cf_str(c"kCGWindowName");
+        let mut result = None;
+        let count = CFArrayGetCount(list);
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(list, i);
+            if dict.is_null() {
+                continue;
+            }
+            let layer_ptr = CFDictionaryGetValue(dict, k_layer);
+            let mut layer: i32 = -1;
+            if layer_ptr.is_null()
+                || !CFNumberGetValue(layer_ptr, K_CF_NUMBER_SINT32_TYPE, (&mut layer as *mut i32).cast())
+                || layer != 0
+            {
+                continue;
+            }
+            let Some(owner) = read_cf_string(CFDictionaryGetValue(dict, k_owner)) else { continue };
+            let owner = owner.trim();
+            if owner.is_empty()
+                || matches!(owner, "Window Server" | "Control Center" | "Dock" | "SystemUIServer" | "Notification Center")
+            {
+                continue;
+            }
+            let title = read_cf_string(CFDictionaryGetValue(dict, k_name)).unwrap_or_default();
+            let title = title.trim();
+            let label = if title.is_empty() {
+                owner.to_string()
+            } else {
+                let clipped: String = title.chars().take(80).collect();
+                format!("{owner} — {clipped}")
+            };
+            result = Some(label);
+            break;
+        }
+        if !k_layer.is_null() { CFRelease(k_layer); }
+        if !k_owner.is_null() { CFRelease(k_owner); }
+        if !k_name.is_null() { CFRelease(k_name); }
+        CFRelease(list);
+        result
+    }
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]

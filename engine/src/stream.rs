@@ -431,6 +431,10 @@ pub struct Stream<M: Mind> {
     pub dropped_frames: usize,
     /// Total frames read into the model's context (monotonic; advances even across compaction re-reads).
     pub frames_read: usize,
+    /// Latest OS frontmost app/window label sent by the client (e.g. `"Safari — Coolmath Games"`).
+    active_app: Option<String>,
+    /// Last OS frontmost app/window label already shown to the model in context.
+    last_shown_app: Option<String>,
     /// Number of context compactions performed in this session.
     pub compactions: usize,
     /// Every opening so far, for the report.
@@ -488,6 +492,8 @@ impl<M: Mind> Stream<M> {
             call_close: tok.control("</tool_call>")?,
             dropped_frames: 0,
             frames_read: 0,
+            active_app: None,
+            last_shown_app: None,
             compactions: 0,
             openings: vec![],
             tok,
@@ -497,6 +503,13 @@ impl<M: Mind> Stream<M> {
     // ------------------------------------------------------------ arrivals
 
     /// Takes in something that just arrived. This never does model work, and never judges what words mean.
+    /// Updates the client-reported OS frontmost application / window title for ground-truth model context.
+    pub fn set_active_app(&mut self, app: Option<String>) {
+        if app.is_some() {
+            self.active_app = app;
+        }
+    }
+
     pub fn deliver(&mut self, event: Event, now: f64) -> Result<()> {
         if let Some(r) = &mut self.recorder {
             r.event(&event, now)?;
@@ -792,6 +805,7 @@ impl<M: Mind> Stream<M> {
         self.acted_at = f64::NEG_INFINITY;
         self.compactions += 1;
         self.last_compact_openings = self.openings.len();
+        self.last_shown_app = None;
         self.suppress_idle_open = !mid_task;
         self.news = mid_task;
 
@@ -803,6 +817,9 @@ impl<M: Mind> Stream<M> {
             }
         } else {
             lines.push("Context compacted (older screenshots cleared). Recent conversation:".into());
+        }
+        if let Some(app) = &self.active_app {
+            lines.push(format!("Active app: {app}"));
         }
         for item in &self.conversation {
             lines.push(format!("- {item}"));
@@ -893,7 +910,14 @@ impl<M: Mind> Stream<M> {
         let mut ids = self.tok.scaffold(if self.stood.input { END } else { self.stood.owed });
         for result in std::mem::take(&mut self.results) {
             ids.extend(self.tok.scaffold(&format!("{START}tool\n")));
-            ids.extend(self.tok.text(result.as_deref().unwrap_or("")));
+            match result.as_deref() {
+                Some(msg) => ids.extend(self.tok.text(msg)),
+                None => {
+                    if let Some(app) = &self.active_app {
+                        ids.extend(self.tok.text(&format!("Active app: {app}")));
+                    }
+                }
+            }
             ids.extend(self.tok.scaffold(&format!("\n{END}")));
         }
         self.stood = Stood { input: false, text: false, owed: "" };
@@ -918,7 +942,17 @@ impl<M: Mind> Stream<M> {
                 total_squares += item.squares;
                 let mut before = vec![];
                 if idx == 0 {
-                    self.input(&mut before, item.region.is_some());
+                    let has_app_line = self.active_app.as_ref().is_some_and(|app| {
+                        let is_full = item.region.is_some_and(|(f, _)| f) || first_frame;
+                        is_full || self.last_shown_app.as_deref() != Some(app.as_str())
+                    });
+                    self.input(&mut before, item.region.is_some() || has_app_line);
+                    if has_app_line {
+                        if let Some(app) = self.active_app.clone() {
+                            before.extend(self.tok.text(&format!("Active app: {app}\n")));
+                            self.last_shown_app = Some(app);
+                        }
+                    }
                 } else {
                     before.extend(self.tok.scaffold("<|vision_end|>"));
                     before.extend(self.tok.text("\n"));

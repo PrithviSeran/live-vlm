@@ -24,6 +24,7 @@
 //! `--measure FILE` needs no engine. It tries the difference function on the screen by itself: see `measure`.
 
 mod act;
+mod local_tts;
 mod measure;
 mod play;
 mod source;
@@ -34,10 +35,12 @@ use engine::patches::UNIT;
 use engine::stream::Out;
 use engine::hear::{CHUNK, RATE, from_bytes, to_bytes, wav};
 use engine::wire::{Sender, ToEngine, receive, send};
+use local_tts::LocalVoice;
 use play::{AudioIo, PlaybackQueue};
 use source::{Made, Screen, Source, TestScreen};
 use std::io::{BufRead, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -54,6 +57,9 @@ fn main() -> Result<()> {
     let mut speak = false;
     let mut no_aec = false;
     let mut max_width = 0usize;
+    let mut local_voice_dir: Option<PathBuf> = None;
+    let mut speaker = "caramel-2-female".to_string();
+    let mut tts_steps = 7usize;
     while let Some(a) = args.next() {
         if a == "--act" {
             execute = true;
@@ -82,6 +88,12 @@ fn main() -> Result<()> {
             "--sound" => sound = Some(value),
             "--sound-at" => sound_at = value.parse()?,
             "--max-width" => max_width = value.parse()?,
+            "--voice" => {
+                local_voice_dir = Some(PathBuf::from(value));
+                speak = true;
+            }
+            "--speaker" => speaker = value,
+            "--tts-steps" => tts_steps = value.parse()?,
             _ => bail!("unknown option {a}"),
         }
     }
@@ -107,6 +119,19 @@ fn main() -> Result<()> {
         None
     };
     let playback = audio_io.as_ref().map(|io| io.queue());
+    let local_voice = match (&local_voice_dir, &playback) {
+        (Some(dir), Some(pb)) => {
+            let t0 = Instant::now();
+            let lv = LocalVoice::start(dir, &speaker, tts_steps, pb.clone())?;
+            println!(
+                "local Caramel-2 MLX voice ready in {:.2} s (speaker={speaker}, steps={tts_steps}, dir={})",
+                t0.elapsed().as_secs_f64(),
+                dir.display()
+            );
+            Some(Arc::new(lv))
+        }
+        _ => None,
+    };
     let sc_mic = (microphone && !use_vpio_aec).then(|| to_engine.clone());
     let source: Box<dyn Source> = match kind.as_str() {
         "test" => Box::new(TestScreen::start(start, Made::Quiet)),
@@ -138,7 +163,9 @@ fn main() -> Result<()> {
         start,
         dims: Mutex::new(((cap_init.0.next_multiple_of(UNIT), cap_init.1.next_multiple_of(UNIT)), cap_init)),
         execute,
+        is_screen: kind == "screen",
         playback,
+        local_voice,
     };
     let line = Arc::new(line);
     // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
@@ -148,6 +175,9 @@ fn main() -> Result<()> {
         bail!("the engine did not start by saying it is ready");
     }
     send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
+    if line.local_voice.is_some() {
+        send(&mut *line.stream.lock().unwrap(), &ToEngine::VoiceMode { enabled: true }, &[])?;
+    }
 
     let l = line.clone();
     std::thread::spawn(move || {
@@ -223,7 +253,8 @@ fn main() -> Result<()> {
         *line.dims.lock().unwrap() = ((image.width, image.height), cap);
         let t = Instant::now();
         // Nothing is sent for a picture the engine already has.
-        let Some((update, size)) = sender.frame(&mut *line.stream.lock().unwrap(), at, &image)? else { continue };
+        let app = if kind == "screen" { act::active_app() } else { None };
+        let Some((update, size)) = sender.frame_with_app(&mut *line.stream.lock().unwrap(), at, &image, app)? else { continue };
         next = start.elapsed().as_secs_f64() + 1.0 / fps;
         // The first frame is the whole screen, and is reported by itself.
         if first.is_none() {
@@ -273,7 +304,9 @@ struct Line {
     /// never read mismatched dimensions across a display resize.
     dims: Mutex<((usize, usize), (usize, usize))>,
     execute: bool,
+    is_screen: bool,
     playback: Option<Arc<PlaybackQueue>>,
+    local_voice: Option<Arc<LocalVoice>>,
 }
 
 impl Line {
@@ -282,6 +315,9 @@ impl Line {
     }
 
     fn say(&self, text: &str) -> Result<()> {
+        if let Some(lv) = &self.local_voice {
+            lv.cancel();
+        }
         let message = match text.strip_prefix("heard ") {
             Some(w) => ToEngine::Heard(w.into()),
             None => ToEngine::Typed(text.into()),
@@ -294,13 +330,17 @@ impl Line {
     fn act(&self, out: Out, payload: &[u8], width: usize, height: usize) -> Result<()> {
         match out {
             Out::Sound { epoch } => {
-                if let Some(q) = &self.playback {
-                    q.push(epoch, &from_bytes(payload));
+                if self.local_voice.is_none() {
+                    if let Some(q) = &self.playback {
+                        q.push(epoch, &from_bytes(payload));
+                    }
                 }
                 return Ok(());
             }
             Out::StopSound { epoch } => {
-                if let Some(q) = &self.playback {
+                if let Some(lv) = &self.local_voice {
+                    lv.cancel();
+                } else if let Some(q) = &self.playback {
                     q.stop(epoch);
                 }
                 return Ok(());
@@ -321,6 +361,9 @@ impl Line {
         };
         match &out {
             Out::Say(words) => {
+                if let Some(lv) = &self.local_voice {
+                    lv.on_say(words);
+                }
                 show("says: ", words);
                 return Ok(());
             }
@@ -339,7 +382,10 @@ impl Line {
                 if self.execute {
                     println!("[{now:7.2}] ACT: {}", describe(&action, picture, capture, (width, height)));
                     match act::perform(&action, picture, capture, (width, height)) {
-                        Ok(()) => send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now() }, &[])?,
+                        Ok(()) => {
+                            let active_app = if self.is_screen { act::active_app() } else { None };
+                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app }, &[])?;
+                        }
                         Err(e) => {
                             println!("[{now:7.2}] ACT FAILED: {e:#}");
                             send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
@@ -347,12 +393,23 @@ impl Line {
                     }
                 } else {
                     println!("[{now:7.2}] would {}", describe(&action, picture, capture, (width, height)));
-                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now }, &[])?;
+                    let active_app = if self.is_screen { act::active_app() } else { None };
+                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app }, &[])?;
                 }
             }
             // The engine made out a word. It is shown, and what it means is left to the model.
-            Out::Word(word) => println!("[{now:7.2}] heard: {word}"),
-            Out::End | Out::Pause | Out::Hello => {}
+            Out::Word(word) => {
+                if let Some(lv) = &self.local_voice {
+                    lv.cancel();
+                }
+                println!("[{now:7.2}] heard: {word}");
+            }
+            Out::End => {
+                if let Some(lv) = &self.local_voice {
+                    lv.on_end();
+                }
+            }
+            Out::Pause | Out::Hello => {}
             Out::Quiet => println!("[{now:7.2}] (it looked and had nothing to say)"),
             other => println!("[{now:7.2}] {other:?}"),
         }

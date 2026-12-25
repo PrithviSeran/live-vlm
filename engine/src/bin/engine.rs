@@ -35,7 +35,7 @@ use engine::wire::{Arrived, Receiver, send};
 use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
-    let (mut voice_dir, mut voice_device, mut voice_dtype) = (None, None, None);
+    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode) = (None, None, None, false);
     let mut voice_cfg = VoiceConfig::default();
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think) = (None, None, None, None, None);
     while let Some(a) = args.next() {
@@ -58,6 +58,10 @@ fn main() -> Result<()> {
         }
         if a == "--live" {
             live = true;
+            continue;
+        }
+        if a == "--voice-mode" {
+            voice_mode = true;
             continue;
         }
         if a == "--tts-greedy" {
@@ -146,7 +150,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref()) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -167,7 +171,7 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref()) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode) {
             println!("\nthat session ended with an error: {e:#}");
         }
     }
@@ -295,6 +299,7 @@ impl Drop for Shown {
 /// One item delivered from the client or ears into the engine's FIFO queue.
 enum Incoming {
     Event(Event),
+    EventWithApp(Event, Option<String>),
     PassiveFrame(Frame),
     UserInput { at: f64, kind: String },
 }
@@ -310,6 +315,7 @@ enum Sound {
         epoch: Arc<AtomicU64>,
         speaking_until_ms: Arc<AtomicU64>,
         voice: Option<VoiceHandle>,
+        local_voice: Arc<AtomicBool>,
     },
     Heard(Vec<f32>),
 }
@@ -339,17 +345,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start, epoch, speaking_until_ms, voice } => {
+                Sound::Client { events, back, start, epoch, speaking_until_ms, voice, local_voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, voice)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, voice, local_voice)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
-                    let Some((events, back, start, epoch, speaking_until_ms, voice)) = &client else { continue };
+                    let Some((events, back, start, epoch, speaking_until_ms, voice, local_voice)) = &client else { continue };
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -373,18 +379,19 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         }
                     };
                     (heard, worked) = (heard + samples.len(), worked + before.elapsed().as_secs_f64());
-                    // Sustained ~240 ms VAD speech-onset barge-in: only fires while TTS audio is actively playing,
-                    // cutting speaker playback ahead of `Event::Word` without racing idle turns or clicks.
+                    // Sustained ~240 ms VAD speech-onset barge-in: cuts speaker playback ahead of `Event::Word`
+                    // (for server-side TTS, only while speaking; for local Mac TTS, client gates on its own local playback).
                     if let Some(rms) = speech_onset_rms {
                         let now_ms = start.elapsed().as_millis() as u64;
-                        if now_ms < speaking_until_ms.load(Ordering::Acquire) {
+                        let local = local_voice.load(Ordering::Acquire);
+                        if local || (voice.is_some() && now_ms < speaking_until_ms.load(Ordering::Acquire)) {
+                            println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
+                            speaking_until_ms.store(0, Ordering::Release);
+                            let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                             if let Some(v) = voice {
-                                println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
-                                speaking_until_ms.store(0, Ordering::Release);
-                                let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                                 let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
-                                let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                             }
+                            let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                         }
                     }
                     for event in made_out {
@@ -392,10 +399,12 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                             Event::Word(word) => {
                                 println!("\n[{:7.2}] heard: {word}", start.elapsed().as_secs_f64());
                                 // Immediately cancel any in-flight TTS playback without waiting for Qwen4's step.
-                                if let Some(v) = voice {
+                                if voice.is_some() || local_voice.load(Ordering::Acquire) {
                                     speaking_until_ms.store(0, Ordering::Release);
                                     let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                                    if let Some(v) = voice {
+                                        let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                                    }
                                     let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                                 }
                                 let _ = send(&mut *back.lock().unwrap(), &Out::Word(word.clone()), &[]);
@@ -581,6 +590,7 @@ fn serve<M: Mind>(
     speeds: Option<Speeds>,
     ears: Option<&mpsc::Sender<Sound>>,
     voice: Option<&VoiceHandle>,
+    voice_mode: bool,
 ) -> Result<()> {
     let (client, _) = listener.accept()?;
     client.set_nodelay(true)?;
@@ -592,6 +602,7 @@ fn serve<M: Mind>(
     let to_client = Arc::new(Mutex::new(client));
     let active_epoch = Arc::new(AtomicU64::new(1));
     let speaking_until_ms = Arc::new(AtomicU64::new(0));
+    let local_voice = Arc::new(AtomicBool::new(voice_mode));
     let (tx, rx) = mpsc::channel::<Incoming>();
     let mut receiver = Receiver::default();
     if let Some(voice) = voice {
@@ -610,12 +621,14 @@ fn serve<M: Mind>(
             epoch: active_epoch.clone(),
             speaking_until_ms: speaking_until_ms.clone(),
             voice: voice.cloned(),
+            local_voice: local_voice.clone(),
         })?;
     }
     let ears = ears.cloned();
     // The ears hold on to the way into this conversation, so the client leaving has to be said outright.
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let left = gone.clone();
+    let lv = local_voice.clone();
     std::thread::spawn(move || {
         let mut told = false;
         // How far this engine's clock is ahead of the client's. The client says what its clock shows as it connects.
@@ -626,6 +639,16 @@ fn serve<M: Mind>(
                     ahead = start.elapsed().as_secs_f64() - at;
                     true
                 }
+                (Arrived::VoiceMode(enabled), _) => {
+                    lv.store(enabled, Ordering::Release);
+                    true
+                }
+                (Arrived::FrameWithApp { frame: f, active_app }, _) => tx
+                    .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + ahead, image: f.image }), active_app))
+                    .is_ok(),
+                (Arrived::PerformedWithApp { id, at, active_app }, _) => tx
+                    .send(Incoming::EventWithApp(Event::Performed { id, at: at + ahead }, active_app))
+                    .is_ok(),
                 (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + ahead, image: f.image }))).is_ok(),
                 (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + ahead, image: f.image })).is_ok(),
                 (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + ahead })).is_ok(),
@@ -648,7 +671,7 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_voice(&tok, pmode, effort, voice.is_some());
+    let system = prompt::tokens_with_voice(&tok, pmode, effort, voice.is_some() || voice_mode);
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",
@@ -680,15 +703,26 @@ fn serve<M: Mind>(
         for item in waiting.into_iter().chain(rx.try_iter()) {
             let t = now();
             match item {
-                Incoming::Event(e) => {
+                Incoming::Event(e) | Incoming::EventWithApp(e, None) => {
                     if matches!(e, Event::Typed(_) | Event::Heard(_)) {
-                        if let Some(v) = voice {
+                        if voice.is_some() || local_voice.load(Ordering::Acquire) {
                             speaking_until_ms.store(0, Ordering::Release);
                             let new_epoch = active_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                            let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                            if let Some(v) = voice {
+                                let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                            }
                             let _ = send(&mut *to_client.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                         }
                     }
+                    received += matches!(e, Event::Frame(_)) as usize;
+                    if let Some(tr) = &mut tracer {
+                        tr.on_event(&e, t);
+                    }
+                    meter.arrived(&e, t, stream.writing());
+                    stream.deliver(e, t)?;
+                }
+                Incoming::EventWithApp(e, Some(app)) => {
+                    stream.set_active_app(Some(app));
                     received += matches!(e, Event::Frame(_)) as usize;
                     if let Some(tr) = &mut tracer {
                         tr.on_event(&e, t);

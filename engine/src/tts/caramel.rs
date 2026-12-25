@@ -311,13 +311,13 @@ impl RmsNormPlain {
 struct CaramelBlock {
     input_norm: RmsNormPlain,
     post_norm: RmsNormPlain,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
-    gate_proj: Linear,
-    up_proj: Linear,
+    gate_up_proj: Linear,
     down_proj: Linear,
+    q_dim: usize,
+    kv_dim: usize,
+    inter: usize,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -326,16 +326,28 @@ struct CaramelBlock {
 
 impl CaramelBlock {
     fn load(w: &Weights, prefix: &str, heads: usize, kv_heads: usize, head_dim: usize, eps: f64) -> Result<Self> {
+        let q_w = w.get(&format!("{prefix}.self_attn.q_proj.weight"))?;
+        let k_w = w.get(&format!("{prefix}.self_attn.k_proj.weight"))?;
+        let v_w = w.get(&format!("{prefix}.self_attn.v_proj.weight"))?;
+        let q_dim = q_w.dim(0)?;
+        let kv_dim = k_w.dim(0)?;
+        let qkv_w = Tensor::cat(&[&q_w, &k_w, &v_w], 0)?.t()?.contiguous()?;
+
+        let gate_w = w.get(&format!("{prefix}.mlp.gate_proj.weight"))?;
+        let up_w = w.get(&format!("{prefix}.mlp.up_proj.weight"))?;
+        let inter = gate_w.dim(0)?;
+        let gate_up_w = Tensor::cat(&[&gate_w, &up_w], 0)?.t()?.contiguous()?;
+
         Ok(Self {
             input_norm: RmsNormPlain::load(w, &format!("{prefix}.input_layernorm"), eps)?,
             post_norm: RmsNormPlain::load(w, &format!("{prefix}.post_attention_layernorm"), eps)?,
-            q_proj: Linear::load(w, &format!("{prefix}.self_attn.q_proj"), false)?,
-            k_proj: Linear::load(w, &format!("{prefix}.self_attn.k_proj"), false)?,
-            v_proj: Linear::load(w, &format!("{prefix}.self_attn.v_proj"), false)?,
+            qkv_proj: Linear::new(qkv_w, None),
             o_proj: Linear::load(w, &format!("{prefix}.self_attn.o_proj"), false)?,
-            gate_proj: Linear::load(w, &format!("{prefix}.mlp.gate_proj"), false)?,
-            up_proj: Linear::load(w, &format!("{prefix}.mlp.up_proj"), false)?,
+            gate_up_proj: Linear::new(gate_up_w, None),
             down_proj: Linear::load(w, &format!("{prefix}.mlp.down_proj"), false)?,
+            q_dim,
+            kv_dim,
+            inter,
             heads,
             kv_heads,
             head_dim,
@@ -353,9 +365,10 @@ impl CaramelBlock {
     ) -> Result<Tensor> {
         let (b, seq, hidden) = x.dims3()?;
         let flat = self.input_norm.forward(x)?.reshape((b * seq, hidden))?;
-        let q = self.q_proj.forward(&flat)?.reshape((b, seq, self.heads, self.head_dim))?.transpose(1, 2)?;
-        let k = self.k_proj.forward(&flat)?.reshape((b, seq, self.kv_heads, self.head_dim))?.transpose(1, 2)?;
-        let v = self.v_proj.forward(&flat)?.reshape((b, seq, self.kv_heads, self.head_dim))?.transpose(1, 2)?;
+        let qkv = self.qkv_proj.forward(&flat)?;
+        let q = qkv.narrow(1, 0, self.q_dim)?.reshape((b, seq, self.heads, self.head_dim))?.transpose(1, 2)?;
+        let k = qkv.narrow(1, self.q_dim, self.kv_dim)?.reshape((b, seq, self.kv_heads, self.head_dim))?.transpose(1, 2)?;
+        let v = qkv.narrow(1, self.q_dim + self.kv_dim, self.kv_dim)?.reshape((b, seq, self.kv_heads, self.head_dim))?.transpose(1, 2)?;
 
         let (q, k) = match rope {
             Some((cos, sin)) => (apply_rope_f32(&q, cos, sin)?, apply_rope_f32(&k, cos, sin)?),
@@ -382,10 +395,10 @@ impl CaramelBlock {
         let x = (x + self.o_proj.forward(&attn)?.reshape((b, seq, hidden))?)?;
 
         let h = self.post_norm.forward(&x)?.reshape((b * seq, hidden))?;
-        let mlp = self
-            .down_proj
-            .forward(&(self.gate_proj.forward(&h)?.silu()? * self.up_proj.forward(&h)?)?)?
-            .reshape((b, seq, hidden))?;
+        let gu = self.gate_up_proj.forward(&h)?;
+        let g = gu.narrow(1, 0, self.inter)?;
+        let u = gu.narrow(1, self.inter, self.inter)?;
+        let mlp = self.down_proj.forward(&(g.silu()? * u)?)?.reshape((b, seq, hidden))?;
         Ok((x + mlp)?)
     }
 }
@@ -646,7 +659,7 @@ impl VocCausalConv {
         let out_c = w.dim(0)?;
         let in_c = w.dim(1)?;
         let k = w.dim(2)?;
-        let weight_pw = if k == 1 && groups == 1 {
+        let weight_pw = if dev.is_cuda() && k == 1 && groups == 1 {
             Some(w.reshape((out_c, in_c))?.contiguous()?)
         } else {
             None
@@ -710,8 +723,9 @@ impl VocTransConv {
         let (out_c, k, in_c) = w_mlx.dims3()?;
         let pad = stride.div_ceil(2);
         let trim = pad * 2 - (stride % 2);
-        let weight_gemm = if k == 2 * stride && trim == stride {
-            // [out_c, 2*stride, in_c] -> [out_c * 2 * stride, in_c]
+        let weight_gemm = if dev.is_cuda() && k == 2 * stride && trim == stride {
+            // On CUDA, avoid Candle's slow col2im1d via single cuBLAS GEMM + half-stride overlap-add.
+            // On CPU+Accelerate, native `conv_transpose1d` is 4x faster than a strided transpose copy.
             Some(w_mlx.reshape((out_c * k, in_c))?.contiguous()?)
         } else {
             None

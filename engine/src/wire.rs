@@ -43,12 +43,22 @@ pub enum ToEngine {
         /// When true, the engine ingests this frame passively into context without triggering an assistant opening.
         #[serde(default)]
         passive: bool,
+        /// Optional frontmost OS app / window title (e.g. `"Safari — Coolmath Games"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_app: Option<String>,
     },
-    Performed { id: u32, at: f64 },
+    Performed {
+        id: u32,
+        at: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_app: Option<String>,
+    },
     Refused { id: u32, why: String },
     Held { id: u32 },
     /// Physical user mouse/keyboard input observed on the client (debug trace only; ignored by the model loop).
     UserInput { at: f64, kind: String },
+    /// Tells the engine the client is running local voice TTS (so engine enables voice-style prompt + VAD StopSound).
+    VoiceMode { enabled: bool },
 }
 
 const MOST: u32 = 64 << 20;
@@ -95,21 +105,34 @@ impl Sender {
     /// Sends what this picture shows that the engine does not have. Returns what that was and its size in bytes, or
     /// nothing if the engine has this picture already. The first picture, or one of a new size, goes whole.
     pub fn frame(&mut self, w: &mut impl Write, at: f64, image: &Image) -> Result<Option<(Update, usize)>> {
-        self.send_frame(w, at, image, false)
+        self.send_frame(w, at, image, false, None)
+    }
+
+    /// Like [`Sender::frame`], attaching the current OS frontmost app/window label for model context.
+    pub fn frame_with_app(&mut self, w: &mut impl Write, at: f64, image: &Image, active_app: Option<String>) -> Result<Option<(Update, usize)>> {
+        self.send_frame(w, at, image, false, active_app)
     }
 
     /// Sends a passive video/gameplay frame that the engine ingests into context without triggering an opening.
     pub fn passive_frame(&mut self, w: &mut impl Write, at: f64, image: &Image) -> Result<Option<(Update, usize)>> {
-        self.send_frame(w, at, image, true)
+        self.send_frame(w, at, image, true, None)
     }
 
-    fn send_frame(&mut self, w: &mut impl Write, at: f64, image: &Image, passive: bool) -> Result<Option<(Update, usize)>> {
+    fn send_frame(&mut self, w: &mut impl Write, at: f64, image: &Image, passive: bool, active_app: Option<String>) -> Result<Option<(Update, usize)>> {
         let update = self.has.frame(image);
         if update.is_empty() {
             return Ok(None);
         }
         let pixels = if update.squares.is_empty() { vec![] } else { encode_png(&cut(image, &update.squares, UNIT))? };
-        let message = ToEngine::Frame { at, width: image.width, height: image.height, moved: update.moved.clone(), squares: update.squares.clone(), passive };
+        let message = ToEngine::Frame {
+            at,
+            width: image.width,
+            height: image.height,
+            moved: update.moved.clone(),
+            squares: update.squares.clone(),
+            passive,
+            active_app,
+        };
         send(w, &message, &pixels)?;
         Ok(Some((update, pixels.len())))
     }
@@ -124,6 +147,12 @@ pub enum Arrived {
     Clock(f64),
     /// Physical user mouse/keyboard input detected on the client (for trace debugging).
     UserInput { at: f64, kind: String },
+    /// Frame + optional OS frontmost app/window context.
+    FrameWithApp { frame: Frame, active_app: Option<String> },
+    /// Action performed + optional post-action OS frontmost app/window context.
+    PerformedWithApp { id: u32, at: f64, active_app: Option<String> },
+    /// Client requested voice-mode prompt / VAD StopSound signaling (for local Mac TTS).
+    VoiceMode(bool),
 }
 
 /// The engine's end: the screen as it is now, kept up to date from what the client sends.
@@ -140,7 +169,7 @@ impl Receiver {
             ToEngine::Clock { at } => return Ok(Arrived::Clock(at)),
             ToEngine::Typed(w) => Event::Typed(w),
             ToEngine::Heard(w) => Event::Heard(w),
-            ToEngine::Frame { at, width, height, moved, squares, passive } => {
+            ToEngine::Frame { at, width, height, moved, squares, passive, active_app } => {
                 ensure!(width > 0 && height > 0 && width <= WIDEST && height <= WIDEST && width.is_multiple_of(UNIT) && height.is_multiple_of(UNIT), "a screen of {width} x {height} is not taken");
                 let all = (width / UNIT) * (height / UNIT);
                 if self.screen.as_ref().is_none_or(|s| (s.width, s.height) != (width, height)) {
@@ -154,12 +183,21 @@ impl Receiver {
                 if passive {
                     return Ok(Arrived::PassiveFrame(frame));
                 }
+                if active_app.is_some() {
+                    return Ok(Arrived::FrameWithApp { frame, active_app });
+                }
                 Event::Frame(frame)
             }
-            ToEngine::Performed { id, at } => Event::Performed { id, at },
+            ToEngine::Performed { id, at, active_app } => {
+                if active_app.is_some() {
+                    return Ok(Arrived::PerformedWithApp { id, at, active_app });
+                }
+                Event::Performed { id, at }
+            }
             ToEngine::Refused { id, why } => Event::Refused { id, why },
             ToEngine::Held { id } => Event::Held { id },
             ToEngine::UserInput { at, kind } => return Ok(Arrived::UserInput { at, kind }),
+            ToEngine::VoiceMode { enabled } => return Ok(Arrived::VoiceMode(enabled)),
         }))
     }
 }
@@ -258,14 +296,30 @@ mod tests {
         let one = cut(&small, &[0], UNIT);
         // A receiver that has no picture yet cannot make one from a part.
         let mut part = vec![];
-        send(&mut part, &ToEngine::Frame { at: 0.0, width: 64, height: 64, moved: None, squares: vec![0], passive: false }, &encode_png(&one).unwrap()).unwrap();
+        send(&mut part, &ToEngine::Frame { at: 0.0, width: 64, height: 64, moved: None, squares: vec![0], passive: false, active_app: None }, &encode_png(&one).unwrap()).unwrap();
         assert!(Receiver::default().event(&mut &part[..]).is_err());
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![4], passive: false }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![0, 1, 2], passive: false }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: Some(Move { x: 0..64, y: 0..64, dx: 0, dy: 1 }), squares: vec![0], passive: false }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 96, height: 64, moved: None, squares: vec![0], passive: false }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 70, height: 64, moved: None, squares: vec![0], passive: false }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 1 << 40, height: 64, moved: None, squares: vec![], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![4], passive: false, active_app: None }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![0, 1, 2], passive: false, active_app: None }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: Some(Move { x: 0..64, y: 0..64, dx: 0, dy: 1 }), squares: vec![0], passive: false, active_app: None }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 96, height: 64, moved: None, squares: vec![0], passive: false, active_app: None }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 70, height: 64, moved: None, squares: vec![0], passive: false, active_app: None }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 1 << 40, height: 64, moved: None, squares: vec![], passive: false, active_app: None }, &one);
+    }
+
+    #[test]
+    fn active_app_and_voice_mode_roundtrip() {
+        let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
+        let f0 = screen(40, 50, 60);
+        s.frame_with_app(&mut b, 0.5, &f0, Some("Safari — Coolmath Games".into())).unwrap().unwrap();
+        send(&mut b, &ToEngine::Performed { id: 3, at: 1.2, active_app: Some("Antigravity".into()) }, &[]).unwrap();
+        send(&mut b, &ToEngine::VoiceMode { enabled: true }, &[]).unwrap();
+        let mut from = &b[..];
+        let Arrived::FrameWithApp { frame, active_app } = r.arrived(&mut from).unwrap() else { panic!("expected FrameWithApp") };
+        assert_eq!(frame.at, 0.5);
+        assert_eq!(active_app.as_deref(), Some("Safari — Coolmath Games"));
+        let Arrived::PerformedWithApp { id, at, active_app } = r.arrived(&mut from).unwrap() else { panic!("expected PerformedWithApp") };
+        assert_eq!((id, at, active_app.as_deref()), (3, 1.2, Some("Antigravity")));
+        let Arrived::VoiceMode(true) = r.arrived(&mut from).unwrap() else { panic!("expected VoiceMode(true)") };
     }
 
     #[test]
