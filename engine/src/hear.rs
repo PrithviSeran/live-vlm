@@ -188,7 +188,7 @@ impl Ears {
             at += CHUNK;
             let (words, finished_prob) = self.step_tensor(chunk)?;
             let finished = finished_prob > 0.5;
-            if finished_prob < 0.20 && chunk_rms > 0.030 {
+            if finished_prob < 0.15 && chunk_rms > 0.060 {
                 self.speech_onset_steps += 1;
                 if self.speech_onset_steps >= 3 && self.speech_barge_armed {
                     speech_onset_rms = Some(chunk_rms);

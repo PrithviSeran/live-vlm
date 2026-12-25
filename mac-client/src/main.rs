@@ -316,7 +316,7 @@ impl Line {
 
     fn say(&self, text: &str) -> Result<()> {
         if let Some(lv) = &self.local_voice {
-            lv.cancel();
+            lv.cancel("typed");
         }
         let message = match text.strip_prefix("heard ") {
             Some(w) => ToEngine::Heard(w.into()),
@@ -339,7 +339,7 @@ impl Line {
             }
             Out::StopSound { epoch } => {
                 if let Some(lv) = &self.local_voice {
-                    lv.cancel();
+                    lv.cancel("vad");
                 } else if let Some(q) = &self.playback {
                     q.stop(epoch);
                 }
@@ -400,7 +400,7 @@ impl Line {
             // The engine made out a word. It is shown, and what it means is left to the model.
             Out::Word(word) => {
                 if let Some(lv) = &self.local_voice {
-                    lv.cancel();
+                    lv.cancel("word");
                 }
                 println!("[{now:7.2}] heard: {word}");
             }

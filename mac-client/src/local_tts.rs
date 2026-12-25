@@ -6,6 +6,7 @@
 
 use crate::play::PlaybackQueue;
 use anyhow::{Context, Result, bail};
+use engine::hear::RATE;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -183,9 +184,13 @@ impl LocalVoice {
     }
 
     /// Immediately cancels any in-flight synthesis and flushes CoreAudio playback (5 ms fade-out).
-    pub fn cancel(&self) {
+    pub fn cancel(&self, reason: &str) {
+        let rem = self.playback.queued_samples();
         let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.playback.stop(new_ep);
+        if rem > 0 {
+            eprintln!("[local-tts: cancelled ({reason}), cut {:.2}s remaining]", rem as f64 / RATE as f64);
+        }
         let mut st = self.state.lock().unwrap();
         st.turn_buf.clear();
         st.full_turn.clear();
@@ -200,13 +205,17 @@ impl LocalVoice {
         if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
             return;
         }
-        // Single-utterance rule: when a brand-new assistant turn starts speaking, bump epoch so any
-        // stale narration from a previous action turn is replaced cleanly rather than piling up backlog.
+        // Let a normal finishing sentence complete cleanly; only replace unplayed backlog if > 4 s of
+        // audio has piled up from rapid back-to-back turns so playback never falls far behind.
         let ep = if !st.started_speaking {
             st.started_speaking = true;
-            let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-            self.playback.stop(new_ep);
-            new_ep
+            if self.playback.queued_samples() > RATE * 4 {
+                let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                self.playback.stop(new_ep);
+                new_ep
+            } else {
+                self.epoch.load(Ordering::Acquire)
+            }
         } else {
             self.epoch.load(Ordering::Acquire)
         };

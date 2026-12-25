@@ -98,7 +98,6 @@ impl PlaybackQueue {
         self.epoch.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     pub fn queued_samples(&self) -> usize {
         self.inner.lock().unwrap().samples.len()
     }

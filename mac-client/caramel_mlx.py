@@ -580,6 +580,9 @@ class LocalCaramel:
             mx.eval(stop, lm_h, res_h, *caches)
             if i > 2 and int(stop[0].item()) == 1:
                 break
+        if not cancelled():
+            # Append 80 ms trailing silence so CoreAudio drains the final consonant cleanly.
+            yield np.zeros(1920, dtype=np.float32)
 
 
 def main():
