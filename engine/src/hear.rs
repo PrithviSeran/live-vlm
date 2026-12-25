@@ -69,6 +69,11 @@ pub struct Ears {
     steps: usize,
     /// Consecutive 80 ms steps with no active speech and VAD reporting silence.
     quiet_steps: usize,
+    /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`prs[FINISHED] < 0.30`)
+    /// and audible mic energy, used to trigger ~160 ms barge-in ahead of `Event::Word`.
+    speech_onset_steps: usize,
+    /// Armed to fire one instant speech-onset barge-in per user utterance; re-arms on pause/silence.
+    speech_barge_armed: bool,
     /// How far behind the sound the words are, in seconds: the model's own look ahead.
     pub delay: f64,
     /// The same in pieces of sound, with one more for the word's end to show.
@@ -131,7 +136,19 @@ impl Ears {
         let state = State::new(1, (delay * 12.5) as usize, 0.0, sound, lm)?;
         let pieces = pieces(&std::fs::read(folder.join(&c.tokenizer_name))?)?;
         ensure!(pieces.len() == c.text_card, "{} word pieces, and the model writes {}", pieces.len(), c.text_card);
-        let mut ears = Self { state, pieces, device, rest: vec![], talking: false, steps: 0, quiet_steps: 0, delay, behind: (delay * 12.5) as usize + 1 };
+        let mut ears = Self {
+            state,
+            pieces,
+            device,
+            rest: vec![],
+            talking: false,
+            steps: 0,
+            quiet_steps: 0,
+            speech_onset_steps: 0,
+            speech_barge_armed: true,
+            delay,
+            behind: (delay * 12.5) as usize + 1,
+        };
         // The first piece of sound is slow on a graphics card, which gets itself ready on it. Better now than later.
         ears.step(&[0.0; CHUNK])?;
         ears.fresh()?;
@@ -142,21 +159,37 @@ impl Ears {
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
         self.rest.clear();
-        (self.talking, self.steps, self.quiet_steps) = (false, 0, 0);
+        (self.talking, self.steps, self.quiet_steps, self.speech_onset_steps, self.speech_barge_armed) = (false, 0, 0, 0, true);
         Ok(())
     }
 
     /// Takes in sound as it was captured, from -1 to 1, at `RATE`. Returns the words that have now been made out, and
     /// a pause once the speaker has finished.
     pub fn hear(&mut self, sound: &[f32]) -> Result<Vec<Event>> {
+        self.hear_with_vad(sound).map(|(events, _)| events)
+    }
+
+    /// Like [`hear`], and also returns `true` on the rising edge of human speech onset (~160 ms, ahead of
+    /// the ~500 ms `audio_delay_seconds` word latency) so live TTS playback can cut immediately on barge-in.
+    pub fn hear_with_vad(&mut self, sound: &[f32]) -> Result<(Vec<Event>, bool)> {
         self.rest.extend(sound);
-        let (mut out, mut at) = (vec![], 0);
+        let (mut out, mut at, mut speech_started) = (vec![], 0, false);
         while at + CHUNK <= self.rest.len() {
             let slice = &self.rest[at..at + CHUNK];
             let chunk_peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
             let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
-            let (words, finished) = self.step_tensor(chunk)?;
+            let (words, finished_prob) = self.step_tensor(chunk)?;
+            let finished = finished_prob > 0.5;
+            if finished_prob < 0.30 && chunk_peak > 0.015 {
+                self.speech_onset_steps += 1;
+                if self.speech_onset_steps >= 2 && self.speech_barge_armed {
+                    speech_started = true;
+                    self.speech_barge_armed = false;
+                }
+            } else {
+                self.speech_onset_steps = 0;
+            }
             self.talking |= !words.is_empty();
             out.extend(words.into_iter().map(Event::Word));
             if finished && self.talking {
@@ -166,6 +199,8 @@ impl Ears {
                 }
                 self.talking = false;
                 self.quiet_steps = 0;
+                self.speech_onset_steps = 0;
+                self.speech_barge_armed = true;
                 out.push(Event::Pause);
                 if self.steps > FRESH_AFTER {
                     let tail = self.rest.split_off(at);
@@ -177,6 +212,9 @@ impl Ears {
             } else if !self.talking {
                 if finished {
                     self.quiet_steps += 1;
+                    if self.quiet_steps >= 4 {
+                        self.speech_barge_armed = true;
+                    }
                 } else {
                     self.quiet_steps = 0;
                 }
@@ -195,17 +233,17 @@ impl Ears {
             }
         }
         self.rest.drain(..at);
-        Ok(out)
+        Ok((out, speech_started))
     }
 
-    /// One piece of sound through the model: the words that came out, and whether it takes the speaker to be finished.
-    fn step(&mut self, chunk: &[f32]) -> Result<(Vec<String>, bool)> {
+    /// One piece of sound through the model: the words that came out, and the VAD "speaker finished" probability.
+    fn step(&mut self, chunk: &[f32]) -> Result<(Vec<String>, f32)> {
         self.step_tensor(Tensor::from_slice(chunk, (1, 1, CHUNK), &self.device)?)
     }
 
-    fn step_tensor(&mut self, chunk: Tensor) -> Result<(Vec<String>, bool)> {
+    fn step_tensor(&mut self, chunk: Tensor) -> Result<(Vec<String>, f32)> {
         self.steps += 1;
-        let (mut words, mut finished) = (vec![], false);
+        let (mut words, mut finished_prob) = (vec![], 1.0f32);
         for message in self.state.step_pcm(chunk, None, &().into(), |_, _, _| ())? {
             match message {
                 AsrMsg::Word { tokens, .. } => {
@@ -215,11 +253,11 @@ impl Ears {
                         words.push(word.trim().to_string());
                     }
                 }
-                AsrMsg::Step { prs, .. } => finished = prs[FINISHED][0] > 0.5,
+                AsrMsg::Step { prs, .. } => finished_prob = prs[FINISHED][0],
                 AsrMsg::EndWord { .. } => {}
             }
         }
-        Ok((words, finished))
+        Ok((words, finished_prob))
     }
 }
 

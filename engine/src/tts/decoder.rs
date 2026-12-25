@@ -36,22 +36,42 @@ impl CausalConv1d {
         Ok(Self { weight, bias, left_pad: (k - 1) * dilation, dilation, groups })
     }
 
+    fn apply(&self, padded: &Tensor, out_t: usize) -> Result<Tensor> {
+        // Candle's `conv1d` with `groups > 1` loops in Rust per group (1,024 kernel launches for ConvNeXt dwconv!).
+        // For depthwise conv (`groups == out_c`), unrolling over `k` taps (`k = 7`) uses 7 vectorized ops instead.
+        if self.groups > 1 && self.groups == self.weight.dim(0)? && self.weight.dim(1)? == 1 {
+            let k = self.weight.dim(2)?;
+            let mut acc: Option<Tensor> = None;
+            for j in 0..k {
+                let slice = padded.narrow(2, j * self.dilation, out_t)?;
+                let wj = self.weight.narrow(2, j, 1)?.transpose(0, 1)?; // [1, c, 1]
+                let prod = slice.broadcast_mul(&wj)?;
+                acc = Some(match acc {
+                    Some(prev) => (prev + prod)?,
+                    None => prod,
+                });
+            }
+            return Ok(acc.unwrap().broadcast_add(&self.bias)?);
+        }
+        Ok(padded.conv1d(&self.weight, 0, 1, self.dilation, self.groups)?.broadcast_add(&self.bias)?)
+    }
+
     fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, c, t) = x.dims3()?;
         let padded = if self.left_pad > 0 {
-            let (b, c, _) = x.dims3()?;
             let z = Tensor::zeros((b, c, self.left_pad), x.dtype(), x.device())?;
             Tensor::cat(&[&z, x], 2)?
         } else {
             x.clone()
         };
-        Ok(padded.conv1d(&self.weight, 0, 1, self.dilation, self.groups)?.broadcast_add(&self.bias)?)
+        self.apply(&padded, t)
     }
 
     fn forward_stream(&self, x: &Tensor, state: &mut Option<Tensor>) -> Result<Tensor> {
-        if self.left_pad == 0 {
-            return Ok(x.conv1d(&self.weight, 0, 1, self.dilation, self.groups)?.broadcast_add(&self.bias)?);
-        }
         let (b, c, t) = x.dims3()?;
+        if self.left_pad == 0 {
+            return self.apply(x, t);
+        }
         let buf = match state.take() {
             Some(prev) => prev,
             None => Tensor::zeros((b, c, self.left_pad), x.dtype(), x.device())?,
@@ -59,7 +79,7 @@ impl CausalConv1d {
         let full = Tensor::cat(&[&buf, x], 2)?;
         let total = self.left_pad + t;
         *state = Some(full.narrow(2, total - self.left_pad, self.left_pad)?.contiguous()?);
-        Ok(full.conv1d(&self.weight, 0, 1, self.dilation, self.groups)?.broadcast_add(&self.bias)?)
+        self.apply(&full, t)
     }
 }
 

@@ -27,6 +27,11 @@ Words after \"Heard:\" were spoken nearby and may not be meant for you.
 What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
 All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000]). Whenever you click something unchanged on the full screen, pass `region` = 0 and give full-screen [x, y] in 0..1000.";
 
+/// Appended to the system instructions only when live voice output (`--voice`) is active so replies sound
+/// like natural phone conversation rather than terminal narration.
+pub const VOICE_INSTRUCTIONS: &str = "\
+\nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.";
+
 /// Which framing of screen updates and tools the prompt describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptMode {
@@ -77,11 +82,16 @@ pub fn tools_for(mode: PromptMode) -> Vec<String> {
 
 /// The start of every conversation, in the pieces the official code makes of it: each with whether the engine's own
 /// markers are read in it. The pieces are turned into tokens one by one, as the official code does.
-fn pieces_with_effort(mode: PromptMode, effort: &str) -> Vec<(bool, String)> {
-    let instructions = match mode {
+fn pieces_with_options(mode: PromptMode, effort: &str, voice: bool) -> Vec<(bool, String)> {
+    let base = match mode {
         PromptMode::Squares => INSTRUCTIONS,
         PromptMode::RegionsAbsolute => INSTRUCTIONS_REGIONS_ABSOLUTE,
         PromptMode::RegionsLocal => INSTRUCTIONS_REGIONS_LOCAL,
+    };
+    let instructions = if voice {
+        format!("{base}{VOICE_INSTRUCTIONS}")
+    } else {
+        base.to_string()
     };
     let mut p = vec![
         (true, "<|im_start|>system\n".to_string()),
@@ -100,7 +110,7 @@ fn pieces_with_effort(mode: PromptMode, effort: &str) -> Vec<(bool, String)> {
         (true, "</tool_call>".into()),
         (true, "<|im_end|>\n".into()),
         (true, "<|im_start|>system\n".into()),
-        (false, instructions.into()),
+        (false, instructions),
         (true, "<|im_end|>\n".into()),
     ]);
     p
@@ -116,7 +126,7 @@ pub fn system_for(mode: PromptMode) -> String {
 }
 
 pub fn system_with_effort(mode: PromptMode, effort: &str) -> String {
-    pieces_with_effort(mode, effort).into_iter().map(|p| p.1).collect()
+    pieces_with_options(mode, effort, false).into_iter().map(|p| p.1).collect()
 }
 
 /// The start of every conversation, as the model reads it.
@@ -129,5 +139,9 @@ pub fn tokens_for(tok: &Tokenizer, mode: PromptMode) -> Vec<u32> {
 }
 
 pub fn tokens_with_effort(tok: &Tokenizer, mode: PromptMode, effort: &str) -> Vec<u32> {
-    pieces_with_effort(mode, effort).iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
+    tokens_with_voice(tok, mode, effort, false)
+}
+
+pub fn tokens_with_voice(tok: &Tokenizer, mode: PromptMode, effort: &str, voice: bool) -> Vec<u32> {
+    pieces_with_options(mode, effort, voice).iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
 }

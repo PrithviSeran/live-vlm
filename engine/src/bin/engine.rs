@@ -80,6 +80,7 @@ fn main() -> Result<()> {
             "--tts-lang" => voice_cfg.language = value()?,
             "--tts-instruct" => voice_cfg.instruct = Some(value()?),
             "--tts-min-words" => voice_cfg.min_words = value()?.parse()?,
+            "--tts-steps" => voice_cfg.steps = Some(value()?.parse()?),
             "--answers" => answers = Some(PathBuf::from(value()?)),
             "--device" => device = value()?,
             "--dtype" => dtype = value()?,
@@ -363,14 +364,23 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         zero_samples = 0;
                     }
                     let before = Instant::now();
-                    let made_out = match ears.hear(&samples) {
-                        Ok(events) => events,
+                    let (made_out, speech_started) = match ears.hear_with_vad(&samples) {
+                        Ok(res) => res,
                         Err(e) => {
                             println!("the ears failed on a piece of sound: {e:#}");
                             continue;
                         }
                     };
                     (heard, worked) = (heard + samples.len(), worked + before.elapsed().as_secs_f64());
+                    // Instant ~160 ms VAD speech-onset barge-in: cuts speaker playback ~350 ms ahead of
+                    // `Event::Word` so macOS VoiceProcessingIO exits double-talk before word #2.
+                    if speech_started {
+                        if let Some(v) = voice {
+                            let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                            let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
+                        }
+                    }
                     for event in made_out {
                         match &event {
                             Event::Word(word) => {
@@ -624,7 +634,7 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_effort(&tok, pmode, effort);
+    let system = prompt::tokens_with_voice(&tok, pmode, effort, voice.is_some());
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",

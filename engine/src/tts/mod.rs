@@ -3,6 +3,7 @@
 //! Supports both `Qwen3-TTS-12Hz-0.6B-CustomVoice` and `Qwen3-TTS-12Hz-1.7B-CustomVoice` from a
 //! single codebase (auto-detected from `config.json`) on `candle-core = 0.11.1` (CPU / Metal / CUDA).
 
+pub mod caramel;
 pub mod config;
 pub mod decoder;
 pub mod predictor;
@@ -208,6 +209,17 @@ impl Qwen3Tts {
 
     pub fn samples_per_frame(&self) -> usize {
         self.decoder.total_upsample
+    }
+
+    /// Pre-warms GPU kernels and populates the static `(speaker, language, instruct)` prefix KV cache.
+    pub fn warmup(&mut self, speaker: &str, instruct: Option<&str>) -> Result<()> {
+        let saved_cap = self.max_frames_override;
+        let saved_stats = self.stats.clone();
+        self.max_frames_override = Some(1);
+        let _ = self.synthesize("ok", speaker, instruct);
+        self.max_frames_override = saved_cap;
+        self.stats = saved_stats;
+        Ok(())
     }
 
     /// Offline synthesis helper returning `(codec_frames, waveform_f32)`.
@@ -499,14 +511,15 @@ impl Qwen3Tts {
     }
 
     /// Runs one complete `non_streaming_text` clause (prefills `[ids, tts_eos]` + `codec_bos` and
-    /// streams 80 ms PCM frames until codec EOS or cancellation).
+    /// streams each 80 ms PCM frame immediately via `on_chunk` until codec EOS or cancellation).
     fn synthesize_clause(
         &mut self,
         ids: Vec<u32>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Vec<Vec<f32>>> {
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
         if ids.is_empty() || cancelled() {
-            return Ok(vec![]);
+            return Ok(());
         }
         let (speaker, language, instruct) = {
             let u = self.utterance.as_ref().unwrap();
@@ -540,10 +553,9 @@ impl Qwen3Tts {
             u.dec_state = self.decoder.new_state();
         }
 
-        let mut chunks = Vec::new();
         while !cancelled() {
             match self.step_frame(true)? {
-                Some((_, pcm)) => chunks.push(pcm),
+                Some((_, pcm)) => on_chunk(pcm)?,
                 None => break,
             }
         }
@@ -551,7 +563,7 @@ impl Qwen3Tts {
             u.started = false;
             u.done = false;
         }
-        Ok(chunks)
+        Ok(())
     }
 
     /// Extracts a completed clause ending at sentence punctuation (`.!?`) or comma/semicolon once `min_words` reached.
@@ -630,10 +642,15 @@ impl Voice for Qwen3Tts {
         Ok(())
     }
 
-    fn push_text(&mut self, text: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
+    fn push_text(
+        &mut self,
+        text: &str,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
         if cancelled() {
             self.reset()?;
-            return Ok(vec![]);
+            return Ok(());
         }
         let Some(u) = self.utterance.as_mut() else {
             bail!("Voice::push_text called before Voice::begin");
@@ -641,21 +658,20 @@ impl Voice for Qwen3Tts {
         u.text_buf.push_str(text);
 
         if self.non_streaming_text {
-            let mut chunks = Vec::new();
             while let Some(clause) = self.take_ready_clause(false) {
                 let cleaned = sanitize_for_tts(&clause);
                 let ids = self.tokenizer.encode_text(cleaned.trim());
-                chunks.extend(self.synthesize_clause(ids, cancelled)?);
+                self.synthesize_clause(ids, cancelled, on_chunk)?;
                 if cancelled() {
                     self.reset()?;
-                    return Ok(chunks);
+                    return Ok(());
                 }
             }
-            return Ok(chunks);
+            return Ok(());
         }
 
         if u.done {
-            return Ok(vec![]);
+            return Ok(());
         }
         self.flush_text_buf(false);
 
@@ -671,60 +687,61 @@ impl Voice for Qwen3Tts {
             }
         };
         if !ready_to_start {
-            return Ok(vec![]);
+            return Ok(());
         }
         self.ensure_started()?;
 
         // While text is still streaming, emit frames as long as we have buffered text tokens.
-        let mut chunks = Vec::new();
         while !cancelled() {
             let pending = self.utterance.as_ref().map_or(0, |u| u.pending_text.len());
             if pending == 0 {
                 break;
             }
             match self.step_frame(false)? {
-                Some((_, pcm)) => chunks.push(pcm),
+                Some((_, pcm)) => on_chunk(pcm)?,
                 None => break,
             }
         }
         if cancelled() {
             self.reset()?;
         }
-        Ok(chunks)
+        Ok(())
     }
 
-    fn finish(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
+    fn finish(
+        &mut self,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
         if cancelled() {
             self.reset()?;
-            return Ok(vec![]);
+            return Ok(());
         }
         if self.utterance.is_none() {
-            return Ok(vec![]);
+            return Ok(());
         }
         if self.non_streaming_text {
-            let mut chunks = Vec::new();
             if let Some(clause) = self.take_ready_clause(true) {
                 let cleaned = sanitize_for_tts(&clause);
                 let ids = self.tokenizer.encode_text(cleaned.trim());
-                chunks.extend(self.synthesize_clause(ids, cancelled)?);
+                self.synthesize_clause(ids, cancelled, on_chunk)?;
             }
             self.reset()?;
-            return Ok(chunks);
+            return Ok(());
         }
         self.flush_text_buf(true);
         if !self.ensure_started()? {
             self.reset()?;
-            return Ok(vec![]);
+            return Ok(());
         }
-        let mut chunks = Vec::new();
         while !cancelled() {
             match self.step_frame(true)? {
-                Some((_, pcm)) => chunks.push(pcm),
+                Some((_, pcm)) => on_chunk(pcm)?,
                 None => break,
             }
         }
         self.reset()?;
-        Ok(chunks)
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {

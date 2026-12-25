@@ -9,6 +9,7 @@ use candle_core::{DType, Device, Tensor, safetensors::save};
 use engine::hear::{from_bytes, wav};
 use engine::speak::{RATE, Voice, VoiceCmd, VoiceConfig, run_worker, write_wav};
 use engine::stream::Out;
+use engine::tts::caramel::{Caramel2, CaramelConfig};
 use engine::tts::{Qwen3Tts, Sampling, sanitize_for_tts};
 use engine::wire::receive;
 use std::collections::HashMap;
@@ -336,14 +337,14 @@ fn talker_and_code_predictor_work_for_0b6_and_1b7_layouts() -> Result<()> {
         tts.begin("ryan", Some("calm"))?;
         let never = || false;
         let mut streamed = Vec::new();
-        for piece in ["hi ", "ok!"] {
-            for c in tts.push_text(piece, &never)? {
-                streamed.extend_from_slice(&c);
-            }
-        }
-        for c in tts.finish(&never)? {
+        let mut on_chunk = |c: Vec<f32>| -> Result<()> {
             streamed.extend_from_slice(&c);
+            Ok(())
+        };
+        for piece in ["hi ", "ok!"] {
+            tts.push_text(piece, &never, &mut on_chunk)?;
         }
+        tts.finish(&never, &mut on_chunk)?;
         assert!(!streamed.is_empty());
         assert_eq!(streamed.len() % tts.samples_per_frame(), 0);
 
@@ -362,22 +363,31 @@ impl Voice for MockVoice {
         Ok(())
     }
 
-    fn push_text(&mut self, _text: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
-        let mut out = Vec::new();
+    fn push_text(
+        &mut self,
+        _text: &str,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
         for i in 0..self.chunks_per_push {
             if cancelled() {
                 break;
             }
-            out.push(vec![0.25 * (i + 1) as f32; 64]);
+            on_chunk(vec![0.25 * (i + 1) as f32; 64])?;
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn finish(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
+    fn finish(
+        &mut self,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
         if cancelled() {
-            return Ok(vec![]);
+            return Ok(());
         }
-        Ok(vec![vec![0.1; 64]])
+        on_chunk(vec![0.1; 64])?;
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -442,5 +452,264 @@ fn sanitize_and_wav_roundtrip() -> Result<()> {
     let decoded = wav(&bytes)?;
     assert_eq!(decoded.len(), samples.len());
     assert!(decoded.iter().zip(&samples).all(|(a, b)| (a - b).abs() < 1e-3));
+    Ok(())
+}
+
+fn build_tiny_caramel_checkpoint(tag: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("live_vlm_caramel2_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let h = 16usize;
+    let inter = 32usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 4usize;
+    let local_h = 8usize;
+    let local_inter = 16usize;
+    let local_heads = 2usize;
+    let local_hd = 4usize;
+    let feat_dim = 8usize;
+    let patch_size = 4usize;
+    let fsq_dim = 4usize;
+    let vocab_size = 128usize;
+    let ref_len = 6usize;
+
+    let cfg = serde_json::json!({
+        "model": "caramel-2",
+        "sample_rate": 48000,
+        "patch_size": patch_size,
+        "feat_dim": feat_dim,
+        "max_length": 256,
+        "fsq_dim": fsq_dim,
+        "fsq_scale": 9,
+        "backbone": {
+            "vocab_size": vocab_size,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_layers": 2,
+            "num_heads": heads,
+            "num_kv_heads": kv_heads,
+            "head_dim": head_dim,
+            "rms_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "max_pos": 256,
+            "rope_orig_max_pos": 256,
+            "rope_short_factor": [1.0, 1.0],
+            "rope_long_factor": [1.0, 1.0],
+            "residual_layers": 1,
+            "residual_no_rope": true
+        },
+        "encoder": {
+            "hidden_size": local_h,
+            "intermediate_size": local_inter,
+            "num_layers": 1,
+            "num_heads": local_heads,
+            "head_dim": local_hd
+        },
+        "flow": {
+            "hidden_size": local_h,
+            "intermediate_size": local_inter,
+            "num_layers": 1,
+            "num_heads": local_heads,
+            "head_dim": local_hd
+        },
+        "vocoder_rates": [2, 2]
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+
+    let tok = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<unk>": 0, "<s>": 1, "▁": 2, "h": 3, "i": 4, "o": 5, "k": 6,
+                "▁hi": 7, "▁ok": 8, "!": 9, ".": 10
+            },
+            "merges": ["▁ h", "▁h i", "▁ o", "▁o k"]
+        }
+    });
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok)?)?;
+
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let mut m: HashMap<String, Tensor> = HashMap::new();
+    m.insert("base_lm.embed_tokens.weight".into(), det_tensor(&[vocab_size, h], &mut seed, 0.05));
+    m.insert("base_lm.norm.weight".into(), ones(&[h]));
+    for i in 0..2 {
+        let p = format!("base_lm.layers.{i}");
+        m.insert(format!("{p}.input_layernorm.weight"), ones(&[h]));
+        m.insert(format!("{p}.post_attention_layernorm.weight"), ones(&[h]));
+        m.insert(format!("{p}.self_attn.q_proj.weight"), det_tensor(&[heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.k_proj.weight"), det_tensor(&[kv_heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.v_proj.weight"), det_tensor(&[kv_heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.o_proj.weight"), det_tensor(&[h, heads * head_dim], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.gate_proj.weight"), det_tensor(&[inter, h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.up_proj.weight"), det_tensor(&[inter, h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.down_proj.weight"), det_tensor(&[h, inter], &mut seed, 0.05));
+    }
+    m.insert("residual_lm.norm.weight".into(), ones(&[h]));
+    {
+        let p = "residual_lm.layers.0";
+        m.insert(format!("{p}.input_layernorm.weight"), ones(&[h]));
+        m.insert(format!("{p}.post_attention_layernorm.weight"), ones(&[h]));
+        m.insert(format!("{p}.self_attn.q_proj.weight"), det_tensor(&[heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.k_proj.weight"), det_tensor(&[kv_heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.v_proj.weight"), det_tensor(&[kv_heads * head_dim, h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.o_proj.weight"), det_tensor(&[h, heads * head_dim], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.gate_proj.weight"), det_tensor(&[inter, h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.up_proj.weight"), det_tensor(&[inter, h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.down_proj.weight"), det_tensor(&[h, inter], &mut seed, 0.05));
+    }
+    m.insert("feat_encoder.special_token".into(), det_tensor(&[1, 1, 1, local_h], &mut seed, 0.05));
+    m.insert("feat_encoder.in_proj.weight".into(), det_tensor(&[local_h, feat_dim], &mut seed, 0.05));
+    m.insert("feat_encoder.in_proj.bias".into(), zeros(&[local_h]));
+    m.insert("feat_encoder.encoder.norm.weight".into(), ones(&[local_h]));
+    {
+        let p = "feat_encoder.encoder.layers.0";
+        m.insert(format!("{p}.input_layernorm.weight"), ones(&[local_h]));
+        m.insert(format!("{p}.post_attention_layernorm.weight"), ones(&[local_h]));
+        m.insert(format!("{p}.self_attn.q_proj.weight"), det_tensor(&[local_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.k_proj.weight"), det_tensor(&[kv_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.v_proj.weight"), det_tensor(&[kv_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.o_proj.weight"), det_tensor(&[local_h, local_heads * local_hd], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.gate_proj.weight"), det_tensor(&[local_inter, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.up_proj.weight"), det_tensor(&[local_inter, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.down_proj.weight"), det_tensor(&[local_h, local_inter], &mut seed, 0.05));
+    }
+    let ep = "feat_decoder.estimator";
+    m.insert(format!("{ep}.in_proj.weight"), det_tensor(&[local_h, feat_dim], &mut seed, 0.05));
+    m.insert(format!("{ep}.in_proj.bias"), zeros(&[local_h]));
+    m.insert(format!("{ep}.cond_proj.weight"), det_tensor(&[local_h, feat_dim], &mut seed, 0.05));
+    m.insert(format!("{ep}.cond_proj.bias"), zeros(&[local_h]));
+    m.insert(format!("{ep}.out_proj.weight"), det_tensor(&[feat_dim, local_h], &mut seed, 0.05));
+    m.insert(format!("{ep}.out_proj.bias"), zeros(&[feat_dim]));
+    for mlp in ["time_mlp", "delta_time_mlp"] {
+        m.insert(format!("{ep}.{mlp}.linear_1.weight"), det_tensor(&[local_h, local_h], &mut seed, 0.05));
+        m.insert(format!("{ep}.{mlp}.linear_1.bias"), zeros(&[local_h]));
+        m.insert(format!("{ep}.{mlp}.linear_2.weight"), det_tensor(&[local_h, local_h], &mut seed, 0.05));
+        m.insert(format!("{ep}.{mlp}.linear_2.bias"), zeros(&[local_h]));
+    }
+    m.insert(format!("{ep}.decoder.norm.weight"), ones(&[local_h]));
+    {
+        let p = format!("{ep}.decoder.layers.0");
+        m.insert(format!("{p}.input_layernorm.weight"), ones(&[local_h]));
+        m.insert(format!("{p}.post_attention_layernorm.weight"), ones(&[local_h]));
+        m.insert(format!("{p}.self_attn.q_proj.weight"), det_tensor(&[local_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.k_proj.weight"), det_tensor(&[kv_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.v_proj.weight"), det_tensor(&[kv_heads * local_hd, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.self_attn.o_proj.weight"), det_tensor(&[local_h, local_heads * local_hd], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.gate_proj.weight"), det_tensor(&[local_inter, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.up_proj.weight"), det_tensor(&[local_inter, local_h], &mut seed, 0.05));
+        m.insert(format!("{p}.mlp.down_proj.weight"), det_tensor(&[local_h, local_inter], &mut seed, 0.05));
+    }
+    m.insert("fsq_layer.in_proj.weight".into(), det_tensor(&[fsq_dim, h], &mut seed, 0.05));
+    m.insert("fsq_layer.in_proj.bias".into(), zeros(&[fsq_dim]));
+    m.insert("fsq_layer.out_proj.weight".into(), det_tensor(&[h, fsq_dim], &mut seed, 0.05));
+    m.insert("fsq_layer.out_proj.bias".into(), zeros(&[h]));
+    m.insert("enc_to_lm_proj.weight".into(), det_tensor(&[h, local_h], &mut seed, 0.05));
+    m.insert("enc_to_lm_proj.bias".into(), zeros(&[h]));
+    m.insert("lm_to_dit_proj.weight".into(), det_tensor(&[local_h, h], &mut seed, 0.05));
+    m.insert("lm_to_dit_proj.bias".into(), zeros(&[local_h]));
+    m.insert("res_to_dit_proj.weight".into(), det_tensor(&[local_h, h], &mut seed, 0.05));
+    m.insert("res_to_dit_proj.bias".into(), zeros(&[local_h]));
+    m.insert("fusion_concat_proj.weight".into(), det_tensor(&[h, h * 2], &mut seed, 0.05));
+    m.insert("fusion_concat_proj.bias".into(), zeros(&[h]));
+    m.insert("stop_proj.weight".into(), det_tensor(&[h, h], &mut seed, 0.05));
+    m.insert("stop_proj.bias".into(), zeros(&[h]));
+    // Bias stop_head so step i>2 stops cleanly instead of running to cap.
+    m.insert("stop_head.weight".into(), Tensor::from_vec(vec![-1.0f32; h].into_iter().chain(vec![1.0f32; h]).collect(), (2, h), &Device::Cpu)?);
+    save(&m, dir.join("model.safetensors"))?;
+
+    // voices.safetensors (caramel-2-female + caramel-2-male)
+    let mut v: HashMap<String, Tensor> = HashMap::new();
+    for name in ["caramel-2-female", "caramel-2-male"] {
+        v.insert(format!("{name}.bk"), det_tensor(&[2, 1, kv_heads, ref_len, head_dim], &mut seed, 0.05));
+        v.insert(format!("{name}.bv"), det_tensor(&[2, 1, kv_heads, ref_len, head_dim], &mut seed, 0.05));
+        v.insert(format!("{name}.rk"), det_tensor(&[1, 1, kv_heads, ref_len, head_dim], &mut seed, 0.05));
+        v.insert(format!("{name}.rv"), det_tensor(&[1, 1, kv_heads, ref_len, head_dim], &mut seed, 0.05));
+    }
+    save(&v, dir.join("voices.safetensors"))?;
+
+    // vocoder.safetensors (MLX NLC layout: Conv1d [out, k, in/g], ConvTranspose1d [out, k, in])
+    let mut vc: HashMap<String, Tensor> = HashMap::new();
+    vc.insert("in0.w".into(), det_tensor(&[feat_dim, 7, 1], &mut seed, 0.05));
+    vc.insert("in0.b".into(), zeros(&[feat_dim]));
+    vc.insert("in1.w".into(), det_tensor(&[16, 1, feat_dim], &mut seed, 0.05));
+    vc.insert("in1.b".into(), zeros(&[16]));
+    let dims = [(16usize, 8usize, 2usize), (8, 4, 2)];
+    for (bi, &(in_c, out_c, stride)) in dims.iter().enumerate() {
+        let bp = format!("b{bi}");
+        vc.insert(format!("{bp}.sr_scale"), ones(&[in_c]));
+        vc.insert(format!("{bp}.sr_bias"), zeros(&[in_c]));
+        vc.insert(format!("{bp}.up_a"), ones(&[in_c]));
+        vc.insert(format!("{bp}.up_w"), det_tensor(&[out_c, stride * 2, in_c], &mut seed, 0.05));
+        vc.insert(format!("{bp}.up_b"), zeros(&[out_c]));
+        for ri in 0..3 {
+            let rp = format!("{bp}.r{ri}");
+            vc.insert(format!("{rp}.a0"), ones(&[out_c]));
+            vc.insert(format!("{rp}.w1"), det_tensor(&[out_c, 7, 1], &mut seed, 0.05));
+            vc.insert(format!("{rp}.b1"), zeros(&[out_c]));
+            vc.insert(format!("{rp}.a2"), ones(&[out_c]));
+            vc.insert(format!("{rp}.w3"), det_tensor(&[out_c, 1, out_c], &mut seed, 0.05));
+            vc.insert(format!("{rp}.b3"), zeros(&[out_c]));
+        }
+    }
+    vc.insert("out.a".into(), ones(&[4]));
+    vc.insert("out.w".into(), det_tensor(&[1, 7, 4], &mut seed, 0.05));
+    vc.insert("out.b".into(), zeros(&[1]));
+    save(&vc, dir.join("vocoder.safetensors"))?;
+
+    Ok(dir)
+}
+
+#[test]
+fn caramel2_streaming_and_cancellation() -> Result<()> {
+    let dir = build_tiny_caramel_checkpoint("stream")?;
+    assert!(CaramelConfig::is_caramel_dir(&dir));
+    let mut tts = Caramel2::load(&dir, &Device::Cpu, DType::F32)?
+        .with_min_words(2)
+        .with_steps(4)?;
+    tts.warmup("caramel-2-female", None)?;
+
+    // Sentence-boundary streaming across two sentences
+    tts.begin("caramel-2-female", Some("happy"))?;
+    let mut chunks = Vec::new();
+    let never = || false;
+    tts.push_text("hi ", &never, &mut |c| {
+        chunks.push(c);
+        Ok(())
+    })?;
+    assert!(chunks.is_empty(), "should buffer until sentence punctuation");
+    tts.push_text("ok!", &never, &mut |c| {
+        chunks.push(c);
+        Ok(())
+    })?;
+    let after_first = chunks.len();
+    assert!(after_first > 0, "sentence punctuation should stream immediately");
+    tts.push_text(" hi", &never, &mut |c| {
+        chunks.push(c);
+        Ok(())
+    })?;
+    tts.finish(&never, &mut |c| {
+        chunks.push(c);
+        Ok(())
+    })?;
+    assert!(chunks.len() > after_first, "finish should flush trailing clause");
+
+    // Each patch: 4 latents * (2 * 2) = 16 @ 48k -> 8 @ 24k
+    for c in &chunks {
+        assert_eq!(c.len(), 8);
+        assert!(c.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    // Immediate cancellation after first chunk
+    tts.begin("caramel-2-male", None)?;
+    let count = std::cell::Cell::new(0usize);
+    tts.push_text("hi ok.", &|| count.get() >= 1, &mut |_| {
+        count.set(count.get() + 1);
+        Ok(())
+    })?;
+    assert_eq!(count.get(), 1, "barge-in cancel must halt immediately after first patch");
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

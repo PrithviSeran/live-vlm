@@ -6,6 +6,7 @@
 
 use crate::hear::to_bytes;
 use crate::stream::Out;
+use crate::tts::caramel::{Caramel2, CaramelConfig};
 use crate::tts::{Qwen3Tts, Sampling};
 use crate::weights::place;
 use crate::wire::send;
@@ -26,11 +27,20 @@ pub trait Voice: Send {
     /// Starts a new assistant utterance.
     fn begin(&mut self, speaker: &str, instruct: Option<&str>) -> Result<()>;
 
-    /// Feeds newly streamed text from Qwen4 and returns 0..N ready 80 ms PCM frames (`[-1, 1]`).
-    fn push_text(&mut self, text: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>>;
+    /// Feeds newly streamed text from Qwen4 and invokes `on_chunk` as soon as each 80 ms PCM frame is ready.
+    fn push_text(
+        &mut self,
+        text: &str,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()>;
 
-    /// Flushes remaining buffered text and decodes audio until codec EOS.
-    fn finish(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>>;
+    /// Flushes remaining buffered text and streams audio frames via `on_chunk` until codec EOS.
+    fn finish(
+        &mut self,
+        cancelled: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<()>;
 
     /// Immediately aborts synthesis and resets streaming state on barge-in.
     fn reset(&mut self) -> Result<()>;
@@ -44,16 +54,18 @@ pub struct VoiceConfig {
     pub instruct: Option<String>,
     pub min_words: usize,
     pub greedy: bool,
+    pub steps: Option<usize>,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
-            speaker: "aiden".to_string(),
+            speaker: String::new(),
             language: "english".to_string(),
             instruct: None,
             min_words: 3,
             greedy: false,
+            steps: None,
         }
     }
 }
@@ -80,12 +92,13 @@ pub struct VoiceHandle {
     pub tx: mpsc::Sender<VoiceCmd>,
 }
 
-/// Loads `Qwen3-TTS-12Hz` on a dedicated worker thread and returns a handle for sending commands.
+/// Loads a TTS model (`Caramel-2` or `Qwen3-TTS-12Hz`, auto-detected from `folder`) on a dedicated
+/// worker thread and returns a handle for sending commands.
 pub fn spawn_voice(
     folder: &Path,
     device: &str,
     dtype: &str,
-    cfg: VoiceConfig,
+    mut cfg: VoiceConfig,
 ) -> Result<VoiceHandle> {
     let (tx, rx) = mpsc::channel::<VoiceCmd>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
@@ -95,20 +108,35 @@ pub fn spawn_voice(
 
     std::thread::spawn(move || {
         let load_start = Instant::now();
-        let voice = (|| -> Result<Box<dyn Voice>> {
+        let is_caramel = CaramelConfig::is_caramel_dir(&folder);
+        if cfg.speaker.is_empty() {
+            cfg.speaker = if is_caramel { "caramel-2-female" } else { "aiden" }.to_string();
+        }
+        let voice = (|| -> Result<(&'static str, Box<dyn Voice>)> {
             let (dev, dt) = place(&device, &dtype)?;
-            let mut tts = Qwen3Tts::load(&folder, &dev, dt)?
-                .with_language(cfg.language.clone())
-                .with_min_words(cfg.min_words);
-            if cfg.greedy {
-                tts = tts.with_sampling(Sampling::greedy());
+            if is_caramel {
+                let mut tts = Caramel2::load(&folder, &dev, dt)?.with_min_words(cfg.min_words);
+                if let Some(steps) = cfg.steps {
+                    tts = tts.with_steps(steps)?;
+                }
+                let _ = tts.warmup(&cfg.speaker, cfg.instruct.as_deref());
+                Ok(("Caramel-2", Box::new(tts)))
+            } else {
+                let mut tts = Qwen3Tts::load(&folder, &dev, dt)?
+                    .with_language(cfg.language.clone())
+                    .with_min_words(cfg.min_words);
+                if cfg.greedy {
+                    tts = tts.with_sampling(Sampling::greedy());
+                }
+                // Warm up GPU kernels + static speaker prefix cache at startup (avoids 1s+ first-turn JIT spike).
+                let _ = tts.warmup(&cfg.speaker, cfg.instruct.as_deref());
+                Ok(("Qwen3-TTS-12Hz", Box::new(tts)))
             }
-            Ok(Box::new(tts))
         })();
         let mut voice = match voice {
-            Ok(v) => {
+            Ok((kind, v)) => {
                 println!(
-                    "voice from {} loaded in {:.1} s ({dtype} on {device}, speaker={})",
+                    "voice ({kind}) from {} loaded in {:.1} s ({dtype} on {device}, speaker={})",
                     folder.display(),
                     load_start.elapsed().as_secs_f64(),
                     cfg.speaker
@@ -138,29 +166,26 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
     let mut synth_s = 0.0f64;
     let mut samples_sent = 0usize;
 
-    let emit_chunks = |chunks: Vec<Vec<f32>>,
-                       epoch: u64,
-                       back: &Arc<Mutex<TcpStream>>,
-                       shared_epoch: &Arc<AtomicU64>,
-                       utt_start: &Option<Instant>,
-                       first_sent: &mut bool,
-                       samples_sent: &mut usize| {
-        for pcm in chunks {
-            if shared_epoch.load(Ordering::Acquire) != epoch {
-                break;
-            }
-            if !*first_sent {
-                *first_sent = true;
-                if let Some(t0) = utt_start {
-                    println!(" [tts ttfa {:.0} ms]", t0.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-            *samples_sent += pcm.len();
-            let bytes = to_bytes(&pcm);
-            if send(&mut *back.lock().unwrap(), &Out::Sound { epoch }, &bytes).is_err() {
-                break;
+    let emit_chunk = |pcm: Vec<f32>,
+                          epoch: u64,
+                          back: &Arc<Mutex<TcpStream>>,
+                          shared_epoch: &Arc<AtomicU64>,
+                          utt_start: &Option<Instant>,
+                          first_sent: &mut bool,
+                          samples_sent: &mut usize|
+     -> Result<()> {
+        if shared_epoch.load(Ordering::Acquire) != epoch {
+            return Ok(());
+        }
+        if !*first_sent {
+            *first_sent = true;
+            if let Some(t0) = utt_start {
+                println!(" [tts ttfa {:.0} ms]", t0.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        *samples_sent += pcm.len();
+        let bytes = to_bytes(&pcm);
+        send(&mut *back.lock().unwrap(), &Out::Sound { epoch }, &bytes)
     };
 
     for cmd in rx {
@@ -200,17 +225,15 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 }
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
-                match voice.push_text(&text, &cancelled) {
-                    Ok(chunks) => {
-                        synth_s += before.elapsed().as_secs_f64();
-                        emit_chunks(chunks, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent);
-                    }
-                    Err(e) => {
-                        println!("voice push_text failed: {e:#}");
-                        let _ = voice.reset();
-                        current_epoch = None;
-                    }
+                let mut send_cb = |pcm: Vec<f32>| {
+                    emit_chunk(pcm, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent)
+                };
+                if let Err(e) = voice.push_text(&text, &cancelled, &mut send_cb) {
+                    println!("voice push_text failed: {e:#}");
+                    let _ = voice.reset();
+                    current_epoch = None;
                 }
+                synth_s += before.elapsed().as_secs_f64();
                 if shared_epoch.load(Ordering::Acquire) != epoch {
                     let _ = voice.reset();
                     current_epoch = None;
@@ -223,16 +246,16 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 }
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
-                match voice.finish(&cancelled) {
-                    Ok(chunks) => {
-                        synth_s += before.elapsed().as_secs_f64();
-                        emit_chunks(chunks, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent);
-                        if samples_sent > 0 {
-                            let audio_s = samples_sent as f64 / RATE as f64;
-                            println!(" [tts {:.2}s audio, rtf {:.2}]", audio_s, synth_s / audio_s.max(1e-6));
-                        }
-                    }
-                    Err(e) => println!("voice finish failed: {e:#}"),
+                let mut send_cb = |pcm: Vec<f32>| {
+                    emit_chunk(pcm, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent)
+                };
+                if let Err(e) = voice.finish(&cancelled, &mut send_cb) {
+                    println!("voice finish failed: {e:#}");
+                }
+                synth_s += before.elapsed().as_secs_f64();
+                if samples_sent > 0 {
+                    let audio_s = samples_sent as f64 / RATE as f64;
+                    println!(" [tts {:.2}s audio, rtf {:.2}]", audio_s, synth_s / audio_s.max(1e-6));
                 }
                 current_epoch = None;
                 utt_start = None;
