@@ -1073,8 +1073,8 @@ impl Caramel2 {
         let voc_dev = if device.is_metal() { Device::Cpu } else { device.clone() };
         let vocoder = CaramelVocoder::load(&dir.join("vocoder.safetensors"), &cfg.vocoder_rates, &voc_dev)?;
 
-        // Streaming default: 10 flow steps (`zero=1` -> 9 Euler evaluations; clean vocal clarity, ~0.2 RTF on H200).
-        let flow_steps = 10;
+        // Streaming default: 8 flow steps (`zero=1` -> 7 Euler evaluations; balanced vocal clarity + GPU headroom).
+        let flow_steps = 8;
         let (t_span, ws, zero_steps) = guidance_schedule(flow_steps);
         let dts: Vec<f32> = t_span.windows(2).map(|w| w[0] - w[1]).collect();
         let t_embs = estimator.build_time_table(&t_span, dtype, device)?;

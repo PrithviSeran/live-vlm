@@ -166,6 +166,9 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
     let mut first_sent = false;
     let mut synth_s = 0.0f64;
     let mut samples_sent = 0usize;
+    let mut cur_turn_text = String::new();
+    let mut last_spoken_text = String::new();
+    let mut skip_turn = false;
 
     let emit_chunk = |pcm: Vec<f32>,
                           epoch: u64,
@@ -206,6 +209,9 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 first_sent = false;
                 synth_s = 0.0;
                 samples_sent = 0;
+                cur_turn_text.clear();
+                last_spoken_text.clear();
+                skip_turn = false;
             }
             VoiceCmd::Cancel { new_epoch } => {
                 if let Some((_, _, speaking_until_ms, _)) = &client {
@@ -216,6 +222,8 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                     current_epoch = None;
                     utt_start = None;
                     first_sent = false;
+                    cur_turn_text.clear();
+                    skip_turn = false;
                 }
             }
             VoiceCmd::Text { epoch, text } => {
@@ -224,6 +232,8 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                     continue;
                 }
                 if current_epoch != Some(epoch) {
+                    cur_turn_text.clear();
+                    skip_turn = false;
                     if let Err(e) = voice.begin(&cfg.speaker, cfg.instruct.as_deref()) {
                         println!("voice begin failed: {e:#}");
                         continue;
@@ -233,6 +243,45 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                     first_sent = false;
                     synth_s = 0.0;
                     samples_sent = 0;
+                }
+                cur_turn_text.push_str(&text);
+                // Suppress verbatim-duplicate consecutive turns (e.g. if Qwen4 loops the same sentence)
+                // before synthesizing the first chunk of a repeat turn.
+                if !first_sent && !last_spoken_text.is_empty() {
+                    let cur_t = cur_turn_text.trim();
+                    if cur_t.len() >= 16 && last_spoken_text.starts_with(cur_t) {
+                        skip_turn = true;
+                        continue;
+                    } else if skip_turn && !last_spoken_text.starts_with(cur_t) {
+                        skip_turn = false;
+                        // Replay buffered prefix that turned out to diverge from the previous turn.
+                        let prefix = cur_turn_text.clone();
+                        let before = Instant::now();
+                        let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
+                        let mut send_cb = |pcm: Vec<f32>| {
+                            emit_chunk(
+                                pcm,
+                                epoch,
+                                back,
+                                shared_epoch,
+                                speaking_until_ms,
+                                *session_start,
+                                &utt_start,
+                                &mut first_sent,
+                                &mut samples_sent,
+                            )
+                        };
+                        if let Err(e) = voice.push_text(&prefix, &cancelled, &mut send_cb) {
+                            println!("voice push_text failed: {e:#}");
+                            let _ = voice.reset();
+                            current_epoch = None;
+                        }
+                        synth_s += before.elapsed().as_secs_f64();
+                        continue;
+                    }
+                }
+                if skip_turn {
+                    continue;
                 }
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
@@ -265,6 +314,15 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 if current_epoch != Some(epoch) || shared_epoch.load(Ordering::Acquire) != epoch {
                     continue;
                 }
+                if skip_turn {
+                    let _ = voice.reset();
+                    current_epoch = None;
+                    utt_start = None;
+                    first_sent = false;
+                    cur_turn_text.clear();
+                    skip_turn = false;
+                    continue;
+                }
                 let before = Instant::now();
                 let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
                 let mut send_cb = |pcm: Vec<f32>| {
@@ -287,10 +345,16 @@ pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<V
                 if samples_sent > 0 {
                     let audio_s = samples_sent as f64 / RATE as f64;
                     println!(" [tts {:.2}s audio, rtf {:.2}]", audio_s, synth_s / audio_s.max(1e-6));
+                    let trimmed = cur_turn_text.trim();
+                    if !trimmed.is_empty() {
+                        last_spoken_text = trimmed.to_string();
+                    }
                 }
                 current_epoch = None;
                 utt_start = None;
                 first_sent = false;
+                cur_turn_text.clear();
+                skip_turn = false;
             }
         }
     }

@@ -31,6 +31,7 @@ All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom
 /// like natural phone conversation rather than terminal narration.
 pub const VOICE_INSTRUCTIONS: &str = "\
 \nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
+To open or switch apps on macOS, prefer Spotlight (`cmd+space`, type the app name, press `return`) instead of clicking the Dock if the Dock is hidden or a click does not switch apps.
 For games or continuous movement, hold one or more keys down together by passing optional `duration_ms` (50 to 3000 ms, e.g. 500) to `key` (such as `[\"d\"]` or `[\"w\", \"d\"]` for 500 ms).";
 
 /// Which framing of screen updates and tools the prompt describes.
