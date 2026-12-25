@@ -6,38 +6,33 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_CUDA").is_none() {
+        return;
+    }
+
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=QWEN4_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
-    if env::var_os("CARGO_FEATURE_CUDA").is_none() {
-        return;
-    }
-
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let cuda_dir = manifest_dir.join("cuda");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
-    let mut cu_files: Vec<PathBuf> = std::fs::read_dir(&cuda_dir)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cuda_dir.display()))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.'))
-                && p.extension().is_some_and(|ext| ext == "cu")
-        })
-        .collect();
-    cu_files.sort();
-    assert!(!cu_files.is_empty(), "no .cu files found in {}", cuda_dir.display());
-
-    // Track every non-hidden file inside cuda/ (including .cuh headers) for rebuilds.
-    if let Ok(entries) = std::fs::read_dir(&cuda_dir) {
-        for entry in entries.flatten() {
-            if !entry.file_name().to_string_lossy().starts_with('.') {
-                println!("cargo:rerun-if-changed={}", entry.path().display());
+    // Single pass: track every non-hidden file in cuda/ (including .cuh headers) and collect .cu sources.
+    let mut cu_files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&cuda_dir).unwrap_or_else(|e| panic!("failed to read {}: {e}", cuda_dir.display())) {
+        let path = entry.expect("read_dir entry").path();
+        if path.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.')) {
+            println!("cargo:rerun-if-changed={}", path.display());
+            if path.extension().is_some_and(|ext| ext == "cu") {
+                cu_files.push(path);
             }
         }
     }
+    cu_files.sort();
+    assert!(!cu_files.is_empty(), "no .cu files found in {}", cuda_dir.display());
 
     let cuda_home = find_cuda_home();
     let nvcc = find_nvcc(&cuda_home);

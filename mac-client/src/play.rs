@@ -1,0 +1,469 @@
+//! Real-time 24 kHz mono audio playback and hardware Acoustic Echo Cancellation (AEC) via
+//! macOS CoreAudio (`AudioToolbox`).
+//!
+//! - When `--speak` is combined with `--sound mic` (unless `--no-aec` is set), opens a single
+//!   `kAudioUnitSubType_VoiceProcessingIO` unit for unified 24 kHz mono playback + microphone
+//!   capture with Apple's built-in hardware AEC so speaker output does not trigger self-barge-in.
+//! - Otherwise (`--speak` without mic, or `--no-aec`), opens `kAudioUnitSubType_DefaultOutput`
+//!   for output-only playback.
+
+use anyhow::{Result, bail};
+use engine::hear::RATE;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+/// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
+const FADE_SAMPLES: usize = 120;
+/// Maximum queued playback audio (~2.0 s @ 24 kHz).
+const MAX_QUEUED: usize = RATE * 2;
+
+/// Epoch-aware audio queue shared between the TCP receiver thread and CoreAudio's render callback.
+pub struct PlaybackQueue {
+    epoch: AtomicU64,
+    inner: Mutex<QueueInner>,
+}
+
+struct QueueInner {
+    samples: VecDeque<f32>,
+    fade: VecDeque<f32>,
+}
+
+impl PlaybackQueue {
+    pub fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            inner: Mutex::new(QueueInner {
+                samples: VecDeque::with_capacity(RATE),
+                fade: VecDeque::with_capacity(FADE_SAMPLES),
+            }),
+        }
+    }
+
+    /// Enqueues 24 kHz mono samples tagged with `epoch`. Stale epochs (`< current`) are dropped.
+    pub fn push(&self, epoch: u64, pcm: &[f32]) {
+        let cur = self.epoch.load(Ordering::Acquire);
+        if epoch < cur {
+            return;
+        }
+        let mut q = self.inner.lock().unwrap();
+        if epoch > cur {
+            self.epoch.store(epoch, Ordering::Release);
+            q.samples.clear();
+        }
+        let excess = (q.samples.len() + pcm.len()).saturating_sub(MAX_QUEUED);
+        if excess > 0 {
+            let drop_n = excess.min(q.samples.len());
+            q.samples.drain(..drop_n);
+        }
+        q.samples.extend(pcm.iter().copied());
+    }
+
+    /// Immediately flushes queued audio for any epoch `< new_epoch` with a 5 ms linear fade-out.
+    pub fn stop(&self, new_epoch: u64) {
+        self.epoch.fetch_max(new_epoch, Ordering::SeqCst);
+        let mut q = self.inner.lock().unwrap();
+        q.fade.clear();
+        let take = q.samples.len().min(FADE_SAMPLES);
+        for i in 0..take {
+            let s = q.samples.pop_front().unwrap();
+            let gain = 1.0 - (i as f32 / take as f32);
+            q.fade.push_back(s * gain);
+        }
+        q.samples.clear();
+    }
+
+    /// Pulls `out.len()` samples into the CoreAudio output buffer, filling underruns with silence.
+    pub fn drain_into(&self, out: &mut [f32]) {
+        let Ok(mut q) = self.inner.try_lock() else {
+            out.fill(0.0);
+            return;
+        };
+        for slot in out.iter_mut() {
+            if let Some(s) = q.fade.pop_front() {
+                *slot = s;
+            } else if let Some(s) = q.samples.pop_front() {
+                *slot = s;
+            } else {
+                *slot = 0.0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn active_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn queued_samples(&self) -> usize {
+        self.inner.lock().unwrap().samples.len()
+    }
+}
+
+// ---------------------------------------------------------------- CoreAudio AudioToolbox FFI
+
+const K_AUDIO_UNIT_TYPE_OUTPUT: u32 = 0x6175_6f75; // 'auou'
+const K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT: u32 = 0x6465_6620; // 'def '
+const K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO: u32 = 0x7670_696f; // 'vpio'
+const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = 0x6170_706c; // 'appl'
+
+const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
+const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
+
+const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
+const K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: u32 = 2003;
+const K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: u32 = 2005;
+
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6c70_636d; // 'lpcm'
+const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 8;
+
+type AudioComponent = *mut c_void;
+type AudioUnit = *mut c_void;
+type OSStatus = i32;
+
+#[repr(C)]
+struct AudioComponentDescription {
+    component_type: u32,
+    component_sub_type: u32,
+    component_manufacturer: u32,
+    component_flags: u32,
+    component_flags_mask: u32,
+}
+
+#[repr(C)]
+struct AudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct AudioBuffer {
+    number_channels: u32,
+    data_byte_size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufferList {
+    number_buffers: u32,
+    buffers: [AudioBuffer; 1],
+}
+
+type RenderProc = unsafe extern "C" fn(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const c_void,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut AudioBufferList,
+) -> OSStatus;
+
+#[repr(C)]
+struct AURenderCallbackStruct {
+    input_proc: RenderProc,
+    input_proc_ref_con: *mut c_void,
+}
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn AudioComponentFindNext(in_component: AudioComponent, in_desc: *const AudioComponentDescription) -> AudioComponent;
+    fn AudioComponentInstanceNew(in_component: AudioComponent, out_instance: *mut AudioUnit) -> OSStatus;
+    fn AudioComponentInstanceDispose(in_instance: AudioUnit) -> OSStatus;
+    fn AudioUnitSetProperty(
+        in_unit: AudioUnit,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        in_data: *const c_void,
+        in_data_size: u32,
+    ) -> OSStatus;
+    fn AudioUnitInitialize(in_unit: AudioUnit) -> OSStatus;
+    fn AudioUnitUninitialize(in_unit: AudioUnit) -> OSStatus;
+    fn AudioOutputUnitStart(ci: AudioUnit) -> OSStatus;
+    fn AudioOutputUnitStop(ci: AudioUnit) -> OSStatus;
+    fn AudioUnitRender(
+        in_unit: AudioUnit,
+        io_action_flags: *mut u32,
+        in_time_stamp: *const c_void,
+        in_output_bus_number: u32,
+        in_number_frames: u32,
+        io_data: *mut AudioBufferList,
+    ) -> OSStatus;
+}
+
+struct CallbackState {
+    unit: AudioUnit,
+    queue: Arc<PlaybackQueue>,
+    mic_tx: Option<mpsc::Sender<Vec<f32>>>,
+}
+
+unsafe extern "C" fn output_render_cb(
+    in_ref_con: *mut c_void,
+    _io_action_flags: *mut u32,
+    _in_time_stamp: *const c_void,
+    _in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut AudioBufferList,
+) -> OSStatus {
+    // Safety: `in_ref_con` points to the pinned `CallbackState` alive for the lifetime of `AudioIo`.
+    let state = unsafe { &*(in_ref_con as *const CallbackState) };
+    let list = unsafe { &mut *io_data };
+    let n = in_number_frames as usize;
+    if list.number_buffers >= 1 && !list.buffers[0].data.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts_mut(list.buffers[0].data as *mut f32, n) };
+        state.queue.drain_into(slice);
+        list.buffers[0].data_byte_size = (n * std::mem::size_of::<f32>()) as u32;
+    }
+    0
+}
+
+unsafe extern "C" fn input_capture_cb(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const c_void,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    _io_data: *mut AudioBufferList,
+) -> OSStatus {
+    let state = unsafe { &*(in_ref_con as *const CallbackState) };
+    let n = in_number_frames as usize;
+    let mut pcm = vec![0.0f32; n];
+    let mut list = AudioBufferList {
+        number_buffers: 1,
+        buffers: [AudioBuffer {
+            number_channels: 1,
+            data_byte_size: (n * std::mem::size_of::<f32>()) as u32,
+            data: pcm.as_mut_ptr() as *mut c_void,
+        }],
+    };
+    let status = unsafe {
+        AudioUnitRender(state.unit, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, &mut list)
+    };
+    if status == 0 {
+        if let Some(tx) = &state.mic_tx {
+            let _ = tx.send(pcm);
+        }
+    }
+    status
+}
+
+fn check(status: OSStatus, what: &str) -> Result<()> {
+    if status != 0 {
+        bail!("CoreAudio {what} failed with OSStatus {status}");
+    }
+    Ok(())
+}
+
+fn pcm_24k_mono_f32() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        sample_rate: RATE as f64,
+        format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+        format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+        bytes_per_packet: 4,
+        frames_per_packet: 1,
+        bytes_per_frame: 4,
+        channels_per_frame: 1,
+        bits_per_channel: 32,
+        reserved: 0,
+    }
+}
+
+/// Active CoreAudio playback (and optionally hardware-AEC microphone capture) handle.
+pub struct AudioIo {
+    unit: AudioUnit,
+    queue: Arc<PlaybackQueue>,
+    _state: Box<CallbackState>,
+}
+
+// Safety: `AudioIo` only calls AudioUnit teardown on drop and shares playback through `Arc<PlaybackQueue>`.
+unsafe impl Send for AudioIo {}
+unsafe impl Sync for AudioIo {}
+
+impl AudioIo {
+    /// Starts CoreAudio output. When `mic_tx` is `Some`, uses `VoiceProcessingIO` for hardware AEC
+    /// and delivers echo-cancelled 24 kHz mono microphone PCM on `mic_tx`.
+    pub fn start(mic_tx: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
+        let with_aec = mic_tx.is_some();
+        let desc = AudioComponentDescription {
+            component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+            component_sub_type: if with_aec {
+                K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO
+            } else {
+                K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT
+            },
+            component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+            component_flags: 0,
+            component_flags_mask: 0,
+        };
+        let comp = unsafe { AudioComponentFindNext(std::ptr::null_mut(), &desc) };
+        if comp.is_null() {
+            bail!("CoreAudio output component not found");
+        }
+        let mut unit: AudioUnit = std::ptr::null_mut();
+        check(unsafe { AudioComponentInstanceNew(comp, &mut unit) }, "AudioComponentInstanceNew")?;
+
+        let queue = Arc::new(PlaybackQueue::new());
+        let mut state = Box::new(CallbackState { unit, queue: queue.clone(), mic_tx });
+        let state_ptr = state.as_mut() as *mut CallbackState as *mut c_void;
+
+        let setup = (|| -> Result<()> {
+            let fmt = pcm_24k_mono_f32();
+            let enable: u32 = 1;
+            if with_aec {
+                // Enable input on bus 1 (microphone) and output on bus 0 (speaker).
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            unit,
+                            K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                            K_AUDIO_UNIT_SCOPE_INPUT,
+                            1,
+                            &enable as *const u32 as *const c_void,
+                            std::mem::size_of::<u32>() as u32,
+                        )
+                    },
+                    "EnableIO(input)",
+                )?;
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            unit,
+                            K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                            K_AUDIO_UNIT_SCOPE_OUTPUT,
+                            0,
+                            &enable as *const u32 as *const c_void,
+                            std::mem::size_of::<u32>() as u32,
+                        )
+                    },
+                    "EnableIO(output)",
+                )?;
+                // Bus 1 Output scope = format delivered to our input callback (24 kHz mono f32).
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            unit,
+                            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                            K_AUDIO_UNIT_SCOPE_OUTPUT,
+                            1,
+                            &fmt as *const _ as *const c_void,
+                            std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                        )
+                    },
+                    "StreamFormat(mic)",
+                )?;
+                let in_cb = AURenderCallbackStruct { input_proc: input_capture_cb, input_proc_ref_con: state_ptr };
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            unit,
+                            K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK,
+                            K_AUDIO_UNIT_SCOPE_OUTPUT,
+                            1,
+                            &in_cb as *const _ as *const c_void,
+                            std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                        )
+                    },
+                    "SetInputCallback",
+                )?;
+            }
+
+            // Bus 0 Input scope = format we supply in our output render callback (24 kHz mono f32).
+            check(
+                unsafe {
+                    AudioUnitSetProperty(
+                        unit,
+                        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                        K_AUDIO_UNIT_SCOPE_INPUT,
+                        0,
+                        &fmt as *const _ as *const c_void,
+                        std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                    )
+                },
+                "StreamFormat(speaker)",
+            )?;
+            let out_cb = AURenderCallbackStruct { input_proc: output_render_cb, input_proc_ref_con: state_ptr };
+            check(
+                unsafe {
+                    AudioUnitSetProperty(
+                        unit,
+                        K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                        K_AUDIO_UNIT_SCOPE_INPUT,
+                        0,
+                        &out_cb as *const _ as *const c_void,
+                        std::mem::size_of::<AURenderCallbackStruct>() as u32,
+                    )
+                },
+                "SetRenderCallback",
+            )?;
+
+            check(unsafe { AudioUnitInitialize(unit) }, "AudioUnitInitialize")?;
+            check(unsafe { AudioOutputUnitStart(unit) }, "AudioOutputUnitStart")?;
+            Ok(())
+        })();
+
+        if let Err(e) = setup {
+            unsafe {
+                AudioComponentInstanceDispose(unit);
+            }
+            return Err(e);
+        }
+
+        Ok(Self { unit, queue, _state: state })
+    }
+
+    pub fn queue(&self) -> Arc<PlaybackQueue> {
+        self.queue.clone()
+    }
+}
+
+impl Drop for AudioIo {
+    fn drop(&mut self) {
+        unsafe {
+            AudioOutputUnitStop(self.unit);
+            AudioUnitUninitialize(self.unit);
+            AudioComponentInstanceDispose(self.unit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_cancellation_flushes_and_fades_out() {
+        let q = PlaybackQueue::new();
+        q.push(1, &vec![0.8; 500]);
+        assert_eq!(q.queued_samples(), 500);
+
+        // Stale epoch is ignored
+        q.stop(2);
+        assert_eq!(q.active_epoch(), 2);
+        assert_eq!(q.queued_samples(), 0);
+        q.push(1, &vec![0.9; 200]);
+        assert_eq!(q.queued_samples(), 0);
+
+        // Draining plays the 5 ms fade-out then silence
+        let mut out = vec![0.0; FADE_SAMPLES + 16];
+        q.drain_into(&mut out);
+        assert!(out[0] > 0.7 && out[FADE_SAMPLES - 1] < 0.05);
+        assert!(out[FADE_SAMPLES..].iter().all(|&s| s == 0.0));
+
+        // New epoch plays normally
+        q.push(2, &vec![0.5; 10]);
+        let mut next = vec![0.0; 10];
+        q.drain_into(&mut next);
+        assert!(next.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+}

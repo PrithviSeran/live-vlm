@@ -31,28 +31,8 @@ __global__ void rmsnorm_kernel(
         sum_sq += v * v;
     }
 
-    sum_sq = qwen4::warp_reduce_sum(sum_sq);
-
-    __shared__ float smem[8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int nwarps = blockDim.x >> 5;
-
-    if (lane == 0) {
-        smem[warp] = sum_sq;
-    }
-    __syncthreads();
-
-    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) {
-        total = qwen4::warp_reduce_sum(total);
-    }
-    if (threadIdx.x == 0) {
-        smem[0] = 1.0f / sqrtf(total / static_cast<float>(size) + eps);
-    }
-    __syncthreads();
-
-    const float inv = smem[0];
+    const float total = qwen4::block_reduce_sum(sum_sq);
+    const float inv = 1.0f / sqrtf(total / static_cast<float>(size) + eps);
     for (size_t j = threadIdx.x; j < static_cast<size_t>(size); j += blockDim.x) {
         const float v = qwen4::to_f32(row_x[j]) * inv * group_scale[j];
         row_out[j] = qwen4::from_f32<T>(v);
@@ -73,14 +53,7 @@ int launch_rmsnorm(
     if (rows <= 0 || groups <= 0 || size <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    int threads = 32;
-    if (size >= 256) {
-        threads = 256;
-    } else if (size >= 128) {
-        threads = 128;
-    } else if (size >= 64) {
-        threads = 64;
-    }
+    const int threads = qwen4::pick_threads(size);
     const int blocks = rows * groups;
     rmsnorm_kernel<T><<<blocks, threads, 0, stream>>>(x, scale, out, groups, size, eps);
     return static_cast<int>(cudaGetLastError());

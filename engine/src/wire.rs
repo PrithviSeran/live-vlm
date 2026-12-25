@@ -40,10 +40,15 @@ pub enum ToEngine {
         #[serde(default)]
         moved: Option<Move>,
         squares: Vec<usize>,
+        /// When true, the engine ingests this frame passively into context without triggering an assistant opening.
+        #[serde(default)]
+        passive: bool,
     },
     Performed { id: u32, at: f64 },
     Refused { id: u32, why: String },
     Held { id: u32 },
+    /// Physical user mouse/keyboard input observed on the client (debug trace only; ignored by the model loop).
+    UserInput { at: f64, kind: String },
 }
 
 const MOST: u32 = 64 << 20;
@@ -90,23 +95,35 @@ impl Sender {
     /// Sends what this picture shows that the engine does not have. Returns what that was and its size in bytes, or
     /// nothing if the engine has this picture already. The first picture, or one of a new size, goes whole.
     pub fn frame(&mut self, w: &mut impl Write, at: f64, image: &Image) -> Result<Option<(Update, usize)>> {
+        self.send_frame(w, at, image, false)
+    }
+
+    /// Sends a passive video/gameplay frame that the engine ingests into context without triggering an opening.
+    pub fn passive_frame(&mut self, w: &mut impl Write, at: f64, image: &Image) -> Result<Option<(Update, usize)>> {
+        self.send_frame(w, at, image, true)
+    }
+
+    fn send_frame(&mut self, w: &mut impl Write, at: f64, image: &Image, passive: bool) -> Result<Option<(Update, usize)>> {
         let update = self.has.frame(image);
         if update.is_empty() {
             return Ok(None);
         }
         let pixels = if update.squares.is_empty() { vec![] } else { encode_png(&cut(image, &update.squares, UNIT))? };
-        let message = ToEngine::Frame { at, width: image.width, height: image.height, moved: update.moved.clone(), squares: update.squares.clone() };
+        let message = ToEngine::Frame { at, width: image.width, height: image.height, moved: update.moved.clone(), squares: update.squares.clone(), passive };
         send(w, &message, &pixels)?;
         Ok(Some((update, pixels.len())))
     }
 }
 
-/// What came from the client: something for the scheduler, or sound, which goes to the ears first.
+/// What came from the client: something for the scheduler, a passive video frame, sound for the ears, or a debug takeover marker.
 pub enum Arrived {
     Event(Event),
+    PassiveFrame(Frame),
     Sound(Vec<f32>),
     /// What the client's clock showed when it sent this.
     Clock(f64),
+    /// Physical user mouse/keyboard input detected on the client (for trace debugging).
+    UserInput { at: f64, kind: String },
 }
 
 /// The engine's end: the screen as it is now, kept up to date from what the client sends.
@@ -123,7 +140,7 @@ impl Receiver {
             ToEngine::Clock { at } => return Ok(Arrived::Clock(at)),
             ToEngine::Typed(w) => Event::Typed(w),
             ToEngine::Heard(w) => Event::Heard(w),
-            ToEngine::Frame { at, width, height, moved, squares } => {
+            ToEngine::Frame { at, width, height, moved, squares, passive } => {
                 ensure!(width > 0 && height > 0 && width <= WIDEST && height <= WIDEST && width.is_multiple_of(UNIT) && height.is_multiple_of(UNIT), "a screen of {width} x {height} is not taken");
                 let all = (width / UNIT) * (height / UNIT);
                 if self.screen.as_ref().is_none_or(|s| (s.width, s.height) != (width, height)) {
@@ -133,11 +150,16 @@ impl Receiver {
                 let screen = self.screen.as_mut().expect("just set");
                 let pixels = if squares.is_empty() { Image::new(width, 0, vec![])? } else { decode_png(&picture)? };
                 apply(screen, &Update { moved, squares }, &pixels, UNIT)?;
-                Event::Frame(Frame { at, image: Arc::new(screen.clone()) })
+                let frame = Frame { at, image: Arc::new(screen.clone()) };
+                if passive {
+                    return Ok(Arrived::PassiveFrame(frame));
+                }
+                Event::Frame(frame)
             }
             ToEngine::Performed { id, at } => Event::Performed { id, at },
             ToEngine::Refused { id, why } => Event::Refused { id, why },
             ToEngine::Held { id } => Event::Held { id },
+            ToEngine::UserInput { at, kind } => return Ok(Arrived::UserInput { at, kind }),
         }))
     }
 }
@@ -236,13 +258,36 @@ mod tests {
         let one = cut(&small, &[0], UNIT);
         // A receiver that has no picture yet cannot make one from a part.
         let mut part = vec![];
-        send(&mut part, &ToEngine::Frame { at: 0.0, width: 64, height: 64, moved: None, squares: vec![0] }, &encode_png(&one).unwrap()).unwrap();
+        send(&mut part, &ToEngine::Frame { at: 0.0, width: 64, height: 64, moved: None, squares: vec![0], passive: false }, &encode_png(&one).unwrap()).unwrap();
         assert!(Receiver::default().event(&mut &part[..]).is_err());
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![4] }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![0, 1, 2] }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: Some(Move { x: 0..64, y: 0..64, dx: 0, dy: 1 }), squares: vec![0] }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 96, height: 64, moved: None, squares: vec![0] }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 70, height: 64, moved: None, squares: vec![0] }, &one);
-        bad(ToEngine::Frame { at: 1.0, width: 1 << 40, height: 64, moved: None, squares: vec![] }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![4], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: None, squares: vec![0, 1, 2], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 64, height: 64, moved: Some(Move { x: 0..64, y: 0..64, dx: 0, dy: 1 }), squares: vec![0], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 96, height: 64, moved: None, squares: vec![0], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 70, height: 64, moved: None, squares: vec![0], passive: false }, &one);
+        bad(ToEngine::Frame { at: 1.0, width: 1 << 40, height: 64, moved: None, squares: vec![], passive: false }, &one);
+    }
+
+    #[test]
+    fn passive_frame_roundtrips_distinctly_from_active_frame() {
+        let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
+        let f0 = screen(40, 50, 60);
+        let f1 = screen(70, 50, 60);
+        s.passive_frame(&mut b, 0.5, &f0).unwrap().unwrap();
+        s.frame(&mut b, 1.0, &f1).unwrap().unwrap();
+        let mut from = &b[..];
+        let Arrived::PassiveFrame(got0) = r.arrived(&mut from).unwrap() else { panic!("expected PassiveFrame") };
+        assert!(got0.at == 0.5 && *got0.image == f0);
+        let Arrived::Event(Event::Frame(got1)) = r.arrived(&mut from).unwrap() else { panic!("expected active Frame") };
+        assert!(got1.at == 1.0 && *got1.image == f1);
+    }
+
+    #[test]
+    fn user_input_marker_roundtrips_for_trace_debugging() {
+        let mut b = vec![];
+        send(&mut b, &ToEngine::UserInput { at: 42.5, kind: "mouse".into() }, &[]).unwrap();
+        let Arrived::UserInput { at, kind } = Receiver::default().arrived(&mut &b[..]).unwrap() else { panic!("expected UserInput") };
+        assert_eq!(at, 42.5);
+        assert_eq!(kind, "mouse");
     }
 }

@@ -12,9 +12,9 @@ constexpr int MOE_BK = 256;
 static_assert(MOE_BK <= 256 && (MOE_BK % 8) == 0, "MOE_BK must be <= 256 and a multiple of 8 for warp uint4 loads");
 
 __device__ __forceinline__ bool better_score(float va, int ia, float vb, int ib) {
-    // Sanitize NaN -> -INFINITY and canonicalize -0.0f -> +0.0f to match ops.rs:214 without INT_MAX OOB.
-    const float a = isnan(va) ? -INFINITY : (va + 0.0f);
-    const float b = isnan(vb) ? -INFINITY : (vb + 0.0f);
+    // Sanitize NaN -> -INFINITY to match ops.rs:214 without INT_MAX OOB.
+    const float a = isnan(va) ? -INFINITY : va;
+    const float b = isnan(vb) ? -INFINITY : vb;
     return (a > b) || (a == b && ia < ib);
 }
 
@@ -28,18 +28,6 @@ __device__ __forceinline__ void warp_reduce_argmax(float& val, int& idx) {
             idx = oi;
         }
     }
-}
-
-__device__ __forceinline__ float warp_reduce_max_moe(float val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
-    }
-    return val;
-}
-
-__device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
 }
 
 // ---------------------------------------------------------------- router softmax + deterministic top-k
@@ -63,7 +51,6 @@ __global__ void moe_router_topk_kernel(
 
     __shared__ float smem_v[8];
     __shared__ int smem_i[8];
-    __shared__ float s_scalar;
     __shared__ uint32_t picked_idx[MOE_MAX_TOPK];
     __shared__ float picked_prob[MOE_MAX_TOPK];
 
@@ -75,15 +62,7 @@ __global__ void moe_router_topk_kernel(
         for (int e = tid; e < num_experts; e += blockDim.x) {
             lmax = fmaxf(lmax, qwen4::to_f32(row[e]));
         }
-        lmax = warp_reduce_max_moe(lmax);
-        if (lane == 0) smem_v[warp] = lmax;
-        __syncthreads();
-
-        float bmax = (tid < 8) ? smem_v[tid] : -INFINITY;
-        if (warp == 0) bmax = warp_reduce_max_moe(bmax);
-        if (tid == 0) s_scalar = bmax;
-        __syncthreads();
-        row_max = s_scalar;
+        row_max = qwen4::block_reduce_max(lmax);
 
         float lsum = 0.0f;
         if (isfinite(row_max)) {
@@ -91,15 +70,8 @@ __global__ void moe_router_topk_kernel(
                 lsum += expf(qwen4::to_f32(row[e]) - row_max);
             }
         }
-        lsum = qwen4::warp_reduce_sum(lsum);
-        if (lane == 0) smem_v[warp] = lsum;
-        __syncthreads();
-
-        float bsum = (tid < 8) ? smem_v[tid] : 0.0f;
-        if (warp == 0) bsum = qwen4::warp_reduce_sum(bsum);
-        if (tid == 0) s_scalar = (isfinite(row_max) && bsum > 0.0f) ? (1.0f / bsum) : 0.0f;
-        __syncthreads();
-        inv_sum = s_scalar;
+        const float bsum = qwen4::block_reduce_sum(lsum);
+        inv_sum = (isfinite(row_max) && bsum > 0.0f) ? (1.0f / bsum) : 0.0f;
     }
 
     // Fast path cache when E <= 256 (true for both tiny E=8 and Qwen4 E=256): each thread holds at most 1 expert.
@@ -111,33 +83,23 @@ __global__ void moe_router_topk_kernel(
     }
 
     for (int k = 0; k < top_k; ++k) {
+        auto is_taken = [&](int e) {
+            for (int p = 0; p < k; ++p) {
+                if (picked_idx[p] == static_cast<uint32_t>(e)) return true;
+            }
+            return false;
+        };
         float best_v = -INFINITY;
         int best_i = INT_MAX;
 
         if (single_cached) {
-            if (tid < num_experts) {
-                bool taken = false;
-                for (int p = 0; p < k; ++p) {
-                    if (picked_idx[p] == static_cast<uint32_t>(tid)) {
-                        taken = true;
-                        break;
-                    }
-                }
-                if (!taken) {
-                    best_v = cached_p;
-                    best_i = tid;
-                }
+            if (tid < num_experts && !is_taken(tid)) {
+                best_v = cached_p;
+                best_i = tid;
             }
         } else {
             for (int e = tid; e < num_experts; e += blockDim.x) {
-                bool taken = false;
-                for (int p = 0; p < k; ++p) {
-                    if (picked_idx[p] == static_cast<uint32_t>(e)) {
-                        taken = true;
-                        break;
-                    }
-                }
-                if (!taken) {
+                if (!is_taken(e)) {
                     const float raw = qwen4::to_f32(row[e]);
                     const float prob = is_logits ? (isfinite(row_max) ? (expf(raw - row_max) * inv_sum) : 0.0f) : raw;
                     if (better_score(prob, e, best_v, best_i)) {
@@ -191,24 +153,6 @@ __global__ void moe_router_topk_kernel(
 
 // ---------------------------------------------------------------- decode (T = 1) fused GEMV kernels
 
-__device__ __forceinline__ float dot_bf16_vec8(const uint4* __restrict__ a, const uint4* __restrict__ b, int n8, int lane) {
-    float acc = 0.0f;
-    for (int i = lane; i < n8; i += 32) {
-        const uint4 av = a[i];
-        const uint4 bv = b[i];
-        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
-        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float2 af = __bfloat1622float2(a2[k]);
-            const float2 bf = __bfloat1622float2(b2[k]);
-            acc = fmaf(af.x, bf.x, acc);
-            acc = fmaf(af.y, bf.y, acc);
-        }
-    }
-    return acc;
-}
-
 template <typename T>
 __global__ void moe_decode_gate_up_silu_kernel(
     const T* __restrict__ x,
@@ -248,12 +192,9 @@ __global__ void moe_decode_gate_up_silu_kernel(
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-
+    bool vec = false;
     if constexpr (sizeof(T) == 2) {
-        if ((hidden & 7) == 0 &&
-            (reinterpret_cast<uintptr_t>(sx) & 15u) == 0 &&
-            (reinterpret_cast<uintptr_t>(w_gate) & 15u) == 0 &&
-            (reinterpret_cast<uintptr_t>(w_up) & 15u) == 0) {
+        if ((hidden & 7) == 0 && qwen4::is_aligned16(sx) && qwen4::is_aligned16(w_gate) && qwen4::is_aligned16(w_up)) {
             const int n8 = hidden >> 3;
             const uint4* xv = reinterpret_cast<const uint4*>(sx);
             const uint4* gv = reinterpret_cast<const uint4*>(w_gate);
@@ -276,14 +217,10 @@ __global__ void moe_decode_gate_up_silu_kernel(
                     acc_u = fmaf(xf.y, uf.y, acc_u);
                 }
             }
-        } else {
-            for (int j = lane; j < hidden; j += 32) {
-                const float xv = qwen4::to_f32(sx[j]);
-                acc_g = fmaf(xv, qwen4::to_f32(w_gate[j]), acc_g);
-                acc_u = fmaf(xv, qwen4::to_f32(w_up[j]), acc_u);
-            }
+            vec = true;
         }
-    } else {
+    }
+    if (!vec) {
         for (int j = lane; j < hidden; j += 32) {
             const float xv = qwen4::to_f32(sx[j]);
             acc_g = fmaf(xv, qwen4::to_f32(w_gate[j]), acc_g);
@@ -294,7 +231,7 @@ __global__ void moe_decode_gate_up_silu_kernel(
     acc_g = qwen4::warp_reduce_sum(acc_g);
     acc_u = qwen4::warp_reduce_sum(acc_u);
     if (lane == 0) {
-        inter[static_cast<size_t>(k_slot) * I + static_cast<size_t>(row)] = qwen4::from_f32<T>(silu_f32(acc_g) * acc_u);
+        inter[static_cast<size_t>(k_slot) * I + static_cast<size_t>(row)] = qwen4::from_f32<T>(qwen4::silu_f32(acc_g) * acc_u);
     }
 }
 
@@ -340,17 +277,14 @@ __global__ void moe_decode_down_reduce_kernel(
         const T* iv = s_inter + static_cast<size_t>(k_slot) * I;
 
         float acc = 0.0f;
+        bool vec = false;
         if constexpr (sizeof(T) == 2) {
-            if ((inner & 7) == 0 &&
-                (reinterpret_cast<uintptr_t>(iv) & 15u) == 0 &&
-                (reinterpret_cast<uintptr_t>(w_row) & 15u) == 0) {
-                acc = dot_bf16_vec8(reinterpret_cast<const uint4*>(iv), reinterpret_cast<const uint4*>(w_row), inner >> 3, lane);
-            } else {
-                for (int j = lane; j < inner; j += 32) {
-                    acc = fmaf(qwen4::to_f32(iv[j]), qwen4::to_f32(w_row[j]), acc);
-                }
+            if ((inner & 7) == 0 && qwen4::is_aligned16(iv) && qwen4::is_aligned16(w_row)) {
+                acc = qwen4::dot_bf16_vec8(iv, w_row, inner >> 3, lane, 32);
+                vec = true;
             }
-        } else {
+        }
+        if (!vec) {
             for (int j = lane; j < inner; j += 32) {
                 acc = fmaf(qwen4::to_f32(iv[j]), qwen4::to_f32(w_row[j]), acc);
             }
@@ -481,10 +415,9 @@ __global__ void moe_prefill_gate_up_silu_kernel(
         __syncthreads();
 
         if (row < inner) {
+            bool vec = false;
             if constexpr (sizeof(T) == 2) {
-                if ((k_len & 7) == 0 &&
-                    (reinterpret_cast<uintptr_t>(w_gate + k0) & 15u) == 0 &&
-                    (reinterpret_cast<uintptr_t>(w_up + k0) & 15u) == 0) {
+                if ((k_len & 7) == 0 && qwen4::is_aligned16(w_gate + k0) && qwen4::is_aligned16(w_up + k0)) {
                     const int j8 = lane;
                     if (j8 < (k_len >> 3)) {
                         const uint4 graw = reinterpret_cast<const uint4*>(w_gate + k0)[j8];
@@ -518,18 +451,10 @@ __global__ void moe_prefill_gate_up_silu_kernel(
                             acc_u[m] = au;
                         }
                     }
-                } else {
-                    for (int j = lane; j < k_len; j += 32) {
-                        const float gv = qwen4::to_f32(w_gate[k0 + j]);
-                        const float uv = qwen4::to_f32(w_up[k0 + j]);
-                        for (int m = 0; m < count; ++m) {
-                            const float xv = qwen4::to_f32(sx[m * MOE_BK + j]);
-                            acc_g[m] = fmaf(xv, gv, acc_g[m]);
-                            acc_u[m] = fmaf(xv, uv, acc_u[m]);
-                        }
-                    }
+                    vec = true;
                 }
-            } else {
+            }
+            if (!vec) {
                 for (int j = lane; j < k_len; j += 32) {
                     const float gv = qwen4::to_f32(w_gate[k0 + j]);
                     const float uv = qwen4::to_f32(w_up[k0 + j]);
@@ -549,7 +474,7 @@ __global__ void moe_prefill_gate_up_silu_kernel(
             const float g = qwen4::warp_reduce_sum(acc_g[m]);
             const float u = qwen4::warp_reduce_sum(acc_u[m]);
             if (lane == 0) {
-                inter[static_cast<size_t>(start + m) * I + static_cast<size_t>(row)] = qwen4::from_f32<T>(silu_f32(g) * u);
+                inter[static_cast<size_t>(start + m) * I + static_cast<size_t>(row)] = qwen4::from_f32<T>(qwen4::silu_f32(g) * u);
             }
         }
     }
@@ -602,8 +527,9 @@ __global__ void moe_prefill_down_kernel(
         __syncthreads();
 
         if (row < hidden) {
+            bool vec = false;
             if constexpr (sizeof(T) == 2) {
-                if ((k_len & 7) == 0 && (reinterpret_cast<uintptr_t>(w_row + k0) & 15u) == 0) {
+                if ((k_len & 7) == 0 && qwen4::is_aligned16(w_row + k0)) {
                     const int j8 = lane;
                     if (j8 < (k_len >> 3)) {
                         const uint4 wraw = reinterpret_cast<const uint4*>(w_row + k0)[j8];
@@ -628,15 +554,10 @@ __global__ void moe_prefill_down_kernel(
                             acc[m] = a;
                         }
                     }
-                } else {
-                    for (int j = lane; j < k_len; j += 32) {
-                        const float wv = qwen4::to_f32(w_row[k0 + j]);
-                        for (int m = 0; m < count; ++m) {
-                            acc[m] = fmaf(qwen4::to_f32(s_inter[m * MOE_BK + j]), wv, acc[m]);
-                        }
-                    }
+                    vec = true;
                 }
-            } else {
+            }
+            if (!vec) {
                 for (int j = lane; j < k_len; j += 32) {
                     const float wv = qwen4::to_f32(w_row[k0 + j]);
                     for (int m = 0; m < count; ++m) {
@@ -708,8 +629,7 @@ int launch_moe_decode(
     moe_router_topk_kernel<RouterT><<<1, 256, 0, stream>>>(
         router_in, top_idx, top_w, fuse_shared ? shared_w : nullptr, num_experts, top_k, stride_in, is_logits
     );
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const int active = fuse_shared ? (top_k + 1) : top_k;
     const dim3 gu_grid((inner + 3) / 4, active);
@@ -717,8 +637,7 @@ int launch_moe_decode(
     moe_decode_gate_up_silu_kernel<T><<<gu_grid, 128, gu_smem, stream>>>(
         x, gate_up, fuse_shared ? shared_gate_up : nullptr, top_idx, inter, hidden, inner, top_k
     );
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const int dn_grid = (hidden + 3) / 4;
     const size_t dn_smem = static_cast<size_t>(active) * static_cast<size_t>(inner) * sizeof(T);
@@ -760,43 +679,37 @@ int launch_moe_prefill(
     moe_router_topk_kernel<float><<<tokens, 256, 0, stream>>>(
         probs, top_idx, top_w, nullptr, num_experts, top_k, num_experts, 0
     );
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
-    err = cudaMemsetAsync(counts, 0, static_cast<size_t>(num_experts) * sizeof(int), stream);
+    const cudaError_t err = cudaMemsetAsync(counts, 0, static_cast<size_t>(num_experts) * sizeof(int), stream);
     if (err != cudaSuccess) return static_cast<int>(err);
 
     const int total_assigns = tokens * top_k;
     const int assign_blocks = (total_assigns + 255) / 256;
     moe_prefill_histogram_kernel<<<assign_blocks, 256, 0, stream>>>(top_idx, counts, total_assigns);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     moe_prefill_build_tiles_kernel<<<1, 1, 0, stream>>>(
         counts, cursors, tile_expert, tile_start, tile_count, d_num_tiles, num_experts
     );
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     moe_prefill_scatter_kernel<<<assign_blocks, 256, 0, stream>>>(
         top_idx, cursors, sorted_tokens, token_slot, total_assigns, top_k
     );
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const dim3 gu_grid(max_tiles, (inner + 3) / 4);
     moe_prefill_gate_up_silu_kernel<T><<<gu_grid, 128, 0, stream>>>(
         x, gate_up, tile_expert, tile_start, tile_count, d_num_tiles, sorted_tokens, inter, hidden, inner
     );
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const dim3 dn_grid(max_tiles, (hidden + 3) / 4);
     moe_prefill_down_kernel<T><<<dn_grid, 128, 0, stream>>>(
         inter, down, tile_expert, tile_start, tile_count, d_num_tiles, down_out, hidden, inner
     );
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const dim3 red_grid(tokens, (hidden + 255) / 256);
     moe_prefill_reduce_kernel<T><<<red_grid, 256, 0, stream>>>(

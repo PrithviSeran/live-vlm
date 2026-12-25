@@ -72,17 +72,29 @@ impl RmsNorm {
 
     /// Reference Candle implementation kept for CPU/Metal and CUDA parity tests.
     pub fn forward_candle(&self, x: &Tensor) -> Result<Tensor> {
-        let dtype = x.dtype();
-        let wide = x.to_dtype(DType::F32)?;
-        let y = if self.groups == 1 {
-            rms(&wide, self.eps)?
-        } else {
-            let full = wide.dims().to_vec();
-            let size = full[full.len() - 1] / self.groups;
-            rms(&wide.reshape(((), self.groups, size))?, self.eps)?.reshape(full)?
-        };
-        Ok(y.broadcast_mul(&self.scale)?.to_dtype(dtype)?)
+        rmsnorm_candle(x, &self.scale, self.groups, self.eps)
     }
+}
+
+/// Reference grouped RMSNorm in Candle (computed in FP32, cast back to `x.dtype()`).
+pub fn rmsnorm_candle(x: &Tensor, scale: &Tensor, groups: usize, eps: f64) -> Result<Tensor> {
+    let dtype = x.dtype();
+    let wide = x.to_dtype(DType::F32)?;
+    let y = if groups == 1 {
+        rms(&wide, eps)?
+    } else {
+        let full = wide.dims().to_vec();
+        let size = full[full.len() - 1] / groups;
+        rms(&wide.reshape(((), groups, size))?, eps)?.reshape(full)?
+    };
+    Ok(y.broadcast_mul(scale)?.to_dtype(dtype)?)
+}
+
+/// Reference LayerNorm in Candle (computed in FP32, cast back to `x.dtype()`).
+pub fn layernorm_candle(x: &Tensor, scale: &Tensor, shift: &Tensor, eps: f64) -> Result<Tensor> {
+    let wide = x.to_dtype(DType::F32)?;
+    let wide = wide.broadcast_sub(&wide.mean_keepdim(D::Minus1)?)?;
+    Ok(rms(&wide, eps)?.broadcast_mul(scale)?.broadcast_add(shift)?.to_dtype(x.dtype())?)
 }
 
 pub fn rms(x: &Tensor, eps: f64) -> Result<Tensor> {

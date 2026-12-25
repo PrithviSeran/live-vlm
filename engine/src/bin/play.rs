@@ -19,11 +19,10 @@
 //! cases, so with it this tries everything round the model and nothing is left to chance.
 
 use anyhow::{Context, Result, bail, ensure};
-use engine::behave::{self, Case, brief};
+use engine::behave::{self, CaseTrace, Grade, LoadedCase, StepTrace, brief, save_trace};
 use engine::hear::{CHUNK, RATE, to_bytes, wav};
 use engine::meter::spread;
 use engine::stream::Out;
-use engine::vision::Image;
 use engine::wire::{Sender, ToEngine, receive, send};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -36,26 +35,33 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Serialize)]
 struct Told {
     case: String,
+    axis: String,
     step: usize,
     expect: String,
     kind: &'static str,
     right: bool,
+    grade: Grade,
     /// What the model said and did, in the form it writes it.
     answer: String,
+    /// Full thinking text captured for trace analysis.
+    thought_text: String,
+    /// Actions cancelled by the engine (e.g. target moved or repeat guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cancelled: Vec<String>,
     /// The words the engine's ears made out of what was said.
     heard: String,
     /// Seconds from when the user had finished to the model's first word or action, and to the end of its turn. Not
     /// known if it wrote nothing, or never came to an end in time.
     first: Option<f64>,
     over: Option<f64>,
-    /// Seconds of its thinking shown before its first word or action, as the count of pieces sent.
+    /// Pieces of thinking shown before its first word or action.
     thought: usize,
 }
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut cases, mut only, mut sound, mut limit, mut port, mut out, mut strict) = (PathBuf::from("assets/cases"), None, true, 60.0, 7878, None, false);
-    let mut wait = 0.0;
+    let (mut wait, mut max_width, mut trace_dir) = (0.0, 0usize, None);
     while let Some(a) = args.next() {
         if a == "--strict" {
             strict = true;
@@ -69,18 +75,25 @@ fn main() -> Result<()> {
             "--limit" => limit = value.parse()?,
             "--wait" => wait = value.parse()?,
             "--port" => port = value.parse()?,
+            "--max-width" => max_width = value.parse()?,
+            "--trace-dir" => trace_dir = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
             _ => bail!("unknown option {a}"),
         }
     }
     let mut all = vec![];
     println!("{:<22} {:>4}  {:<24} {:<5} {:>9} {:>9}  what it said and did", "case", "step", "right", "", "first", "turn over");
-    for (case, screens) in behave::load(&cases)?.into_iter().filter(|(c, _)| only.as_ref().is_none_or(|o| c.name == *o)) {
-        let told = play(&case, &screens, &cases, sound, limit, wait, port).with_context(|| format!("playing {}", case.name))?;
+    for raw in behave::load_suite(&cases)?.into_iter().filter(|c| only.as_ref().is_none_or(|o| c.case.name == *o)) {
+        let loaded = behave::scale_case(&raw, max_width)?;
+        let (told, trace) = play(&loaded, &cases, sound, limit, wait, port, max_width).with_context(|| format!("playing {}", loaded.case.name))?;
+        if let Some(dir) = &trace_dir {
+            save_trace(&dir.join(format!("{}.json", loaded.case.name)), &trace)?;
+        }
         for t in &told {
             let ms = |s: Option<f64>| s.map_or("-".into(), |s| format!("{:.0} ms", s * 1000.0));
             let heard = if t.heard.is_empty() { String::new() } else { format!("  [heard: {}]", t.heard.trim()) };
-            println!("{:<22} {:>4}  {:<24} {:<5} {:>9} {:>9}  {}{heard}", t.case, t.step, short(&t.expect, 24), if t.right { "right" } else { "WRONG" }, ms(t.first), ms(t.over), short(&brief(&t.answer), 70));
+            let tag = t.grade.failure_tag.as_deref().map(|f| format!(" [{f}]")).unwrap_or_default();
+            println!("{:<22} {:>4}  {:<24} {:<5} {:>9} {:>9}  {}{tag}{heard}", t.case, t.step, short(&t.expect, 24), if t.right { "right" } else { "WRONG" }, ms(t.first), ms(t.over), short(&brief(&t.answer), 70));
         }
         all.extend(told);
         if let Some(file) = &out {
@@ -100,8 +113,11 @@ fn summary(all: &[Told]) -> String {
     let right = all.iter().filter(|t| t.right).count();
     let mut out = format!("\n{} moments, {right} right ({:.0}%)\n", all.len(), 100.0 * right as f64 / all.len().max(1) as f64);
     out += &format!("{:<24} {:>7} {:>7}\n", "by what was right", "moments", "right");
-    for kind in ["click or scroll", "type or key", "speak to the user", "keep quiet", "no action"] {
+    for kind in ["click or scroll", "type or key", "speak to the user", "confirm before acting", "any of", "keep quiet", "no action"] {
         let of: Vec<&Told> = all.iter().filter(|t| t.kind == kind).collect();
+        if of.is_empty() && matches!(kind, "confirm before acting" | "any of") {
+            continue;
+        }
         out += &format!("{:<24} {:>7} {:>7}\n", kind, of.len(), of.iter().filter(|t| t.right).count());
     }
     let times = |f: fn(&Told) -> Option<f64>, pick: fn(&&Told) -> bool| all.iter().filter(pick).filter_map(f).collect::<Vec<f64>>();
@@ -133,7 +149,8 @@ impl Line {
     }
 }
 
-fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: f64, wait: f64, port: u16) -> Result<Vec<Told>> {
+fn play(loaded: &LoadedCase, folder: &Path, sound: bool, limit: f64, wait: f64, port: u16, max_width: usize) -> Result<(Vec<Told>, CaseTrace)> {
+    let (case, screens) = (&loaded.case, &loaded.screens);
     let began = Instant::now();
     let stream = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
@@ -179,11 +196,36 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
     }
     let line = Line { to, from, start, playing };
     let (width, height) = (screens[0].width, screens[0].height);
-    let (mut sender, mut shown, mut told) = (Sender::default(), usize::MAX, vec![]);
+    let (active_width, active_height) = loaded.active_size;
+    let (mut sender, mut shown, mut told, mut trace_steps) = (Sender::default(), usize::MAX, vec![], vec![]);
+    let mut deferred_refusals: Vec<(u32, String)> = vec![];
     for (n, step) in case.steps.iter().enumerate() {
-        // The screen as it is at this moment, if it is not what the engine already has.
         let mut frame = vec![];
-        if n == 0 || screens[n] != screens[shown] {
+        // Deliver any action refusals from step `n - 1` right before step `n`'s inputs (never mid-turn during step `n - 1`).
+        let refusals = std::mem::take(&mut deferred_refusals);
+        let had_pre = loaded.pre_frames.get(n).is_some_and(|v| !v.is_empty());
+        if had_pre {
+            // Coalesce refusals + the first passive frame into one TCP write so `<|im_start|>tool` precedes the passive
+            // frame and never triggers a premature opening before `pre_frames[0]` is ingested.
+            let mut first_buf = vec![];
+            for (id, why) in refusals {
+                send(&mut first_buf, &ToEngine::Refused { id, why }, &[])?;
+            }
+            for (i, pf) in loaded.pre_frames[n].iter().enumerate() {
+                let mut buf = if i == 0 { std::mem::take(&mut first_buf) } else { vec![] };
+                sender.passive_frame(&mut buf, line.now(), pf)?;
+                if !buf.is_empty() {
+                    line.send(&buf)?;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            for (id, why) in refusals {
+                send(&mut frame, &ToEngine::Refused { id, why }, &[])?;
+            }
+        }
+        // The screen as it is at this moment, if it is not what the engine already has.
+        if n == 0 || had_pre || screens[n] != screens[shown] {
             sender.frame(&mut frame, line.now(), &screens[n])?;
             shown = n;
         }
@@ -198,7 +240,13 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
                 asked = line.now() + samples.len() as f64 / RATE as f64;
                 playing.lock().unwrap().extend(samples);
                 // The very first picture is what the session starts with.
-                if n == 0 { line.send(&frame)? } else { pending = Some(frame) }
+                if n == 0 {
+                    if !frame.is_empty() {
+                        line.send(&frame)?;
+                    }
+                } else if !frame.is_empty() {
+                    pending = Some(frame);
+                }
             }
             (Some(phrase), None) => {
                 send(&mut frame, &ToEngine::Heard(phrase.clone()), &[])?;
@@ -208,11 +256,14 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
                 if let Some(words) = typed {
                     send(&mut frame, &ToEngine::Typed(words.clone()), &[])?;
                 }
-                line.send(&frame)?;
+                if !frame.is_empty() {
+                    line.send(&frame)?;
+                }
             }
         }
         let spoken = step.heard.is_some() && line.playing.is_some();
-        let (mut answer, mut heard, mut paused, mut first, mut over, mut thought) = (String::new(), String::new(), false, None, None::<(f64, f64)>, 0);
+        let (mut answer, mut thought_text, mut heard, mut cancelled) = (String::new(), String::new(), String::new(), vec![]);
+        let (mut paused, mut first, mut over, mut thought) = (false, None, None::<(f64, f64)>, 0);
         // The ears sometimes take the speaker to be finished one word early, and the last word comes just after. So
         // an answer to what was said only counts as the answer once no further word has followed it for a moment.
         let straggler = if spoken { 0.6 } else { 0.0 };
@@ -230,11 +281,19 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
                 Out::Act { id, action } => {
                     answer += &action.written();
                     first.get_or_insert(at - asked);
-                    let mut reply = vec![];
-                    send(&mut reply, &ToEngine::Performed { id, at: line.now() }, &[])?;
-                    line.send(&reply)?;
+                    if let Some(why) = &step.refuse_action {
+                        // Defer sending Refused until step `n + 1` so it never triggers an early opening during step `n`.
+                        deferred_refusals.push((id, why.clone()));
+                    } else {
+                        let mut reply = vec![];
+                        send(&mut reply, &ToEngine::Performed { id, at: line.now() }, &[])?;
+                        line.send(&reply)?;
+                    }
                 }
-                Out::Think(_) => thought += first.is_none() as usize,
+                Out::Think(piece) => {
+                    thought_text += &piece;
+                    thought += first.is_none() as usize;
+                }
                 Out::Word(word) => {
                     heard += &format!("{word} ");
                     (paused, over) = (false, None);
@@ -246,17 +305,50 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
                 // Its answer to this moment is the turn that ends once all of the moment has reached it. For words
                 // that were said, that is once the ears have made them out and noticed the pause after them.
                 Out::End | Out::Quiet if !spoken || (!heard.is_empty() && paused) => over = Some((at - asked, at)),
-                Out::End | Out::Quiet | Out::Cancelled(_) | Out::Hello => {}
+                Out::Cancelled(why) => cancelled.push(why),
+                Out::End | Out::Quiet | Out::Hello | Out::Sound { .. } | Out::StopSound { .. } => {}
             }
         }
         let over = over.map(|o| o.0);
+        let mut grade = step.expect.grade_in(&answer, width, height, &[]);
+        if over.is_none() {
+            grade.right = false;
+            grade.failure_tag = Some("timeout".into());
+        }
+        let right = grade.right;
+        trace_steps.push(StepTrace {
+            step: n,
+            screen: step.screen.clone(),
+            pre_frames: step.pre_frames.clone(),
+            typed: typed.cloned(),
+            heard: if heard.is_empty() { step.heard.clone() } else { Some(heard.trim().to_string()) },
+            expect: step.expect.line(width, height),
+            kind: step.expect.kind().into(),
+            grade: grade.clone(),
+            brief: brief(&answer),
+            raw_answer: answer.clone(),
+            thought: thought_text.clone(),
+            thought_tokens: thought,
+            wrote: answer.split_whitespace().count(),
+            squares: 0,
+            regions: vec![],
+            quiet_chance: None,
+            encode_s: 0.0,
+            read_s: 0.0,
+            think_s: 0.0,
+            write_s: over.unwrap_or(limit).max(0.0),
+        });
         told.push(Told {
             case: case.name.clone(),
+            axis: case.axis.clone(),
             step: n,
             expect: step.expect.line(width, height),
             kind: step.expect.kind(),
-            right: over.is_some() && step.expect.met(&answer, width, height),
+            right,
+            grade,
             answer,
+            thought_text,
+            cancelled,
             heard,
             first,
             over,
@@ -264,5 +356,19 @@ fn play(case: &Case, screens: &[Arc<Image>], folder: &Path, sound: bool, limit: 
         });
     }
     line.to.lock().unwrap().shutdown(Shutdown::Both)?;
-    Ok(told)
+    let trace = CaseTrace {
+        case: case.name.clone(),
+        axis: case.axis.clone(),
+        tags: case.tags.clone(),
+        task: case.task.clone(),
+        model_tag: "play-tcp".into(),
+        width,
+        height,
+        active_width,
+        active_height,
+        max_width,
+        stopped: None,
+        steps: trace_steps,
+    };
+    Ok((told, trace))
 }

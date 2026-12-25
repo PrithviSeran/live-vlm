@@ -39,18 +39,8 @@ pub trait Ops: Send + Sync {
     /// Sends each token of `x` (`[tokens, hidden]`) to its `top_k` experts. `probs` is `[tokens, experts]`.
     fn experts(&self, x: &Tensor, probs: &Tensor, experts: &Experts, top_k: usize) -> Result<Tensor>;
 
-    /// Whether `Moe::forward` may fuse router softmax + routed + shared experts into a single CUDA decode path.
-    fn use_fused_moe(&self) -> bool {
-        false
-    }
-
-    /// Whether `Recurrent::forward` may use fused CUDA Gated DeltaNet kernels (conv1d + delta rule + gated RMSNorm).
-    fn use_fused_gdn(&self) -> bool {
-        false
-    }
-
-    /// Whether `Model` / `Attention` may use `CudaState` static KV slabs + fused CUDA Sparse Attention kernels.
-    fn use_fused_attn(&self) -> bool {
+    /// Whether CUDA fused kernels and static `CudaState` slabs may be used by `Model`/`Recurrent`/`Attention`/`Moe`.
+    fn use_fused_cuda(&self) -> bool {
         false
     }
 }
@@ -58,7 +48,7 @@ pub trait Ops: Send + Sync {
 /// Phase 1: plain Candle. Correct and portable, not fast.
 pub struct CandleOps;
 
-/// Phase 2: custom CUDA kernels for heavy ops (falling back to `CandleOps` for stages not yet ported).
+/// Phase 2: custom CUDA kernels for heavy ops (with `CandleOps` fallback outside kernel constraints).
 #[cfg(feature = "cuda")]
 pub struct CudaOps;
 
@@ -98,15 +88,7 @@ impl Ops for CudaOps {
         CandleOps.experts(x, probs, experts, top_k)
     }
 
-    fn use_fused_moe(&self) -> bool {
-        true
-    }
-
-    fn use_fused_gdn(&self) -> bool {
-        true
-    }
-
-    fn use_fused_attn(&self) -> bool {
+    fn use_fused_cuda(&self) -> bool {
         true
     }
 }

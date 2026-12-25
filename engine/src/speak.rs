@@ -1,0 +1,265 @@
+//! Streaming text-to-speech (`Voice` trait + dedicated background worker with epoch barge-in).
+//!
+//! Mirrors `hear.rs`: the speech model lives on its own thread so Qwen4 never blocks waiting for
+//! audio synthesis, and user barge-in cancels in-flight audio via a shared `AtomicU64` epoch before
+//! the next 80 ms frame even starts.
+
+use crate::hear::to_bytes;
+use crate::stream::Out;
+use crate::tts::{Qwen3Tts, Sampling};
+use crate::weights::place;
+use crate::wire::send;
+use anyhow::{Context, Result};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+
+/// Samples per second, one channel — matches `hear::RATE` (24 kHz).
+pub const RATE: usize = 24_000;
+/// Samples per 12.5 Hz codec frame (80 ms) — matches `hear::CHUNK`.
+pub const CHUNK: usize = 1_920;
+
+/// Backend-agnostic streaming TTS seam (implemented by `Qwen3Tts` on Candle; ready for `MlxVoice`).
+pub trait Voice: Send {
+    /// Starts a new assistant utterance.
+    fn begin(&mut self, speaker: &str, instruct: Option<&str>) -> Result<()>;
+
+    /// Feeds newly streamed text from Qwen4 and returns 0..N ready 80 ms PCM frames (`[-1, 1]`).
+    fn push_text(&mut self, text: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>>;
+
+    /// Flushes remaining buffered text and decodes audio until codec EOS.
+    fn finish(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>>;
+
+    /// Immediately aborts synthesis and resets streaming state on barge-in.
+    fn reset(&mut self) -> Result<()>;
+}
+
+/// Configuration for the engine's `Voice` worker thread.
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    pub speaker: String,
+    pub language: String,
+    pub instruct: Option<String>,
+    pub min_words: usize,
+    pub greedy: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            speaker: "aiden".to_string(),
+            language: "english".to_string(),
+            instruct: None,
+            min_words: 3,
+            greedy: false,
+        }
+    }
+}
+
+/// Commands delivered from the engine loop (or `listen()` on barge-in) to the `Voice` thread.
+pub enum VoiceCmd {
+    /// Bind a newly connected client and its shared epoch counter.
+    Client {
+        back: Arc<Mutex<TcpStream>>,
+        epoch: Arc<AtomicU64>,
+        start: Instant,
+    },
+    /// Streamed spoken text piece (`Out::Say`) tagged with the active utterance epoch.
+    Text { epoch: u64, text: String },
+    /// Assistant finished its spoken turn (`Out::End`).
+    Flush { epoch: u64 },
+    /// User interrupted; drop any work for epochs `< new_epoch`.
+    Cancel { new_epoch: u64 },
+}
+
+/// Handle returned by [`spawn_voice`] for the engine binary.
+#[derive(Clone)]
+pub struct VoiceHandle {
+    pub tx: mpsc::Sender<VoiceCmd>,
+}
+
+/// Loads `Qwen3-TTS-12Hz` on a dedicated worker thread and returns a handle for sending commands.
+pub fn spawn_voice(
+    folder: &Path,
+    device: &str,
+    dtype: &str,
+    cfg: VoiceConfig,
+) -> Result<VoiceHandle> {
+    let (tx, rx) = mpsc::channel::<VoiceCmd>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let folder = folder.to_path_buf();
+    let device = device.to_string();
+    let dtype = dtype.to_string();
+
+    std::thread::spawn(move || {
+        let load_start = Instant::now();
+        let voice = (|| -> Result<Box<dyn Voice>> {
+            let (dev, dt) = place(&device, &dtype)?;
+            let mut tts = Qwen3Tts::load(&folder, &dev, dt)?
+                .with_language(cfg.language.clone())
+                .with_min_words(cfg.min_words);
+            if cfg.greedy {
+                tts = tts.with_sampling(Sampling::greedy());
+            }
+            Ok(Box::new(tts))
+        })();
+        let mut voice = match voice {
+            Ok(v) => {
+                println!(
+                    "voice from {} loaded in {:.1} s ({dtype} on {device}, speaker={})",
+                    folder.display(),
+                    load_start.elapsed().as_secs_f64(),
+                    cfg.speaker
+                );
+                let _ = ready_tx.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        run_worker(voice.as_mut(), &cfg, rx);
+    });
+
+    ready_rx.recv().context("the voice thread stopped while loading")??;
+    Ok(VoiceHandle { tx })
+}
+
+/// Runs the `Voice` worker loop (factored out so unit tests can drive it with a mock `Voice`).
+pub fn run_worker(voice: &mut dyn Voice, cfg: &VoiceConfig, rx: mpsc::Receiver<VoiceCmd>) {
+    let mut client: Option<(Arc<Mutex<TcpStream>>, Arc<AtomicU64>, Instant)> = None;
+    let mut current_epoch: Option<u64> = None;
+    let mut utt_start: Option<Instant> = None;
+    let mut first_sent = false;
+    let mut synth_s = 0.0f64;
+    let mut samples_sent = 0usize;
+
+    let emit_chunks = |chunks: Vec<Vec<f32>>,
+                       epoch: u64,
+                       back: &Arc<Mutex<TcpStream>>,
+                       shared_epoch: &Arc<AtomicU64>,
+                       utt_start: &Option<Instant>,
+                       first_sent: &mut bool,
+                       samples_sent: &mut usize| {
+        for pcm in chunks {
+            if shared_epoch.load(Ordering::Acquire) != epoch {
+                break;
+            }
+            if !*first_sent {
+                *first_sent = true;
+                if let Some(t0) = utt_start {
+                    println!(" [tts ttfa {:.0} ms]", t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            *samples_sent += pcm.len();
+            let bytes = to_bytes(&pcm);
+            if send(&mut *back.lock().unwrap(), &Out::Sound { epoch }, &bytes).is_err() {
+                break;
+            }
+        }
+    };
+
+    for cmd in rx {
+        match cmd {
+            VoiceCmd::Client { back, epoch, start } => {
+                let _ = voice.reset();
+                client = Some((back, epoch, start));
+                current_epoch = None;
+                utt_start = None;
+                first_sent = false;
+                synth_s = 0.0;
+                samples_sent = 0;
+            }
+            VoiceCmd::Cancel { new_epoch } => {
+                if current_epoch.is_some_and(|e| e < new_epoch) {
+                    let _ = voice.reset();
+                    current_epoch = None;
+                    utt_start = None;
+                    first_sent = false;
+                }
+            }
+            VoiceCmd::Text { epoch, text } => {
+                let Some((back, shared_epoch, _)) = &client else { continue };
+                if shared_epoch.load(Ordering::Acquire) != epoch {
+                    continue;
+                }
+                if current_epoch != Some(epoch) {
+                    if let Err(e) = voice.begin(&cfg.speaker, cfg.instruct.as_deref()) {
+                        println!("voice begin failed: {e:#}");
+                        continue;
+                    }
+                    current_epoch = Some(epoch);
+                    utt_start = Some(Instant::now());
+                    first_sent = false;
+                    synth_s = 0.0;
+                    samples_sent = 0;
+                }
+                let before = Instant::now();
+                let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
+                match voice.push_text(&text, &cancelled) {
+                    Ok(chunks) => {
+                        synth_s += before.elapsed().as_secs_f64();
+                        emit_chunks(chunks, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent);
+                    }
+                    Err(e) => {
+                        println!("voice push_text failed: {e:#}");
+                        let _ = voice.reset();
+                        current_epoch = None;
+                    }
+                }
+                if shared_epoch.load(Ordering::Acquire) != epoch {
+                    let _ = voice.reset();
+                    current_epoch = None;
+                }
+            }
+            VoiceCmd::Flush { epoch } => {
+                let Some((back, shared_epoch, _)) = &client else { continue };
+                if current_epoch != Some(epoch) || shared_epoch.load(Ordering::Acquire) != epoch {
+                    continue;
+                }
+                let before = Instant::now();
+                let cancelled = || shared_epoch.load(Ordering::Acquire) != epoch;
+                match voice.finish(&cancelled) {
+                    Ok(chunks) => {
+                        synth_s += before.elapsed().as_secs_f64();
+                        emit_chunks(chunks, epoch, back, shared_epoch, &utt_start, &mut first_sent, &mut samples_sent);
+                        if samples_sent > 0 {
+                            let audio_s = samples_sent as f64 / RATE as f64;
+                            println!(" [tts {:.2}s audio, rtf {:.2}]", audio_s, synth_s / audio_s.max(1e-6));
+                        }
+                    }
+                    Err(e) => println!("voice finish failed: {e:#}"),
+                }
+                current_epoch = None;
+                utt_start = None;
+                first_sent = false;
+            }
+        }
+    }
+}
+
+/// Encodes mono f32 samples (`[-1, 1]`) as a 24 kHz 16-bit LE PCM WAV file (symmetric with `hear::wav`).
+pub fn write_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let pcm = to_bytes(samples);
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm);
+    out
+}

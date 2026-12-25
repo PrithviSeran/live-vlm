@@ -351,28 +351,8 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
     }
 
     // 4. As the loop writes: through a session, with a mark before every token.
-    let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
-    session.add_text(&text)?;
-    // Warm up MTP/CUDA graphs before starting the decode clock (first capture is a one-time ~40ms setup).
-    if l.model.has_mtp() && l.model.mtp_k() > 0 {
-        session.set_base()?;
-        for _ in 0..8 {
-            session.write(Pick::Best)?;
-        }
-        session.restart()?;
-    }
-    // Sync before starting the decode clock so async GPU prefill work isn't billed to decode tokens.
-    l.device.synchronize()?;
-    let (c0, d0, a0) = session.mtp_stats();
-    let start = Instant::now();
-    for _ in 0..tokens {
-        session.snapshot();
-        session.write(Pick::Best)?;
-    }
-    session.logits()?;
-    let looped = start.elapsed().as_secs_f64();
-    let (c1, d1, a1) = session.mtp_stats();
-    let (cycles, drafted, accepted) = (c1 - c0, d1 - d0, a1 - a0);
+    let run = run_session_decode(l, &text, tokens, true, true)?;
+    let (looped, (cycles, drafted, accepted)) = (run.took, run.mtp);
     println!("\nwriting as the loop does, through a session with a mark before each token: {:.1} ms a token, {:.1} tokens a second", ms(looped), tokens as f64 / looped);
     if cycles > 0 {
         println!(
@@ -395,30 +375,12 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
             .concat(),
             &l.config,
         );
-        let mut tsess = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
-        tsess.add_text(&tool_prompt)?;
-        // Warm up graph bound to tsess's CudaState
-        tsess.set_base()?;
-        for _ in 0..8 {
-            tsess.write(Pick::Best)?;
-        }
-        tsess.restart()?;
-        l.device.synchronize()?;
-        let (c0, d0, a0) = tsess.mtp_stats();
-        let start = Instant::now();
-        let mut out_ids = Vec::with_capacity(tokens);
-        for _ in 0..tokens {
-            tsess.snapshot();
-            out_ids.push(tsess.write(Pick::Best)?);
-        }
-        l.device.synchronize()?;
-        let took = start.elapsed().as_secs_f64();
-        let (c1, d1, a1) = tsess.mtp_stats();
-        let (dc, dd, da) = (c1 - c0, d1 - d0, a1 - a0);
+        let run = run_session_decode(l, &tool_prompt, tokens, true, false)?;
+        let (dc, dd, da) = run.mtp;
         println!(
             "writing XML tool call through a session (with per-token mark): {:.1} ms a token, {:.1} tokens a second",
-            took * 1000.0 / tokens as f64,
-            tokens as f64 / took
+            run.took * 1000.0 / tokens as f64,
+            tokens as f64 / run.took
         );
         if dc > 0 {
             println!(
@@ -428,10 +390,53 @@ fn speed(l: &Loaded, tokens: usize) -> Result<()> {
                 (da + dc) as f64 / dc as f64
             );
         }
-        println!("  sample: {:?}", l.tok.decode(&out_ids));
+        println!("  sample: {:?}", l.tok.decode(&run.tokens));
     }
     println!("the context was {} tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.", at);
     Ok(())
+}
+
+struct SessionDecodeRun {
+    tokens: Vec<u32>,
+    took: f64,
+    mtp: (usize, usize, usize),
+}
+
+/// Runs steady-state greedy decode through a `Session` (warming up MTP/CUDA graphs when enabled).
+fn run_session_decode(
+    l: &Loaded,
+    prompt_ids: &[u32],
+    tokens: usize,
+    snapshot_each: bool,
+    finish_logits: bool,
+) -> Result<SessionDecodeRun> {
+    let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
+    session.add_text(prompt_ids)?;
+    if l.model.has_mtp() && l.model.mtp_k() > 0 {
+        session.set_base()?;
+        for _ in 0..8 {
+            session.write(Pick::Best)?;
+        }
+        session.restart()?;
+    }
+    l.device.synchronize()?;
+    let (c0, d0, a0) = session.mtp_stats();
+    let start = Instant::now();
+    let mut out = Vec::with_capacity(tokens);
+    for _ in 0..tokens {
+        if snapshot_each {
+            session.snapshot();
+        }
+        out.push(session.write(Pick::Best)?);
+    }
+    if finish_logits {
+        session.logits()?;
+    } else {
+        l.device.synchronize()?;
+    }
+    let took = start.elapsed().as_secs_f64();
+    let (c1, d1, a1) = session.mtp_stats();
+    Ok(SessionDecodeRun { tokens: out, took, mtp: (c1 - c0, d1 - d0, a1 - a0) })
 }
 
 // ---------------------------------------------------------------- match
@@ -543,35 +548,18 @@ fn matches(l: &Loaded, inputs: &Path, gold: &Path) -> Result<()> {
 
     // 2B. Writing through Session with native MTP speculative decoding (if present in checkpoint).
     if l.model.has_mtp() && l.model.mtp_k() > 0 {
-        let mut msess = Session::new(l.model.clone(), Some(l.vision.clone()), l.config.image_token_id, 1)?;
-        msess.add_text(&text)?;
-        // Warm up MTP graphs once, then restart to exact post-prompt state so timing measures steady-state decode.
-        msess.set_base()?;
-        for _ in 0..8 {
-            msess.write(Pick::Best)?;
-        }
-        msess.restart()?;
-        l.device.synchronize()?;
-        let (c0, d0, a0) = msess.mtp_stats();
-        let start = Instant::now();
-        let mut mgot = Vec::with_capacity(wrote.len());
-        for _ in 0..wrote.len() {
-            mgot.push(msess.write(Pick::Best)?);
-        }
-        l.device.synchronize()?;
-        let mtook = start.elapsed().as_secs_f64();
-        let (c1, d1, a1) = msess.mtp_stats();
-        let (dc, dd, da) = (c1 - c0, d1 - d0, a1 - a0);
-        let msame = mgot.iter().zip(&wrote).take_while(|(a, b)| a == b).count();
+        let run = run_session_decode(l, &text, wrote.len(), false, false)?;
+        let (dc, dd, da) = run.mtp;
+        let msame = run.tokens.iter().zip(&wrote).take_while(|(a, b)| a == b).count();
         let mnote = if msame == wrote.len() { String::new() } else { format!(" (at first diff official led by {:.3})", lead[msame]) };
         println!("{:<44} the first {msame} of {} are the same{mnote}", "writing (MTP): tokens", wrote.len());
         println!(
             "{:<44} {:.1} tokens a second ({dc} cycles, {da}/{dd} accepted = {:.2}/cycle)",
             "writing (MTP)",
-            (wrote.len() - 1) as f64 / mtook,
+            (wrote.len() - 1) as f64 / run.took,
             if dc > 0 { da as f64 / dc as f64 } else { 0.0 }
         );
-        println!("{:<44} {:?}", "  MTP wrote", l.tok.decode(&mgot));
+        println!("{:<44} {:?}", "  MTP wrote", l.tok.decode(&run.tokens));
     }
 
     // 3. A screen inside text.
@@ -1335,54 +1323,62 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
 
     let timer = CudaTimer::new(cuda_dev)?;
     let mut flusher = L2Flusher::new(cuda_dev, 128 * 1024 * 1024)?;
+    let bw_scale = info.peak_bw_gb_s / h200_bw;
+    let vit_iters = (iters / 10).clamp(5, 25);
 
-    let mut run_case = |label: &str, rows: usize, groups: usize, size: usize| -> Result<()> {
+    fn bench_median_us<T>(
+        dev: &Device,
+        timer: &CudaTimer,
+        flusher: &mut L2Flusher,
+        warmup: usize,
+        n_iters: usize,
+        mut f: impl FnMut() -> Result<T>,
+    ) -> Result<f64> {
+        for _ in 0..warmup {
+            let _ = f()?;
+        }
+        dev.synchronize()?;
+        let mut times = Vec::with_capacity(n_iters);
+        for _ in 0..n_iters {
+            flusher.flush()?;
+            timer.record_start()?;
+            let _ = f()?;
+            times.push(timer.record_stop_and_ms()? * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        Ok(times[times.len() / 2])
+    }
+
+    let print_row = |label: &str, us: f64, bytes: f64, vs_candle: Option<f64>| {
+        let gb_s = bytes / (us * 1e-6) / 1e9;
+        let pct = 100.0 * gb_s / info.peak_bw_gb_s.max(1.0);
+        let h200_us = us * bw_scale;
+        match vs_candle {
+            Some(x) => println!("  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>10.2}x", label, us, gb_s, pct, h200_us, x),
+            None => println!("  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}", label, us, gb_s, pct, h200_us, "-"),
+        }
+    };
+
+    let time_op = |flusher: &mut L2Flusher, label: &str, bytes: f64, f: &dyn Fn() -> Result<Vec<Tensor>>| -> Result<f64> {
+        let us = bench_median_us(&dev, &timer, flusher, 3, vit_iters, || f())?;
+        print_row(label, us, bytes, None);
+        Ok(us)
+    };
+
+    for (label, rows, groups, size) in [
+        ("rmsnorm StreamMix [1, 4x2048]", 1, 4, 2048),
+        ("rmsnorm StreamMix [1024, 4x2048]", 1024, 4, 2048),
+        ("rmsnorm Attn Q [16, 1x256]", 16, 1, 256),
+        ("rmsnorm Prefill Q [16384, 1x256]", 16384, 1, 256),
+    ] {
         let wide = groups * size;
         let x = Tensor::randn(0f32, 1f32, (rows, wide), &dev)?.to_dtype(dt)?;
         let scale = Tensor::ones((wide,), DType::F32, &dev)?;
         let bytes = (2 * rows * wide * dt.size_in_bytes() + wide * 4) as f64;
-
-        let mut measure = |f: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
-            for _ in 0..10 {
-                let _ = f()?;
-            }
-            dev.synchronize()?;
-            let mut times = Vec::with_capacity(iters);
-            for _ in 0..iters {
-                flusher.flush()?;
-                timer.record_start()?;
-                let _out = f()?;
-                times.push(timer.record_stop_and_ms()? * 1000.0);
-            }
-            times.sort_by(f64::total_cmp);
-            Ok(times[times.len() / 2])
-        };
-
-        let cuda_us = measure(&|| engine::cuda::rmsnorm(&x, &scale, groups, 1e-6))?;
-        let candle_us = measure(&|| {
-            let wide_f = x.to_dtype(DType::F32)?;
-            let y = if groups == 1 {
-                engine::nn::rms(&wide_f, 1e-6)?
-            } else {
-                engine::nn::rms(&wide_f.reshape((rows, groups, size))?, 1e-6)?.reshape((rows, wide))?
-            };
-            Ok(y.broadcast_mul(&scale)?.to_dtype(dt)?)
-        })?;
-
-        let gb_s = bytes / (cuda_us * 1e-6) / 1e9;
-        let pct = 100.0 * gb_s / info.peak_bw_gb_s.max(1.0);
-        let h200_us = cuda_us * (info.peak_bw_gb_s / h200_bw);
-        println!(
-            "  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>10.2}x",
-            label, cuda_us, gb_s, pct, h200_us, candle_us / cuda_us.max(1e-6)
-        );
-        Ok(())
-    };
-
-    run_case("rmsnorm StreamMix [1, 4x2048]", 1, 4, 2048)?;
-    run_case("rmsnorm StreamMix [1024, 4x2048]", 1024, 4, 2048)?;
-    run_case("rmsnorm Attn Q [16, 1x256]", 16, 1, 256)?;
-    run_case("rmsnorm Prefill Q [16384, 1x256]", 16384, 1, 256)?;
+        let cuda_us = bench_median_us(&dev, &timer, &mut flusher, 10, iters, || engine::cuda::rmsnorm(&x, &scale, groups, 1e-6))?;
+        let candle_us = bench_median_us(&dev, &timer, &mut flusher, 10, iters, || engine::nn::rmsnorm_candle(&x, &scale, groups, 1e-6))?;
+        print_row(label, cuda_us, bytes, Some(candle_us / cuda_us.max(1e-6)));
+    }
 
     // Stage P2.1: Synthetic Qwen4 ViT (1280 full screen = 3,680 patches, 27 blocks, H=16, D=72, C=1152, MLP=4304).
     let (n, heads, dim, hidden, inter) = (3680usize, 16usize, 72usize, 1152usize, 4304usize);
@@ -1396,28 +1392,6 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let fc1_w = Tensor::randn(0f32, 0.02f32, (hidden, inter), &dev)?.to_dtype(dt)?;
     let fc2_w = Tensor::randn(0f32, 0.02f32, (inter, hidden), &dev)?.to_dtype(dt)?;
     let scale = (dim as f64).powf(-0.5);
-
-    let vit_iters = (iters / 10).clamp(5, 25);
-    let time_op = |flusher: &mut L2Flusher, label: &str, bytes: f64, f: &dyn Fn() -> Result<Vec<Tensor>>| -> Result<f64> {
-        for _ in 0..3 {
-            let _out = f()?;
-        }
-        dev.synchronize()?;
-        let mut times = Vec::with_capacity(vit_iters);
-        for _ in 0..vit_iters {
-            flusher.flush()?;
-            timer.record_start()?;
-            let _out = f()?;
-            times.push(timer.record_stop_and_ms()? * 1000.0);
-        }
-        times.sort_by(f64::total_cmp);
-        let us = times[times.len() / 2];
-        let gb_s = bytes / (us * 1e-6) / 1e9;
-        let pct = 100.0 * gb_s / info.peak_bw_gb_s.max(1.0);
-        let h200_us = us * (info.peak_bw_gb_s / h200_bw);
-        println!("  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}", label, us, gb_s, pct, h200_us, "-");
-        Ok(us)
-    };
 
     let qkv_sample = vit_x.matmul(&qkv_w)?;
     let (q_s, k_s, _v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
@@ -1468,9 +1442,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         Ok((x1 + mlp)?)
     };
     let run_vit_block_candle = || -> Result<Tensor> {
-        let wide = vit_x.to_dtype(DType::F32)?;
-        let wide = wide.broadcast_sub(&wide.mean_keepdim(D::Minus1)?)?;
-        let n1 = engine::nn::rms(&wide, 1e-6)?.broadcast_mul(&ln_w)?.broadcast_add(&ln_b)?.to_dtype(dt)?;
+        let n1 = engine::nn::layernorm_candle(&vit_x, &ln_w, &ln_b, 1e-6)?;
         let qkv = n1.matmul(&qkv_w)?.reshape((n, 3, heads, dim))?;
         let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
         let turn = |t: Tensor| -> Result<Tensor> {
@@ -1486,30 +1458,13 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let x1 = (&vit_x + Tensor::cat(&ys, 1)?.matmul(&proj_w)?)?;
-        let wide2 = x1.to_dtype(DType::F32)?;
-        let wide2 = wide2.broadcast_sub(&wide2.mean_keepdim(D::Minus1)?)?;
-        let n2 = engine::nn::rms(&wide2, 1e-6)?.broadcast_mul(&ln_w)?.broadcast_add(&ln_b)?.to_dtype(dt)?;
+        let n2 = engine::nn::layernorm_candle(&x1, &ln_w, &ln_b, 1e-6)?;
         let mlp = n2.matmul(&fc1_w)?.gelu()?.matmul(&fc2_w)?;
         Ok((x1 + mlp)?)
     };
 
-    let mut measure_ms = |f: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
-        for _ in 0..2 {
-            let _out = f()?;
-        }
-        dev.synchronize()?;
-        let mut times = Vec::with_capacity(vit_iters);
-        for _ in 0..vit_iters {
-            flusher.flush()?;
-            timer.record_start()?;
-            let _out = f()?;
-            times.push(timer.record_stop_and_ms()?);
-        }
-        times.sort_by(f64::total_cmp);
-        Ok(times[times.len() / 2])
-    };
-    let block_cuda_ms = measure_ms(&run_vit_block_cuda)?;
-    let block_candle_ms = measure_ms(&run_vit_block_candle)?;
+    let block_cuda_ms = bench_median_us(&dev, &timer, &mut flusher, 2, vit_iters, run_vit_block_cuda)? / 1000.0;
+    let block_candle_ms = bench_median_us(&dev, &timer, &mut flusher, 2, vit_iters, run_vit_block_candle)? / 1000.0;
     println!(
         "\nViT 1280 (3,680 patches, 27 blocks): CUDA {:.1} ms ({:.2} ms/blk) vs Candle {:.1} ms ({:.2} ms/blk) -> {:.2}x faster",
         block_cuda_ms * 27.0,
@@ -1538,26 +1493,21 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let moe_kern_us = time_op(&mut flusher, "moe decode kernels only [1, 8+1]", moe_dec_bytes, &|| {
         Ok(vec![engine::cuda::moe_decode_fused(&x1, &logits1, &m_gu, &m_dn, &m_sgu, &m_sdn, m_k)?])
     })?;
-
-    let x120 = Tensor::randn(0f32, 0.5f32, (120, m_h), &dev)?.to_dtype(dt)?;
-    let p120 = engine::nn::softmax_last(&Tensor::randn(0f32, 1f32, (120, m_e), &dev)?)?;
-    let moe_120_us = time_op(&mut flusher, "moe prefill [120 tok, 256 exp]", (m_e * 3 * m_i * m_h * dt.size_in_bytes()) as f64, &|| {
-        Ok(vec![engine::cuda::moe_experts(&x120, &p120, &m_gu, &m_dn, m_k)?])
-    })?;
-
-    let x1024 = Tensor::randn(0f32, 0.5f32, (1024, m_h), &dev)?.to_dtype(dt)?;
-    let p1024 = engine::nn::softmax_last(&Tensor::randn(0f32, 1f32, (1024, m_e), &dev)?)?;
-    let moe_1024_us = time_op(&mut flusher, "moe prefill [1024 tok, 256 exp]", (m_e * 3 * m_i * m_h * dt.size_in_bytes()) as f64, &|| {
-        Ok(vec![engine::cuda::moe_experts(&x1024, &p1024, &m_gu, &m_dn, m_k)?])
-    })?;
-
-    let bw_scale = info.peak_bw_gb_s / h200_bw;
+    let moe_prefill_bytes = (m_e * 3 * m_i * m_h * dt.size_in_bytes()) as f64;
+    let mut moe_pf_us = [0.0f64; 2];
+    for (slot, t) in [120usize, 1024].into_iter().enumerate() {
+        let xt = Tensor::randn(0f32, 0.5f32, (t, m_h), &dev)?.to_dtype(dt)?;
+        let pt = engine::nn::softmax_last(&Tensor::randn(0f32, 1f32, (t, m_e), &dev)?)?;
+        moe_pf_us[slot] = time_op(&mut flusher, &format!("moe prefill [{t} tok, 256 exp]"), moe_prefill_bytes, &|| {
+            Ok(vec![engine::cuda::moe_experts(&xt, &pt, &m_gu, &m_dn, m_k)?])
+        })?;
+    }
     println!(
         "\nMoE 40-layer H200 projection: decode {:.2} ms/tok (kernels {:.2} ms), prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms",
         moe_dec_us * bw_scale * 40.0 / 1000.0,
         moe_kern_us * bw_scale * 40.0 / 1000.0,
-        moe_120_us * bw_scale * 40.0 / 1000.0,
-        moe_1024_us * bw_scale * 40.0 / 1000.0,
+        moe_pf_us[0] * bw_scale * 40.0 / 1000.0,
+        moe_pf_us[1] * bw_scale * 40.0 / 1000.0,
     );
 
     // Stage P2.3: StreamMix, add_back, Layer-1 Ngram, and GPU argmax.
@@ -1574,9 +1524,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let sm_us = time_op(&mut flusher, "stream_mix decode [1, 4x2048]", sm_bytes, &|| {
         let (m, b) = engine::cuda::stream_mix_decode(&sm_x, &sm_scale, &sm_db, &sm_up, sm_s, sm_l, true, 1e-6)?;
         let mut out = vec![m];
-        if let Some(b) = b {
-            out.push(b);
-        }
+        out.extend(b);
         Ok(out)
     })?;
 
@@ -1597,8 +1545,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
 
     let vocab = 248_320usize;
     let logits_v = Tensor::randn(0f32, 1.0f32, (1, vocab), &dev)?.to_dtype(dt)?;
-    let am_bytes = (vocab * dt.size_in_bytes()) as f64;
-    let am_us = time_op(&mut flusher, "argmax_u32+D2H [248320]", am_bytes, &|| {
+    let am_us = time_op(&mut flusher, "argmax_u32+D2H [248320]", (vocab * dt.size_in_bytes()) as f64, &|| {
         let _id = engine::cuda::argmax_u32(&logits_v)?;
         Ok(vec![])
     })?;
@@ -1642,34 +1589,26 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         Ok(vec![p, gated, s, cp, out])
     })?;
 
-    let g_x120 = Tensor::randn(0f32, 0.5f32, (120, g_hid), &dev)?.to_dtype(dt)?;
-    let gdn_120_bytes = gdn_full_bytes + ((120 * (g_hid + g_proj_cols + g_z + g_hid)) * dt.size_in_bytes()) as f64;
-    let gdn_120_us = time_op(&mut flusher, "gdn prefill full layer [120 tok]", gdn_120_bytes, &|| {
-        let p = g_x120.matmul(&g_in_w.t()?)?;
-        let (q, k, v, dec, beta, cp) = engine::cuda::gdn_prefill_prep(&p, &g_past, &g_conv_w, &g_decay, &g_dt_bias, g_kh, g_h, g_kd, g_vd)?;
-        let (y, s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &g_state)?;
-        let gated = engine::cuda::gdn_gated_rmsnorm(&y, &p, &g_norm, g_qkv, 1e-6)?;
-        let out = gated.matmul(&g_out_w)?;
-        Ok(vec![p, q, k, v, dec, beta, cp, y, s, gated, out])
-    })?;
-
-    let g_x1024 = Tensor::randn(0f32, 0.5f32, (1024, g_hid), &dev)?.to_dtype(dt)?;
-    let gdn_1024_bytes = gdn_full_bytes + ((1024 * (g_hid + g_proj_cols + g_z + g_hid)) * dt.size_in_bytes()) as f64;
-    let gdn_1024_us = time_op(&mut flusher, "gdn prefill full layer [1024 tok]", gdn_1024_bytes, &|| {
-        let p = g_x1024.matmul(&g_in_w.t()?)?;
-        let (q, k, v, dec, beta, cp) = engine::cuda::gdn_prefill_prep(&p, &g_past, &g_conv_w, &g_decay, &g_dt_bias, g_kh, g_h, g_kd, g_vd)?;
-        let (y, s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &g_state)?;
-        let gated = engine::cuda::gdn_gated_rmsnorm(&y, &p, &g_norm, g_qkv, 1e-6)?;
-        let out = gated.matmul(&g_out_w)?;
-        Ok(vec![p, q, k, v, dec, beta, cp, y, s, gated, out])
-    })?;
+    let mut gdn_pf_us = [0.0f64; 2];
+    for (slot, t) in [120usize, 1024].into_iter().enumerate() {
+        let g_xt = Tensor::randn(0f32, 0.5f32, (t, g_hid), &dev)?.to_dtype(dt)?;
+        let bytes = gdn_full_bytes + ((t * (g_hid + g_proj_cols + g_z + g_hid)) * dt.size_in_bytes()) as f64;
+        gdn_pf_us[slot] = time_op(&mut flusher, &format!("gdn prefill full layer [{t} tok]"), bytes, &|| {
+            let p = g_xt.matmul(&g_in_w.t()?)?;
+            let (q, k, v, dec, beta, cp) = engine::cuda::gdn_prefill_prep(&p, &g_past, &g_conv_w, &g_decay, &g_dt_bias, g_kh, g_h, g_kd, g_vd)?;
+            let (y, s) = engine::cuda::gdn_delta_rule(&q, &k, &v, &dec, &beta, &g_state)?;
+            let gated = engine::cuda::gdn_gated_rmsnorm(&y, &p, &g_norm, g_qkv, 1e-6)?;
+            let out = gated.matmul(&g_out_w)?;
+            Ok(vec![p, q, k, v, dec, beta, cp, y, s, gated, out])
+        })?;
+    }
 
     println!(
         "\nGDN 30-layer H200 projection: decode {:.2} ms/tok (kernels {:.2} ms), prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms",
         gdn_full_us * bw_scale * 30.0 / 1000.0,
         gdn_kern_us * bw_scale * 30.0 / 1000.0,
-        gdn_120_us * bw_scale * 30.0 / 1000.0,
-        gdn_1024_us * bw_scale * 30.0 / 1000.0,
+        gdn_pf_us[0] * bw_scale * 30.0 / 1000.0,
+        gdn_pf_us[1] * bw_scale * 30.0 / 1000.0,
     );
 
     // Stage P2.5: Synthetic Qwen4 Sparse Attention (10 layers, H=16, KV=2, D=256, SH=4, SD=128, R=64, limit=2048, group=4)
@@ -1698,102 +1637,51 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             false,
         )?);
         let mut cs = CudaState::new(cuda_dev, layout_1)?;
-        let a_x1 = Tensor::randn(0f32, 0.5f32, (1, a_hid), &dev)?.to_dtype(dt)?;
-        let a_cos1 = Tensor::ones((1, a_rot), dt, &dev)?;
-        let a_sin1 = Tensor::zeros((1, a_rot), dt, &dev)?;
-
-        // Benchmark dense decode at kv=2047 (total=2048) and sparse decode at kv=8191 (total=8192, top-512 of 2048 groups).
         let kv_2k_bytes = ((a_proj_cols * a_hid + a_h * a_d * a_hid + 2 * 2048 * a_kv * a_d) * dt.size_in_bytes()) as f64;
-        let mut bench_attn = |label: &str, kv_len: usize, bytes: f64, x_in: &Tensor, cos_in: &Tensor, sin_in: &Tensor| -> Result<f64> {
-            for _ in 0..3 {
-                cs.kv_len = kv_len;
-                let p = x_in.matmul(&a_in_w.t()?)?;
-                let y = engine::cuda::attn_forward_state(
-                    &p, cos_in, sin_in, &a_qn, &a_kn, &a_sqn, &a_skn,
-                    &mut cs, 0, a_h, a_kv, a_d, a_sh, a_sd, a_lim, a_grp, 1e-6,
-                )?;
-                let _out = y.matmul(&a_out_w)?;
-            }
-            dev.synchronize()?;
-            let mut times = Vec::with_capacity(vit_iters);
-            for _ in 0..vit_iters {
-                cs.kv_len = kv_len;
-                flusher.flush()?;
-                timer.record_start()?;
-                let p = x_in.matmul(&a_in_w.t()?)?;
-                let y = engine::cuda::attn_forward_state(
-                    &p, cos_in, sin_in, &a_qn, &a_kn, &a_sqn, &a_skn,
-                    &mut cs, 0, a_h, a_kv, a_d, a_sh, a_sd, a_lim, a_grp, 1e-6,
-                )?;
-                let _out = y.matmul(&a_out_w)?;
-                times.push(timer.record_stop_and_ms()? * 1000.0);
-            }
-            times.sort_by(f64::total_cmp);
-            let us = times[times.len() / 2];
-            let gb_s = bytes / (us * 1e-6) / 1e9;
-            let pct = 100.0 * gb_s / info.peak_bw_gb_s.max(1.0);
-            let h200_us = us * bw_scale;
-            println!("  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}", label, us, gb_s, pct, h200_us, "-");
-            Ok(us)
-        };
-
-        let attn_2k_us = bench_attn("attn decode full [1, kv=2048]", 2047, kv_2k_bytes, &a_x1, &a_cos1, &a_sin1)?;
         let kv_8k_bytes = kv_2k_bytes + (2048 * a_sd * 4) as f64;
-        let attn_8k_us = bench_attn("attn decode sparse [1, kv=8192]", 8191, kv_8k_bytes, &a_x1, &a_cos1, &a_sin1)?;
 
-        let a_x120 = Tensor::randn(0f32, 0.5f32, (120, a_hid), &dev)?.to_dtype(dt)?;
-        let a_cos120 = Tensor::ones((120, a_rot), dt, &dev)?;
-        let a_sin120 = Tensor::zeros((120, a_rot), dt, &dev)?;
-        let attn_120_us = bench_attn("attn prefill [120 tok, kv=2048]", 2048, kv_2k_bytes, &a_x120, &a_cos120, &a_sin120)?;
-
-        let a_x1024 = Tensor::randn(0f32, 0.5f32, (1024, a_hid), &dev)?.to_dtype(dt)?;
-        let a_cos1024 = Tensor::ones((1024, a_rot), dt, &dev)?;
-        let a_sin1024 = Tensor::zeros((1024, a_rot), dt, &dev)?;
-        let attn_1024_us = bench_attn("attn prefill [1024 tok, kv=3072]", 2048, kv_8k_bytes, &a_x1024, &a_cos1024, &a_sin1024)?;
+        let mut attn_us = [0.0f64; 4];
+        for (slot, (label, t, kv_len, bytes)) in [
+            ("attn decode full [1, kv=2048]", 1usize, 2047usize, kv_2k_bytes),
+            ("attn decode sparse [1, kv=8192]", 1, 8191, kv_8k_bytes),
+            ("attn prefill [120 tok, kv=2048]", 120, 2048, kv_2k_bytes),
+            ("attn prefill [1024 tok, kv=3072]", 1024, 2048, kv_8k_bytes),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x_in = Tensor::randn(0f32, 0.5f32, (t, a_hid), &dev)?.to_dtype(dt)?;
+            let cos_in = Tensor::ones((t, a_rot), dt, &dev)?;
+            let sin_in = Tensor::zeros((t, a_rot), dt, &dev)?;
+            let us = bench_median_us(&dev, &timer, &mut flusher, 3, vit_iters, || {
+                cs.kv_len = kv_len;
+                let p = x_in.matmul(&a_in_w.t()?)?;
+                let y = engine::cuda::attn_forward_state(
+                    &p, &cos_in, &sin_in, &a_qn, &a_kn, &a_sqn, &a_skn,
+                    &mut cs, 0, a_h, a_kv, a_d, a_sh, a_sd, a_lim, a_grp, 1e-6,
+                )?;
+                Ok(y.matmul(&a_out_w)?)
+            })?;
+            print_row(label, us, bytes, None);
+            attn_us[slot] = us;
+        }
 
         // Measure 64.6 MB full Qwen4 active_buf D2D snapshot copy.
-        let mut full_kinds = Vec::with_capacity(40);
-        for i in 0..30 {
-            full_kinds.push(LayerKind::Recurrent(i));
-        }
-        for i in 0..10 {
-            full_kinds.push(LayerKind::Attention(i));
-        }
+        let full_kinds: Vec<LayerKind> = (0..30).map(LayerKind::Recurrent).chain((0..10).map(LayerKind::Attention)).collect();
         let full_layout = std::sync::Arc::new(CudaStateLayout::new(
             full_kinds, dt, 64, a_hid, 4, 32, 128, 128, 8192, 3, 2, 256, 128, 64, 4, Some((9, 8192)), false,
         )?);
         let full_cs = CudaState::new(cuda_dev, full_layout)?;
         let mut pool = CudaSnapshotPool::new(&full_cs, 1)?;
         let snap_bytes = (2 * full_cs.fixed_bytes()) as f64;
-        for _ in 0..3 {
-            pool.save_slot(&full_cs, 0)?;
-        }
-        dev.synchronize()?;
-        let mut snap_times = Vec::with_capacity(vit_iters);
-        for _ in 0..vit_iters {
-            flusher.flush()?;
-            timer.record_start()?;
-            pool.save_slot(&full_cs, 0)?;
-            snap_times.push(timer.record_stop_and_ms()? * 1000.0);
-        }
-        snap_times.sort_by(f64::total_cmp);
-        let snap_us = snap_times[snap_times.len() / 2];
-        let snap_gb_s = snap_bytes / (snap_us * 1e-6) / 1e9;
-        println!(
-            "  {:<36} {:>7.2}us {:>8.1} {:>8.1}% {:>8.2}us {:>12}",
-            format!("snapshot D2D [{:.1} MB]", full_cs.fixed_bytes() as f64 / 1e6),
-            snap_us,
-            snap_gb_s,
-            100.0 * snap_gb_s / info.peak_bw_gb_s.max(1.0),
-            snap_us * bw_scale,
-            "-"
-        );
+        let snap_us = bench_median_us(&dev, &timer, &mut flusher, 3, vit_iters, || pool.save_slot(&full_cs, 0))?;
+        print_row(&format!("snapshot D2D [{:.1} MB]", full_cs.fixed_bytes() as f64 / 1e6), snap_us, snap_bytes, None);
         println!(
             "\nAttn 10-layer H200 projection: decode kv=2k {:.2} ms, kv=8k sparse {:.2} ms, prefill 120 tok {:.1} ms, prefill 1024 tok {:.1} ms | snapshot {:.2} ms",
-            attn_2k_us * bw_scale * 10.0 / 1000.0,
-            attn_8k_us * bw_scale * 10.0 / 1000.0,
-            attn_120_us * bw_scale * 10.0 / 1000.0,
-            attn_1024_us * bw_scale * 10.0 / 1000.0,
+            attn_us[0] * bw_scale * 10.0 / 1000.0,
+            attn_us[1] * bw_scale * 10.0 / 1000.0,
+            attn_us[2] * bw_scale * 10.0 / 1000.0,
+            attn_us[3] * bw_scale * 10.0 / 1000.0,
             snap_us * bw_scale / 1000.0,
         );
     }

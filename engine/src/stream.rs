@@ -111,6 +111,10 @@ pub enum Out {
     Pause,
     /// A call was written but not fired, because its target changed first.
     Cancelled(String),
+    /// One 80 ms chunk of synthesized speech (`24 kHz` mono 16-bit LE PCM follows in the wire payload).
+    Sound { epoch: u64 },
+    /// Immediately stop and flush queued playback for any utterance epoch older than `epoch`.
+    StopSound { epoch: u64 },
 }
 
 /// One opening, and what the model made of it. Kept for the report: it decides nothing.
@@ -273,7 +277,7 @@ impl Settings {
         self.compact_idle_tokens = 16_000;
         self.compact_hard_tokens = 28_000;
         self.think_mode = ThinkMode::Adaptive { followup_max: 256 };
-        self.full_refresh_every = 5;
+        self.full_refresh_every = 3;
         self
     }
 }
@@ -423,6 +427,8 @@ pub struct Stream<M: Mind> {
     call_open: u32,
     call_close: u32,
     pub dropped_frames: usize,
+    /// Total frames read into the model's context (monotonic; advances even across compaction re-reads).
+    pub frames_read: usize,
     /// Number of context compactions performed in this session.
     pub compactions: usize,
     /// Every opening so far, for the report.
@@ -479,6 +485,7 @@ impl<M: Mind> Stream<M> {
             call_open: tok.control("<tool_call>")?,
             call_close: tok.control("</tool_call>")?,
             dropped_frames: 0,
+            frames_read: 0,
             compactions: 0,
             openings: vec![],
             tok,
@@ -568,6 +575,27 @@ impl<M: Mind> Stream<M> {
     /// Whether the model is in the middle of its turn.
     pub fn writing(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// Passively ingests a single video/gameplay frame directly through `Diff` + `Region Crops` + `encode` + `read`
+    /// without triggering an assistant opening (used by multi-frame video clip evaluations).
+    pub fn ingest_video_frame(&mut self, mut frame: Frame, now: f64) -> Result<()> {
+        // Flush any pending tool results before inserting `<|im_start|>user` visual tokens so Qwen4 chat order holds.
+        if !self.results.is_empty() && !self.hearing {
+            self.read_results()?;
+        }
+        // Discard any older half-encoded frame so `read_frame` encodes and reads this passive frame cleanly.
+        self.dropped_frames += self.encoded.take().is_some() as usize;
+        if frame.at < self.acted_at {
+            frame.at = self.acted_at;
+        }
+        self.deliver(Event::Frame(frame), now)?;
+        self.looked = false;
+        while self.read_frame()? {}
+        self.news = false;
+        self.looked = false;
+        self.settle = None;
+        Ok(())
     }
 
     /// Notes which waiting frames are being held on purpose right now, so that time is not counted as lag.
@@ -923,6 +951,15 @@ impl<M: Mind> Stream<M> {
             }
             parts.push(Part::Text(texts.pop().unwrap()));
             self.read(&parts)?;
+            self.frames_read += 1;
+            if self.set.frame_mode == FrameMode::Regions {
+                if ready.items.first().is_some_and(|i| i.region.is_some_and(|(is_full, _)| is_full)) {
+                    self.crops_since_full = 0;
+                    self.force_full_frame = false;
+                } else if !ready.items.is_empty() {
+                    self.crops_since_full += 1;
+                }
+            }
             self.times[SEEN] = Timing { squares: total_squares, ..self.times[ENCODED] };
             // While it listens the model writes nothing, and goes on looking.
             (self.seen, self.looked, self.news, self.settle) = (Some(ready.frame.at), !self.hearing, true, None);

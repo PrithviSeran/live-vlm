@@ -5,10 +5,6 @@
 
 namespace {
 
-__device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
-}
-
 // Fuses Layer-1 Ngram gating + 3 grouped RmsNorms (`key_norm`, `query_norm`, `conv_norm`) in one pass:
 //   key   = key_norm(k_raw)                     [T, streams, hidden]
 //   query = query_norm(x)                       [T, streams, hidden]
@@ -56,10 +52,8 @@ __global__ void ngram_gate_conv_norm_kernel(
     __shared__ float smem_b[8];
     __shared__ float s_inv_k;
     __shared__ float s_inv_q;
-    __shared__ float s_gate;
-    __shared__ float s_inv_c;
 
-    // Pass 1: RMS denominators for k_raw and x simultaneously.
+    // Pass 1: RMS denominators for k_raw and x simultaneously behind one sync.
     float sum_k2 = 0.0f;
     float sum_x2 = 0.0f;
     for (size_t j = tid; j < H; j += blockDim.x) {
@@ -90,28 +84,17 @@ __global__ void ngram_gate_conv_norm_kernel(
     const float inv_k = s_inv_k;
     const float inv_q = s_inv_q;
 
-    // Pass 2: dot(key_norm, query_norm) AND val^2 (since gated = val * gate, rms(val * gate) = |gate| * rms(val),
-    // but computing exact sum(gated^2) after quantization matches model.rs:455 bit-for-bit!).
+    // Pass 2: dot(key_norm, query_norm) after T round-trip to match model.rs bit-for-bit.
     float dot = 0.0f;
     for (size_t j = tid; j < H; j += blockDim.x) {
         const float kn = qwen4::to_f32(qwen4::from_f32<T>(qwen4::to_f32(k_ptr[j]) * inv_k * ks[j]));
         const float qn = qwen4::to_f32(qwen4::from_f32<T>(qwen4::to_f32(x_ptr[j]) * inv_q * qs[j]));
         dot = fmaf(kn, qn, dot);
     }
-    dot = qwen4::warp_reduce_sum(dot);
-    if (lane == 0) smem_a[warp] = dot;
-    __syncthreads();
-
-    float total_dot = (tid < nwarps) ? smem_a[tid] : 0.0f;
-    if (warp == 0) total_dot = qwen4::warp_reduce_sum(total_dot);
-    if (tid == 0) {
-        const float m = total_dot / sqrtf(static_cast<float>(hidden));
-        const float sgn = (m > 0.0f) ? 1.0f : ((m < 0.0f) ? -1.0f : 0.0f);
-        const float strength = sqrtf(fmaxf(fabsf(m), 1e-6f)) * sgn;
-        s_gate = 1.0f / (1.0f + expf(-strength));
-    }
-    __syncthreads();
-    const float gate = s_gate;
+    const float total_dot = qwen4::block_reduce_sum(dot);
+    const float m = total_dot / sqrtf(static_cast<float>(hidden));
+    const float sgn = (m > 0.0f) ? 1.0f : ((m < 0.0f) ? -1.0f : 0.0f);
+    const float gate = qwen4::sigmoid_f32(sqrtf(fmaxf(fabsf(m), 1e-6f)) * sgn);
 
     // Pass 3: compute gated = val * gate, write gated_out, and compute sum_sq for conv_norm.
     float sum_g2 = 0.0f;
@@ -121,15 +104,8 @@ __global__ void ngram_gate_conv_norm_kernel(
         const float gf = qwen4::to_f32(g_val);
         sum_g2 = fmaf(gf, gf, sum_g2);
     }
-    sum_g2 = qwen4::warp_reduce_sum(sum_g2);
-    if (lane == 0) smem_b[warp] = sum_g2;
-    __syncthreads();
-
-    float tg = (tid < nwarps) ? smem_b[tid] : 0.0f;
-    if (warp == 0) tg = qwen4::warp_reduce_sum(tg);
-    if (tid == 0) s_inv_c = 1.0f / sqrtf(tg / static_cast<float>(hidden) + eps);
-    __syncthreads();
-    const float inv_c = s_inv_c;
+    const float tg = qwen4::block_reduce_sum(sum_g2);
+    const float inv_c = 1.0f / sqrtf(tg / static_cast<float>(hidden) + eps);
 
     // Pass 4: write conv_in_out = conv_norm(gated).
     for (size_t j = tid; j < H; j += blockDim.x) {
@@ -174,7 +150,7 @@ __global__ void ngram_dilated_conv_silu_add_kernel(
             acc = fmaf(read_joined(t + j * dilation), w, acc);
         }
         const size_t idx = static_cast<size_t>(t) * W + C;
-        out[idx] = qwen4::from_f32<T>(qwen4::to_f32(gated[idx]) + silu_f32(acc));
+        out[idx] = qwen4::from_f32<T>(qwen4::to_f32(gated[idx]) + qwen4::silu_f32(acc));
     }
 
     for (int r = 0; r < keep; ++r) {
@@ -209,17 +185,13 @@ int launch_ngram(
     cudaStream_t stream
 ) {
     if (tokens <= 0 || hidden <= 0 || streams <= 0) return static_cast<int>(cudaSuccess);
-    int threads = 32;
-    if (hidden >= 256) threads = 256;
-    else if (hidden >= 128) threads = 128;
-    else if (hidden >= 64) threads = 64;
+    const int threads = qwen4::pick_threads(hidden);
 
     const dim3 gate_grid(tokens, streams);
     ngram_gate_conv_norm_kernel<T><<<gate_grid, threads, 0, stream>>>(
         x, k_raw, val, key_scale, query_scale, conv_scale, scratch_gated, scratch_conv_in, hidden, streams, eps
     );
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
+    QWEN4_CUDA_CHECK_LAST();
 
     const int wide = streams * hidden;
     const int conv_blocks = (wide + 255) / 256;

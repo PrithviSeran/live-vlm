@@ -25,14 +25,16 @@
 
 mod act;
 mod measure;
+mod play;
 mod source;
 
 use anyhow::{Context, Result, bail};
 use engine::action::Action;
 use engine::patches::UNIT;
 use engine::stream::Out;
-use engine::hear::{CHUNK, RATE, to_bytes, wav};
+use engine::hear::{CHUNK, RATE, from_bytes, to_bytes, wav};
 use engine::wire::{Sender, ToEngine, receive, send};
+use play::{AudioIo, PlaybackQueue};
 use source::{Made, Screen, Source, TestScreen};
 use std::io::{BufRead, Write};
 use std::net::{Shutdown, TcpStream};
@@ -49,10 +51,20 @@ fn main() -> Result<()> {
     let mut every = 4.0;
     let (mut sound, mut sound_at): (Option<String>, f64) = (None, 2.0);
     let mut execute = false;
+    let mut speak = false;
+    let mut no_aec = false;
     let mut max_width = 0usize;
     while let Some(a) = args.next() {
         if a == "--act" {
             execute = true;
+            continue;
+        }
+        if a == "--speak" {
+            speak = true;
+            continue;
+        }
+        if a == "--no-aec" {
+            no_aec = true;
             continue;
         }
         let value = args.next().with_context(|| format!("{a} needs a value"))?;
@@ -76,18 +88,31 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let (to_engine, sounds) = mpsc::channel::<Vec<f32>>();
     let microphone = sound.as_deref() == Some("mic");
-    if microphone && kind != "screen" {
-        bail!("the microphone comes through the screen capture, so --sound mic needs --source screen");
+    let use_vpio_aec = speak && microphone && !no_aec;
+    if microphone && kind != "screen" && !use_vpio_aec {
+        bail!("the microphone comes through the screen capture, so --sound mic needs --source screen (or pass --speak for CoreAudio VoiceProcessingIO)");
     }
     let file = match sound.as_deref() {
         Some(path) if !microphone => Some(wav(&std::fs::read(path).with_context(|| format!("reading {path}"))?)?),
         _ => None,
     };
+    let audio_io = if speak {
+        let io = AudioIo::start(use_vpio_aec.then(|| to_engine.clone()))?;
+        println!(
+            "audio playback enabled (24 kHz mono{})",
+            if use_vpio_aec { ", CoreAudio VoiceProcessingIO hardware AEC + mic" } else { "" }
+        );
+        Some(io)
+    } else {
+        None
+    };
+    let playback = audio_io.as_ref().map(|io| io.queue());
+    let sc_mic = (microphone && !use_vpio_aec).then(|| to_engine.clone());
     let source: Box<dyn Source> = match kind.as_str() {
         "test" => Box::new(TestScreen::start(start, Made::Quiet)),
         "busy" => Box::new(TestScreen::start(start, Made::Busy)),
         "scroll" => Box::new(TestScreen::start(start, Made::Scroll)),
-        "screen" => Box::new(Screen::start(start, display, max_width, microphone.then(|| to_engine.clone()))?),
+        "screen" => Box::new(Screen::start(start, display, max_width, sc_mic)?),
         other => bail!("unknown source {other}"),
     };
     if let Some(file) = measure {
@@ -113,6 +138,7 @@ fn main() -> Result<()> {
         start,
         dims: Mutex::new(((cap_init.0.next_multiple_of(UNIT), cap_init.1.next_multiple_of(UNIT)), cap_init)),
         execute,
+        playback,
     };
     let line = Arc::new(line);
     // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
@@ -125,8 +151,8 @@ fn main() -> Result<()> {
 
     let l = line.clone();
     std::thread::spawn(move || {
-        while let Ok((out, _)) = receive::<Out>(&mut incoming) {
-            if l.act(out, width, height).is_err() {
+        while let Ok((out, payload)) = receive::<Out>(&mut incoming) {
+            if l.act(out, &payload, width, height).is_err() {
                 break;
             }
         }
@@ -142,6 +168,13 @@ fn main() -> Result<()> {
 
     if let Some(words) = say {
         line.say(&words)?;
+    }
+    // Passively log physical mouse/keyboard takeovers to the engine trace for debugging.
+    if kind == "screen" {
+        let l = line.clone();
+        act::spawn_takeover_monitor(start, move |at, input_kind| {
+            let _ = send(&mut *l.stream.lock().unwrap(), &ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
+        });
     }
     // Sound goes out as it comes in, 80 ms at a time or less, on the same connection as the screen.
     let l = line.clone();
@@ -240,6 +273,7 @@ struct Line {
     /// never read mismatched dimensions across a display resize.
     dims: Mutex<((usize, usize), (usize, usize))>,
     execute: bool,
+    playback: Option<Arc<PlaybackQueue>>,
 }
 
 impl Line {
@@ -257,7 +291,22 @@ impl Line {
 
     /// Shows what the model writes as it writes it, and answers for each action. Nothing here judges anything: what
     /// the user's words mean is the model's to decide.
-    fn act(&self, out: Out, width: usize, height: usize) -> Result<()> {
+    fn act(&self, out: Out, payload: &[u8], width: usize, height: usize) -> Result<()> {
+        match out {
+            Out::Sound { epoch } => {
+                if let Some(q) = &self.playback {
+                    q.push(epoch, &from_bytes(payload));
+                }
+                return Ok(());
+            }
+            Out::StopSound { epoch } => {
+                if let Some(q) = &self.playback {
+                    q.stop(epoch);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         let now = self.now();
         let mut open = self.open.lock().unwrap();
         // Words and thinking come a piece at a time, and stay on one line until something else happens.

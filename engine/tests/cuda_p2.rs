@@ -7,19 +7,10 @@ mod common;
 #[cfg(feature = "cuda")]
 mod gpu {
     use candle_core::{DType, Device, Tensor};
-    use engine::nn::rms;
+    use engine::nn::{layernorm_candle, rmsnorm_candle};
 
     fn candle_rmsnorm(x: &Tensor, scale: &Tensor, groups: usize, eps: f64) -> Tensor {
-        let dtype = x.dtype();
-        let wide = x.to_dtype(DType::F32).unwrap();
-        let y = if groups == 1 {
-            rms(&wide, eps).unwrap()
-        } else {
-            let full = wide.dims().to_vec();
-            let size = full[full.len() - 1] / groups;
-            rms(&wide.reshape(((), groups, size)).unwrap(), eps).unwrap().reshape(full).unwrap()
-        };
-        y.broadcast_mul(scale).unwrap().to_dtype(dtype).unwrap()
+        rmsnorm_candle(x, scale, groups, eps).unwrap()
     }
 
     #[test]
@@ -70,8 +61,7 @@ mod gpu {
 
     #[test]
     fn vit_cuda_kernels_match_candle_f32_and_bf16() {
-        use candle_core::D;
-        use engine::nn::{rms, rotate_half, softmax_last};
+        use engine::nn::{rotate_half, softmax_last};
 
         let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
 
@@ -86,9 +76,7 @@ mod gpu {
             for (dtype, tol) in [(DType::F32, 1e-5_f32), (DType::BF16, 1e-2_f32)] {
                 let x = Tensor::from_vec(x_v.clone(), (rows, cols), &dev).unwrap().to_dtype(dtype).unwrap();
                 let got = engine::cuda::layernorm(&x, &scale, &shift, 1e-6).unwrap();
-                let wide = x.to_dtype(DType::F32).unwrap();
-                let wide = wide.broadcast_sub(&wide.mean_keepdim(D::Minus1).unwrap()).unwrap();
-                let want = rms(&wide, 1e-6).unwrap().broadcast_mul(&scale).unwrap().broadcast_add(&shift).unwrap().to_dtype(dtype).unwrap();
+                let want = layernorm_candle(&x, &scale, &shift, 1e-6).unwrap();
                 let (worst, rel) = super::common::gap(&got, &want);
                 assert!(rel < tol, "layernorm ({rows},{cols}) {dtype:?}: worst={worst:.2e} rel={rel:.2e}");
             }
@@ -159,9 +147,7 @@ mod gpu {
         let ln_s = Tensor::ones((72,), DType::F32, &dev).unwrap();
         let ln_b = Tensor::zeros((72,), DType::F32, &dev).unwrap();
         let ln_got = engine::cuda::layernorm(&ln_view, &ln_s, &ln_b, 1e-6).unwrap();
-        let ln_w = ln_view.to_dtype(DType::F32).unwrap();
-        let ln_w = ln_w.broadcast_sub(&ln_w.mean_keepdim(D::Minus1).unwrap()).unwrap();
-        let ln_want = rms(&ln_w, 1e-6).unwrap().to_dtype(DType::BF16).unwrap();
+        let ln_want = layernorm_candle(&ln_view, &ln_s, &ln_b, 1e-6).unwrap();
         let (lw, lr) = super::common::gap(&ln_got, &ln_want);
         assert!(lr < 1e-2, "narrowed layernorm mismatch: worst={lw:.2e} rel={lr:.2e}");
 

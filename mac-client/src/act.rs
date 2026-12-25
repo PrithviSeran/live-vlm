@@ -4,10 +4,11 @@
 use anyhow::{Result, bail};
 use engine::action::Action;
 use std::ffi::c_void;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -20,20 +21,31 @@ type CGEventRef = *mut c_void;
 type CGEventSourceRef = *mut c_void;
 
 const HID_TAP: u32 = 0;
+const HEAD_INSERT_TAP: u32 = 0;
+const TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
 const RIGHT_DOWN: u32 = 3;
 const RIGHT_UP: u32 = 4;
 const MOUSE_MOVED: u32 = 5;
 const LEFT_DRAGGED: u32 = 6;
+const KEY_DOWN: u32 = 10;
 const FLAGS_CHANGED: u32 = 12;
+const SCROLL_WHEEL: u32 = 22;
+const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const BTN_LEFT: u32 = 0;
 const BTN_RIGHT: u32 = 1;
 const FIELD_MOUSE_EVENT_NUMBER: u32 = 0;
 const FIELD_CLICK_STATE: u32 = 1;
 const FIELD_MOUSE_DELTA_X: u32 = 4;
 const FIELD_MOUSE_DELTA_Y: u32 = 5;
+const FIELD_SOURCE_USER_DATA: u32 = 42;
 const SCROLL_UNIT_LINE: u32 = 1;
+
+/// Unique tag placed in `kCGEventSourceUserData` on all synthetic events we post so the passive user-takeover
+/// monitor ignores our own clicks, drags, scrolls, and keystrokes.
+const SYNTHETIC_TAG: i64 = 0x5157_454E_4143_5401;
 
 const FLAG_SHIFT: u64 = 1 << 17;
 const FLAG_CTRL: u64 = 1 << 18;
@@ -46,6 +58,32 @@ const KEY_ALT: u16 = 0x3A;
 const KEY_CTRL: u16 = 0x3B;
 
 static DRAG_EVENT_NUM: AtomicI64 = AtomicI64::new(1);
+static ACTING: AtomicBool = AtomicBool::new(false);
+static LAST_ACT_END_MS: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn epoch_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct ActingGuard;
+
+impl ActingGuard {
+    fn enter() -> Self {
+        let _ = EPOCH.get_or_init(Instant::now);
+        ACTING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ActingGuard {
+    fn drop(&mut self) {
+        LAST_ACT_END_MS.store(epoch_ms(), Ordering::SeqCst);
+        ACTING.store(false, Ordering::SeqCst);
+    }
+}
+
+type CGEventTapCallBack = unsafe extern "C" fn(*mut c_void, u32, CGEventRef, *mut c_void) -> CGEventRef;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -55,14 +93,30 @@ unsafe extern "C" {
     fn CGEventCreateScrollWheelEvent(source: CGEventSourceRef, units: u32, wheel_count: u32, wheel1: i32) -> CGEventRef;
     fn CGEventSetType(event: CGEventRef, kind: u32);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGWarpMouseCursorPosition(pos: CGPoint) -> i32;
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: *mut c_void, order: isize) -> *mut c_void;
+    fn CFRunLoopGetCurrent() -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRun();
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -107,6 +161,7 @@ fn post_mouse_ext(
             CGEventSetIntegerValueField(ev, FIELD_MOUSE_DELTA_X, dx);
             CGEventSetIntegerValueField(ev, FIELD_MOUSE_DELTA_Y, dy);
         }
+        CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, SYNTHETIC_TAG);
         CGEventPost(HID_TAP, ev);
         CFRelease(ev);
     }
@@ -122,6 +177,7 @@ fn post_flags(mod_keycode: u16, flags: u64) -> Result<()> {
         }
         CGEventSetType(ev, FLAGS_CHANGED);
         CGEventSetFlags(ev, flags);
+        CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, SYNTHETIC_TAG);
         CGEventPost(HID_TAP, ev);
         CFRelease(ev);
     }
@@ -136,6 +192,7 @@ fn post_key(keycode: u16, down: bool, flags: u64) -> Result<()> {
             bail!("CGEventCreateKeyboardEvent returned null");
         }
         CGEventSetFlags(ev, flags);
+        CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, SYNTHETIC_TAG);
         CGEventPost(HID_TAP, ev);
         CFRelease(ev);
     }
@@ -151,6 +208,7 @@ fn post_unicode(chunk: &[u16]) -> Result<()> {
                 bail!("CGEventCreateKeyboardEvent returned null");
             }
             CGEventKeyboardSetUnicodeString(ev, chunk.len(), chunk.as_ptr());
+            CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, SYNTHETIC_TAG);
             CGEventPost(HID_TAP, ev);
             CFRelease(ev);
         }
@@ -165,10 +223,127 @@ fn post_scroll(lines: i32) -> Result<()> {
         if ev.is_null() {
             bail!("CGEventCreateScrollWheelEvent returned null");
         }
+        CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, SYNTHETIC_TAG);
         CGEventPost(HID_TAP, ev);
         CFRelease(ev);
     }
     Ok(())
+}
+
+struct TapState {
+    tap: *mut c_void,
+    start: Instant,
+    last_emit: Option<(f64, &'static str)>,
+    last_move_pos: Option<CGPoint>,
+    on_input: Box<dyn Fn(f64, &'static str) + Send>,
+}
+
+/// Passive CoreGraphics event-tap callback that ignores synthetic events from `act::perform` and emits rate-limited
+/// `(timestamp_s, kind)` notifications whenever the human physically clicks, drags, scrolls, types, or deliberately
+/// moves the mouse (>40 pt).
+unsafe extern "C" fn takeover_callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, user_info: *mut c_void) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    // Safety: `user_info` points to the heap-allocated `TapState` owned exclusively by this run-loop thread.
+    let state = unsafe { &mut *(user_info as *mut TapState) };
+    if kind == TAP_DISABLED_BY_TIMEOUT || kind == TAP_DISABLED_BY_USER_INPUT {
+        if !state.tap.is_null() {
+            unsafe { CGEventTapEnable(state.tap, true) };
+        }
+        return event;
+    }
+    if event.is_null() {
+        return event;
+    }
+    let tag = unsafe { CGEventGetIntegerValueField(event, FIELD_SOURCE_USER_DATA) };
+    if tag == SYNTHETIC_TAG || ACTING.load(Ordering::SeqCst) {
+        return event;
+    }
+    // Ignore macOS cursor-warp follow-up moves immediately after `act::perform` finishes.
+    let since_act_ms = epoch_ms().saturating_sub(LAST_ACT_END_MS.load(Ordering::SeqCst));
+    let label = match kind {
+        LEFT_DOWN | RIGHT_DOWN | LEFT_DRAGGED => "mouse",
+        SCROLL_WHEEL => "scroll",
+        KEY_DOWN => "key",
+        MOUSE_MOVED => {
+            if since_act_ms < 250 {
+                return event;
+            }
+            let pos = unsafe { CGEventGetLocation(event) };
+            let moved_far = match state.last_move_pos {
+                Some(prev) => (pos.x - prev.x).hypot(pos.y - prev.y) >= 40.0,
+                None => {
+                    state.last_move_pos = Some(pos);
+                    false
+                }
+            };
+            if !moved_far {
+                return event;
+            }
+            state.last_move_pos = Some(pos);
+            "move"
+        }
+        _ => return event,
+    };
+    let at = state.start.elapsed().as_secs_f64();
+    // Rate-limit to at most once per second unless escalating from a mere move to an explicit click/key/scroll.
+    let should_emit = match state.last_emit {
+        None => true,
+        Some((prev_t, prev_kind)) => (at - prev_t) >= 1.0 || (prev_kind == "move" && label != "move"),
+    };
+    if should_emit {
+        state.last_emit = Some((at, label));
+        (state.on_input)(at, label);
+    }
+    event
+}
+
+/// Starts a best-effort passive `CGEventTap` thread that reports physical user mouse/keyboard input for trace
+/// debugging. Silently no-ops if Accessibility permission is not granted.
+pub fn spawn_takeover_monitor(start: Instant, on_input: impl Fn(f64, &'static str) + Send + 'static) {
+    let _ = EPOCH.get_or_init(Instant::now);
+    std::thread::spawn(move || {
+        let mask: u64 = (1 << LEFT_DOWN)
+            | (1 << RIGHT_DOWN)
+            | (1 << MOUSE_MOVED)
+            | (1 << LEFT_DRAGGED)
+            | (1 << KEY_DOWN)
+            | (1 << SCROLL_WHEEL);
+        let state = Box::into_raw(Box::new(TapState {
+            tap: null_mut(),
+            start,
+            last_emit: None,
+            last_move_pos: None,
+            on_input: Box::new(on_input),
+        }));
+        // Safety: listen-only HID event tap attached to this dedicated thread's CFRunLoop.
+        unsafe {
+            let tap = CGEventTapCreate(
+                HID_TAP,
+                HEAD_INSERT_TAP,
+                TAP_OPTION_LISTEN_ONLY,
+                mask,
+                takeover_callback,
+                state as *mut c_void,
+            );
+            if tap.is_null() {
+                drop(Box::from_raw(state));
+                return;
+            }
+            (*state).tap = tap;
+            let source = CFMachPortCreateRunLoopSource(null(), tap, 0);
+            if source.is_null() {
+                CFRelease(tap);
+                drop(Box::from_raw(state));
+                return;
+            }
+            let rl = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            CFRunLoopRun();
+        }
+    });
 }
 
 /// Maps one normalized `0..=1000` coordinate from the `UNIT`-padded picture (`0..pic`) through the active captured
@@ -190,6 +365,7 @@ pub fn map_point(p: (u16, u16), picture: (usize, usize), capture: (usize, usize)
 /// Executes `action` on the live macOS desktop, mapping normalized `0..1000` coordinates through the padded picture
 /// and active capture dimensions to logical screen points.
 pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> Result<()> {
+    let _guard = ActingGuard::enter();
     let coord = |p: (u16, u16)| {
         let (x, y) = map_point(p, picture, capture, logical);
         CGPoint { x, y }

@@ -5,7 +5,7 @@ use crate::model::Positions;
 use crate::nn::{Linear, rotate_half, softmax_last};
 use crate::weights::Weights;
 use anyhow::{Result, ensure};
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 
 /// An RGB image, 8 bits per channel, rows from the top.
 #[derive(Clone, PartialEq)]
@@ -170,10 +170,7 @@ impl LayerNorm {
         if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
             return crate::cuda::layernorm(x, &self.scale, &self.shift, 1e-6);
         }
-        let wide = x.to_dtype(DType::F32)?;
-        let wide = wide.broadcast_sub(&wide.mean_keepdim(D::Minus1)?)?;
-        let y = crate::nn::rms(&wide, 1e-6)?.broadcast_mul(&self.scale)?.broadcast_add(&self.shift)?;
-        Ok(y.to_dtype(x.dtype())?)
+        crate::nn::layernorm_candle(x, &self.scale, &self.shift, 1e-6)
     }
 }
 
@@ -318,6 +315,54 @@ impl Vision {
         Ok((Tensor::from_vec(cos, shape, &self.device)?, Tensor::from_vec(sin, shape, &self.device)?))
     }
 
+    fn block_attn(&self, b: &Block, x: &Tensor, cos: &Tensor, sin: &Tensor, scale: f64) -> Result<Tensor> {
+        let n = x.dim(0)?;
+        let (heads, hidden) = (self.config.num_heads, self.config.hidden_size);
+        let dim = hidden / heads;
+        let qkv = b.qkv.forward(&b.norm1.forward(x)?)?;
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
+            let (q, k, v) = crate::cuda::vit_qkv_rope_split(&qkv, cos, sin, heads, dim)?;
+            let run_chunk = |qh: &Tensor, kh: &Tensor, vh: &Tensor| -> Result<Tensor> {
+                let w = qh.matmul(&kh.transpose(1, 2)?)?;
+                crate::cuda::softmax_scale_inplace(&w, scale)?;
+                Ok(w.matmul(vh)?)
+            };
+            // Cap attention score buffer to <= 256M elems (512 MB BF16): all 16 heads run in 1 batched GEMM
+            // for N <= 4096 (1280 full screen + all crops), and chunk cleanly on larger native frames.
+            let chunk = ((256 * 1024 * 1024) / (n * n).max(1)).clamp(1, heads);
+            let y = if chunk == heads {
+                run_chunk(&q, &k, &v)?
+            } else {
+                let parts = (0..heads)
+                    .step_by(chunk)
+                    .map(|h0| {
+                        let len = (heads - h0).min(chunk);
+                        run_chunk(&q.narrow(0, h0, len)?, &k.narrow(0, h0, len)?, &v.narrow(0, h0, len)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&parts, 0)?
+            };
+            return crate::cuda::vit_heads_to_tokens(&y);
+        }
+        let qkv = qkv.reshape((n, 3, heads, dim))?;
+        let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
+        let turn = |t: Tensor| -> Result<Tensor> {
+            let t = t.to_dtype(DType::F32)?;
+            let t = (t.broadcast_mul(cos)? + rotate_half(&t)?.broadcast_mul(sin)?)?.to_dtype(self.dtype)?;
+            Ok(t.transpose(0, 1)?.contiguous()?)
+        };
+        let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
+        // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
+        let ys = (0..heads)
+            .map(|h| {
+                let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
+                Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(&ys, 1)?)
+    }
+
     /// Turns one image into tokens, `[rows * cols / 4, text hidden size]`, or as many as `only` lists.
     pub fn encode(&self, p: &Patches) -> Result<Tensor> {
         let order = self.order(p.rows, p.cols, p.only.as_deref());
@@ -329,69 +374,7 @@ impl Vision {
         let (cos, sin) = self.rotation(&order)?;
         let scale = (dim as f64).powf(-0.5);
         for b in &self.blocks {
-            #[cfg(feature = "cuda")]
-            let attn_out = if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
-                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?;
-                let (q, k, v) = crate::cuda::vit_qkv_rope_split(&qkv, &cos, &sin, heads, dim)?;
-                // Cap attention score buffer to <= 256M elems (512 MB BF16): all 16 heads run in 1 batched GEMM
-                // for N <= 4096 (1280 full screen + all crops), and chunk cleanly on larger native frames.
-                let max_elems = 256 * 1024 * 1024;
-                let chunk = (max_elems / (n * n).max(1)).clamp(1, heads);
-                let y = if chunk == heads {
-                    let w = q.matmul(&k.transpose(1, 2)?)?;
-                    crate::cuda::softmax_scale_inplace(&w, scale)?;
-                    w.matmul(&v)?
-                } else {
-                    let mut parts = Vec::with_capacity(heads.div_ceil(chunk));
-                    let mut h0 = 0;
-                    while h0 < heads {
-                        let len = (heads - h0).min(chunk);
-                        let (qh, kh, vh) = (q.narrow(0, h0, len)?, k.narrow(0, h0, len)?, v.narrow(0, h0, len)?);
-                        let w = qh.matmul(&kh.transpose(1, 2)?)?;
-                        crate::cuda::softmax_scale_inplace(&w, scale)?;
-                        parts.push(w.matmul(&vh)?);
-                        h0 += len;
-                    }
-                    Tensor::cat(&parts, 0)?
-                };
-                crate::cuda::vit_heads_to_tokens(&y)?
-            } else {
-                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?.reshape((n, 3, heads, dim))?;
-                let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
-                let turn = |t: Tensor| -> Result<Tensor> {
-                    let t = t.to_dtype(DType::F32)?;
-                    let t = (t.broadcast_mul(&cos)? + rotate_half(&t)?.broadcast_mul(&sin)?)?.to_dtype(self.dtype)?;
-                    Ok(t.transpose(0, 1)?.contiguous()?)
-                };
-                let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
-                // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
-                let ys = (0..heads)
-                    .map(|h| {
-                        let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
-                        Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Tensor::cat(&ys, 1)?
-            };
-            #[cfg(not(feature = "cuda"))]
-            let attn_out = {
-                let qkv = b.qkv.forward(&b.norm1.forward(&x)?)?.reshape((n, 3, heads, dim))?;
-                let part = |i: usize| -> Result<Tensor> { Ok(qkv.narrow(1, i, 1)?.squeeze(1)?.contiguous()?) };
-                let turn = |t: Tensor| -> Result<Tensor> {
-                    let t = t.to_dtype(DType::F32)?;
-                    let t = (t.broadcast_mul(&cos)? + rotate_half(&t)?.broadcast_mul(&sin)?)?.to_dtype(self.dtype)?;
-                    Ok(t.transpose(0, 1)?.contiguous()?)
-                };
-                let (q, k, v) = (turn(part(0)?)?, turn(part(1)?)?, part(2)?.transpose(0, 1)?.contiguous()?);
-                // One head at a time: comparing every patch with every other for all heads at once needs gigabytes.
-                let ys = (0..heads)
-                    .map(|h| {
-                        let w = (q.get(h)?.matmul(&k.get(h)?.t()?.contiguous()?)? * scale)?;
-                        Ok(softmax_last(&w)?.matmul(&v.get(h)?)?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Tensor::cat(&ys, 1)?
-            };
+            let attn_out = self.block_attn(b, &x, &cos, &sin, scale)?;
             x = (x + b.proj.forward(&attn_out)?)?;
             let y = b.fc1.forward(&b.norm2.forward(&x)?)?.gelu()?;
             x = (x + b.fc2.forward(&y)?)?;

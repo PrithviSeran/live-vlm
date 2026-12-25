@@ -290,10 +290,12 @@ impl Action {
     }
 
     /// The places on screen that have to look the way they did when the model decided.
+    /// For a drag, only the grab point `a` must stay intact; background pixels changing at the drop point `b`
+    /// (such as a terminal or clock) should not cancel moving a window there.
     pub fn targets(&self) -> Vec<Point> {
         match *self {
             Action::Click(p) | Action::Double(p) | Action::Right(p) => vec![p],
-            Action::Drag(a, b) => vec![a, b],
+            Action::Drag(a, _) => vec![a],
             _ => vec![],
         }
     }
@@ -348,6 +350,7 @@ mod tests {
         );
         assert_eq!(Action::Key(vec!["cmd".into(), "s".into()]).call(), "\n<function=key>\n<parameter=keys>\n[\"cmd\", \"s\"]\n</parameter>\n</function>\n");
         assert_eq!(Action::Key(vec!["cmd".into(), "s".into()]).short(), "key cmd+s");
+        assert_eq!(Action::Drag((800, 155), (300, 155)).targets(), vec![(800, 155)]);
     }
 
     #[test]

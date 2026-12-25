@@ -30,18 +30,22 @@ use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Vision};
 use engine::weights::{Weights, place};
 use engine::hear::Ears;
+use engine::speak::{VoiceCmd, VoiceConfig, VoiceHandle, spawn_voice};
 use engine::wire::{Arrived, Receiver, send};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut speed, mut record, mut port, mut again) = (1.0, None, 7878, None);
+    let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
+    let (mut voice_dir, mut voice_device, mut voice_dtype) = (None, None, None);
+    let mut voice_cfg = VoiceConfig::default();
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think) = (None, None, None, None, None);
     while let Some(a) = args.next() {
         if a == "--once" {
@@ -56,14 +60,26 @@ fn main() -> Result<()> {
             live = true;
             continue;
         }
+        if a == "--tts-greedy" {
+            voice_cfg.greedy = true;
+            continue;
+        }
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
             "--speed" => speed = value()?.parse()?,
             "--record" => record = Some(PathBuf::from(value()?)),
+            "--trace-dir" => trace_dir = Some(PathBuf::from(value()?)),
             "--port" => port = value()?.parse()?,
             "replay" => again = Some(PathBuf::from(value()?)),
             "--model" => model = Some(PathBuf::from(value()?)),
             "--ears" => ears = Some(PathBuf::from(value()?)),
+            "--voice" => voice_dir = Some(PathBuf::from(value()?)),
+            "--voice-device" => voice_device = Some(value()?),
+            "--voice-dtype" => voice_dtype = Some(value()?),
+            "--speaker" => voice_cfg.speaker = value()?,
+            "--tts-lang" => voice_cfg.language = value()?,
+            "--tts-instruct" => voice_cfg.instruct = Some(value()?),
+            "--tts-min-words" => voice_cfg.min_words = value()?.parse()?,
             "--answers" => answers = Some(PathBuf::from(value()?)),
             "--device" => device = value()?,
             "--dtype" => dtype = value()?,
@@ -105,6 +121,13 @@ fn main() -> Result<()> {
 
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let ears = ears.map(|folder| listen(&folder, &device)).transpose()?;
+    let voice = voice_dir
+        .map(|folder| {
+            let vdev = voice_device.as_deref().unwrap_or(&device);
+            let vdt = voice_dtype.as_deref().unwrap_or(&dtype);
+            spawn_voice(&folder, vdev, vdt, voice_cfg.clone())
+        })
+        .transpose()?;
     let Some(dir) = model else {
         // With `--answers`, each client in turn is taken to play the next case in that folder, and the stand-in gets
         // it right. That tries everything round the model, end to end, with nothing left to chance.
@@ -122,7 +145,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, &listener, Some(speeds), ears.as_ref()) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref()) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -143,7 +166,7 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, &listener, None, ears.as_ref()) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref()) {
             println!("\nthat session ended with an error: {e:#}");
         }
     }
@@ -268,11 +291,24 @@ impl Drop for Shown {
     }
 }
 
+/// One item delivered from the client or ears into the engine's FIFO queue.
+enum Incoming {
+    Event(Event),
+    PassiveFrame(Frame),
+    UserInput { at: f64, kind: String },
+}
+
 /// Work for the ears.
 enum Sound {
     /// A client has connected. What is heard from now on is theirs: words go to their conversation, and straight back
     /// to them as well.
-    Client { events: mpsc::Sender<Event>, back: Arc<Mutex<TcpStream>>, start: Instant },
+    Client {
+        events: mpsc::Sender<Incoming>,
+        back: Arc<Mutex<TcpStream>>,
+        start: Instant,
+        epoch: Arc<AtomicU64>,
+        voice: Option<VoiceHandle>,
+    },
     Heard(Vec<f32>),
 }
 
@@ -301,17 +337,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start } => {
+                Sound::Client { events, back, start, epoch, voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, voice)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
-                    let Some((events, back, start)) = &client else { continue };
+                    let Some((events, back, start, epoch, voice)) = &client else { continue };
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -339,6 +375,12 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                         match &event {
                             Event::Word(word) => {
                                 println!("\n[{:7.2}] heard: {word}", start.elapsed().as_secs_f64());
+                                // Immediately cancel any in-flight TTS playback without waiting for Qwen4's step.
+                                if let Some(v) = voice {
+                                    let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                                    let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
+                                }
                                 let _ = send(&mut *back.lock().unwrap(), &Out::Word(word.clone()), &[]);
                             }
                             Event::Pause => {
@@ -346,7 +388,7 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                             }
                             _ => {}
                         }
-                        let _ = events.send(event);
+                        let _ = events.send(Incoming::Event(event));
                     }
                 }
             }
@@ -356,19 +398,195 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
     Ok(to_ears)
 }
 
+/// Structured JSONL trace writer for live sessions (`--trace-dir`), flushed after every event so failure patterns
+/// can be inspected even after Ctrl+C or mid-session disconnect.
+struct LiveTrace {
+    file: BufWriter<std::fs::File>,
+    heard_buf: String,
+    thought_buf: String,
+    said_buf: String,
+    actions_buf: Vec<serde_json::Value>,
+    cancelled_buf: Vec<String>,
+    turn_start: Option<f64>,
+}
+
+impl LiveTrace {
+    fn open(dir: &Path, visit: usize) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("session-{ts}-v{visit}.jsonl"));
+        println!("saving live trace to {}", path.display());
+        let file = BufWriter::new(std::fs::File::create(&path)?);
+        Ok(Self {
+            file,
+            heard_buf: String::new(),
+            thought_buf: String::new(),
+            said_buf: String::new(),
+            actions_buf: vec![],
+            cancelled_buf: vec![],
+            turn_start: None,
+        })
+    }
+
+    fn write(&mut self, v: serde_json::Value) {
+        if writeln!(self.file, "{v}").is_ok() {
+            let _ = self.file.flush();
+        }
+    }
+
+    fn on_event(&mut self, e: &Event, t_s: f64) {
+        match e {
+            Event::Typed(text) => {
+                // Mirror Stream::read_words: typed input closes any in-progress spoken utterance first.
+                let partial = std::mem::take(&mut self.heard_buf);
+                if !partial.trim().is_empty() {
+                    self.write(serde_json::json!({ "event": "user", "t_s": t_s, "kind": "heard", "text": partial.trim(), "partial": true }));
+                }
+                self.write(serde_json::json!({ "event": "user", "t_s": t_s, "kind": "typed", "text": text }));
+            }
+            Event::Heard(text) => self.write(serde_json::json!({ "event": "user", "t_s": t_s, "kind": "heard", "text": text })),
+            Event::Word(w) => {
+                if !self.heard_buf.is_empty() {
+                    self.heard_buf.push(' ');
+                }
+                self.heard_buf.push_str(w);
+            }
+            Event::Pause => {
+                let text = std::mem::take(&mut self.heard_buf);
+                if !text.trim().is_empty() {
+                    self.write(serde_json::json!({ "event": "user", "t_s": t_s, "kind": "heard", "text": text.trim() }));
+                }
+            }
+            Event::Performed { id, at } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "performed", "at": at })),
+            Event::Refused { id, why } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "refused", "why": why })),
+            Event::Held { id } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "held" })),
+            Event::Frame(_) => {}
+        }
+    }
+
+    fn on_out(&mut self, o: &Out, t_s: f64, openings: &[engine::stream::Opening], compactions: usize, context_tokens: usize) {
+        match o {
+            Out::Think(s) => {
+                self.turn_start.get_or_insert(t_s);
+                self.thought_buf.push_str(s);
+            }
+            Out::Say(s) => {
+                self.turn_start.get_or_insert(t_s);
+                self.said_buf.push_str(s);
+            }
+            Out::Act { id, action } => {
+                self.turn_start.get_or_insert(t_s);
+                self.actions_buf.push(serde_json::json!({ "id": id, "short": action.short(), "action": action }));
+            }
+            Out::Cancelled(why) => {
+                self.cancelled_buf.push(why.clone());
+            }
+            Out::End | Out::Quiet => {
+                let said = std::mem::take(&mut self.said_buf);
+                let thought = std::mem::take(&mut self.thought_buf);
+                let actions = std::mem::take(&mut self.actions_buf);
+                let cancelled = std::mem::take(&mut self.cancelled_buf);
+                let opening = openings.last();
+                let fallback_start = self.turn_start.take();
+                // Prefer true opening duration (`until - at`) so tool-only turns under adaptive:0 aren't under-reported.
+                let duration_s = opening
+                    .map(|op| (op.until - op.at).max(0.0))
+                    .unwrap_or_else(|| fallback_start.map_or(0.0, |s| (t_s - s).max(0.0)));
+                let tts_issues = engine::behave::detect_tts_issues(&said);
+                let spoken_words = said.split_whitespace().count();
+                self.write(serde_json::json!({
+                    "event": "turn",
+                    "t_s": t_s,
+                    "duration_s": duration_s,
+                    "quiet": matches!(o, Out::Quiet),
+                    "thought": thought,
+                    "said": said,
+                    "spoken_words": spoken_words,
+                    "tts_issues": tts_issues,
+                    "actions": actions,
+                    "cancelled": cancelled,
+                    "opening": opening,
+                    "compactions": compactions,
+                    "context_tokens": context_tokens,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_pending(&mut self, t_s: f64, compactions: usize, context_tokens: usize) {
+        let partial = std::mem::take(&mut self.heard_buf);
+        if !partial.trim().is_empty() {
+            self.write(serde_json::json!({ "event": "user", "t_s": t_s, "kind": "heard", "text": partial.trim(), "partial": true }));
+        }
+        let has_turn = self.turn_start.is_some()
+            || !self.said_buf.is_empty()
+            || !self.thought_buf.is_empty()
+            || !self.actions_buf.is_empty()
+            || !self.cancelled_buf.is_empty();
+        if has_turn {
+            let said = std::mem::take(&mut self.said_buf);
+            let thought = std::mem::take(&mut self.thought_buf);
+            let actions = std::mem::take(&mut self.actions_buf);
+            let cancelled = std::mem::take(&mut self.cancelled_buf);
+            let duration_s = self.turn_start.take().map_or(0.0, |s| (t_s - s).max(0.0));
+            let tts_issues = engine::behave::detect_tts_issues(&said);
+            let spoken_words = said.split_whitespace().count();
+            self.write(serde_json::json!({
+                "event": "turn",
+                "t_s": t_s,
+                "duration_s": duration_s,
+                "quiet": false,
+                "incomplete": true,
+                "thought": thought,
+                "said": said,
+                "spoken_words": spoken_words,
+                "tts_issues": tts_issues,
+                "actions": actions,
+                "cancelled": cancelled,
+                "compactions": compactions,
+                "context_tokens": context_tokens,
+            }));
+        }
+    }
+}
+
 /// One client, from when it connects until it leaves. `speeds` are the stand-in's, for its report.
-fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<Recorder>, listener: &TcpListener, speeds: Option<Speeds>, ears: Option<&mpsc::Sender<Sound>>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn serve<M: Mind>(
+    mind: M,
+    tok: Arc<Tokenizer>,
+    set: Settings,
+    recorder: Option<Recorder>,
+    trace_dir: Option<&Path>,
+    visit: usize,
+    listener: &TcpListener,
+    speeds: Option<Speeds>,
+    ears: Option<&mpsc::Sender<Sound>>,
+    voice: Option<&VoiceHandle>,
+) -> Result<()> {
     let (client, _) = listener.accept()?;
     client.set_nodelay(true)?;
+    let mut tracer = trace_dir.map(|d| LiveTrace::open(d, visit)).transpose()?;
     let start = Instant::now();
     send(&mut &client, &Out::Hello, &[])?;
     let mut from_client = std::io::BufReader::new(client.try_clone()?);
-    // The ears write to the client as well, so each message goes out whole.
+    // The ears and voice write to the client as well, so each message goes out whole.
     let to_client = Arc::new(Mutex::new(client));
-    let (tx, rx) = mpsc::channel::<Event>();
+    let active_epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel::<Incoming>();
     let mut receiver = Receiver::default();
+    if let Some(voice) = voice {
+        voice.tx.send(VoiceCmd::Client { back: to_client.clone(), epoch: active_epoch.clone(), start })?;
+    }
     if let Some(ears) = ears {
-        ears.send(Sound::Client { events: tx.clone(), back: to_client.clone(), start })?;
+        ears.send(Sound::Client {
+            events: tx.clone(),
+            back: to_client.clone(),
+            start,
+            epoch: active_epoch.clone(),
+            voice: voice.cloned(),
+        })?;
     }
     let ears = ears.cloned();
     // The ears hold on to the way into this conversation, so the client leaving has to be said outright.
@@ -384,9 +602,11 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
                     ahead = start.elapsed().as_secs_f64() - at;
                     true
                 }
-                (Arrived::Event(Event::Frame(f)), _) => tx.send(Event::Frame(Frame { at: f.at + ahead, image: f.image })).is_ok(),
-                (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Event::Performed { id, at: at + ahead }).is_ok(),
-                (Arrived::Event(e), _) => tx.send(e).is_ok(),
+                (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + ahead, image: f.image }))).is_ok(),
+                (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + ahead, image: f.image })).is_ok(),
+                (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + ahead })).is_ok(),
+                (Arrived::UserInput { at, kind }, _) => tx.send(Incoming::UserInput { at: at + ahead, kind }).is_ok(),
+                (Arrived::Event(e), _) => tx.send(Incoming::Event(e)).is_ok(),
                 (Arrived::Sound(samples), Some(ears)) => ears.send(Sound::Heard(samples)).is_ok(),
                 (Arrived::Sound(_), None) => {
                     if !std::mem::replace(&mut told, true) {
@@ -405,13 +625,25 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
     let system = prompt::tokens_with_effort(&tok, pmode, effort);
+    if let Some(tr) = &mut tracer {
+        tr.write(serde_json::json!({
+            "event": "session_start",
+            "frame_mode": format!("{:?}", set.frame_mode),
+            "think_mode": format!("{:?}", set.think_mode),
+            "diff_threshold": set.diff_threshold,
+            "compact_idle_tokens": set.compact_idle_tokens,
+            "compact_hard_tokens": set.compact_hard_tokens,
+            "quiet_when_idle": set.quiet_when_idle,
+        }));
+    }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;
     let mut meter = Meter::default();
     let mut reads: Vec<(f64, Timing)> = vec![];
-    let (mut received, mut last_seen) = (0, None);
+    let (mut received, mut last_frames_read, mut last_compactions) = (0usize, 0usize, 0usize);
     let now = || start.elapsed().as_secs_f64();
     let mut next = None;
-    while !gone.load(std::sync::atomic::Ordering::Relaxed) {
+    let mut broken = false;
+    while !gone.load(std::sync::atomic::Ordering::Relaxed) && !broken {
         // Take in everything that has arrived, then do one piece of work.
         let waiting = match next.take() {
             Some(t) => match rx.recv_timeout(t) {
@@ -421,33 +653,120 @@ fn serve<M: Mind>(mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<
             },
             None => None,
         };
-        for e in waiting.into_iter().chain(rx.try_iter()) {
-            received += matches!(e, Event::Frame(_)) as usize;
-            meter.arrived(&e, now(), stream.writing());
-            stream.deliver(e, now())?;
+        for item in waiting.into_iter().chain(rx.try_iter()) {
+            let t = now();
+            match item {
+                Incoming::Event(e) => {
+                    if matches!(e, Event::Typed(_) | Event::Heard(_)) {
+                        if let Some(v) = voice {
+                            let new_epoch = active_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
+                            let _ = send(&mut *to_client.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
+                        }
+                    }
+                    received += matches!(e, Event::Frame(_)) as usize;
+                    if let Some(tr) = &mut tracer {
+                        tr.on_event(&e, t);
+                    }
+                    meter.arrived(&e, t, stream.writing());
+                    stream.deliver(e, t)?;
+                }
+                Incoming::PassiveFrame(f) => {
+                    received += 1;
+                    stream.ingest_video_frame(f, t)?;
+                }
+                Incoming::UserInput { at, kind } => {
+                    println!("\n[{t:7.2}] [user takeover: {kind}]");
+                    if let Some(tr) = &mut tracer {
+                        tr.write(serde_json::json!({
+                            "event": "user_takeover",
+                            "t_s": t,
+                            "at": at,
+                            "kind": kind,
+                        }));
+                    }
+                }
+            }
         }
         let began = now();
         let (worked, out) = stream.step(began)?;
+        let after = now();
         if worked {
-            meter.stepped(now() - began, &out, now(), stream.seen(), stream.writing(), &stream.openings);
+            meter.stepped(after - began, &out, after, stream.seen(), stream.writing(), &stream.openings);
+        }
+        if stream.compactions > last_compactions {
+            last_compactions = stream.compactions;
+            if let Some(tr) = &mut tracer {
+                tr.write(serde_json::json!({
+                    "event": "compaction",
+                    "t_s": after,
+                    "count": stream.compactions,
+                    "context_tokens_after": stream.mind.context_tokens(),
+                }));
+            }
         }
         for o in &out {
+            if let Some(tr) = &mut tracer {
+                tr.on_out(o, after, &stream.openings, stream.compactions, stream.mind.context_tokens());
+            }
+            if let Some(v) = voice {
+                match o {
+                    Out::Say(text) => {
+                        let epoch = active_epoch.load(Ordering::Acquire);
+                        let _ = v.tx.send(VoiceCmd::Text { epoch, text: text.clone() });
+                    }
+                    Out::End => {
+                        let epoch = active_epoch.load(Ordering::Acquire);
+                        let _ = v.tx.send(VoiceCmd::Flush { epoch });
+                    }
+                    _ => {}
+                }
+            }
             if send(&mut *to_client.lock().unwrap(), o, &[]).is_err() {
+                broken = true;
                 break;
             }
         }
-        if stream.seen().map(|s| s.at) != last_seen {
-            last_seen = stream.seen().map(|s| s.at);
-            reads.extend(stream.seen().map(|s| (now(), s)));
+        if stream.frames_read != last_frames_read {
+            last_frames_read = stream.frames_read;
+            if let Some(seen) = stream.seen() {
+                if let Some(tr) = &mut tracer {
+                    let latest = stream.regions().iter().enumerate().rev().find_map(|(id, r)| r.map(|rect| (id, rect.box_1000)));
+                    tr.write(serde_json::json!({
+                        "event": "frame_read",
+                        "t_s": after,
+                        "frame_at": seen.at,
+                        "squares": seen.squares,
+                        "held": seen.held.map(|h| format!("{h:?}")),
+                        "regions_len": stream.regions().len(),
+                        "latest_region": latest,
+                        "context_tokens": stream.mind.context_tokens(),
+                    }));
+                }
+                reads.push((after, seen));
+            }
             if reads.len().is_multiple_of(100) {
                 println!("frames {} to {}: {}", reads.len() - 99, reads.len(), lag(&reads[reads.len() - 100..]));
             }
         }
-        if !worked {
+        if !worked && !broken {
             next = Some(stream.wake().map_or(Duration::from_millis(500), |w| Duration::from_secs_f64((w - now()).clamp(0.0005, 0.5))));
         }
     }
     let seconds = now();
+    if let Some(tr) = &mut tracer {
+        tr.flush_pending(seconds, stream.compactions, stream.mind.context_tokens());
+        tr.write(serde_json::json!({
+            "event": "session_end",
+            "t_s": seconds,
+            "frames_received": received,
+            "frames_read": reads.len(),
+            "dropped_frames": stream.dropped_frames,
+            "actions": meter.acts,
+            "compactions": stream.compactions,
+            "final_context_tokens": stream.mind.context_tokens(),
+        }));
+    }
     println!(
         "\nran {seconds:.0} s: {received} frames received, {} read, {} skipped because a newer one came first, {} actions, {} compactions (final context {} tokens)",
         reads.len(), stream.dropped_frames, meter.acts, stream.compactions, stream.mind.context_tokens()

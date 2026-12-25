@@ -5,14 +5,6 @@
 
 namespace {
 
-__device__ __forceinline__ float warp_reduce_max(float val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
-    }
-    return val;
-}
-
 template <typename T>
 __global__ void layernorm_kernel(
     const T* __restrict__ x,
@@ -27,26 +19,12 @@ __global__ void layernorm_kernel(
     const T* row_x = x + row * n;
     T* row_out = out + row * n;
 
-    __shared__ float smem[8];
-    __shared__ float s_val;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int nwarps = blockDim.x >> 5;
-
     // Pass 1: exact FP32 mean.
     float sum = 0.0f;
     for (size_t j = threadIdx.x; j < n; j += blockDim.x) {
         sum += qwen4::to_f32(row_x[j]);
     }
-    sum = qwen4::warp_reduce_sum(sum);
-    if (lane == 0) smem[warp] = sum;
-    __syncthreads();
-
-    float total = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) total = qwen4::warp_reduce_sum(total);
-    if (threadIdx.x == 0) s_val = total / static_cast<float>(cols);
-    __syncthreads();
-    const float mean = s_val;
+    const float mean = qwen4::block_reduce_sum(sum) / static_cast<float>(cols);
 
     // Pass 2: exact FP32 variance around mean (avoids catastrophic cancellation).
     float sum_sq = 0.0f;
@@ -54,15 +32,7 @@ __global__ void layernorm_kernel(
         const float d = qwen4::to_f32(row_x[j]) - mean;
         sum_sq += d * d;
     }
-    sum_sq = qwen4::warp_reduce_sum(sum_sq);
-    if (lane == 0) smem[warp] = sum_sq;
-    __syncthreads();
-
-    float total_sq = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) total_sq = qwen4::warp_reduce_sum(total_sq);
-    if (threadIdx.x == 0) s_val = 1.0f / sqrtf(total_sq / static_cast<float>(cols) + eps);
-    __syncthreads();
-    const float inv = s_val;
+    const float inv = 1.0f / sqrtf(qwen4::block_reduce_sum(sum_sq) / static_cast<float>(cols) + eps);
 
     // Pass 3: affine output.
     for (size_t j = threadIdx.x; j < n; j += blockDim.x) {
@@ -128,27 +98,13 @@ __global__ void softmax_scale_inplace_kernel(
     const size_t n = static_cast<size_t>(cols);
     T* row_ptr = data + row * n;
 
-    __shared__ float smem[16];
-    __shared__ float s_val;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int nwarps = blockDim.x >> 5;
-
     // Pass 1: row max (strictly -INFINITY init so all-negative rows work).
     float local_max = -INFINITY;
     for (size_t j = threadIdx.x; j < n; j += blockDim.x) {
         const float v = qwen4::to_f32(row_ptr[j]) * scale;
         local_max = fmaxf(local_max, v);
     }
-    local_max = warp_reduce_max(local_max);
-    if (lane == 0) smem[warp] = local_max;
-    __syncthreads();
-
-    float row_max = (threadIdx.x < nwarps) ? smem[threadIdx.x] : -INFINITY;
-    if (warp == 0) row_max = warp_reduce_max(row_max);
-    if (threadIdx.x == 0) s_val = row_max;
-    __syncthreads();
-    row_max = s_val;
+    const float row_max = qwen4::block_reduce_max(local_max);
 
     if (!isfinite(row_max) && row_max < 0.0f) {
         for (size_t j = threadIdx.x; j < n; j += blockDim.x) {
@@ -163,15 +119,8 @@ __global__ void softmax_scale_inplace_kernel(
         const float v = qwen4::to_f32(row_ptr[j]) * scale;
         local_sum += expf(v - row_max);
     }
-    local_sum = qwen4::warp_reduce_sum(local_sum);
-    if (lane == 0) smem[warp] = local_sum;
-    __syncthreads();
-
-    float row_sum = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) row_sum = qwen4::warp_reduce_sum(row_sum);
-    if (threadIdx.x == 0) s_val = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
-    __syncthreads();
-    const float inv_sum = s_val;
+    const float row_sum = qwen4::block_reduce_sum(local_sum);
+    const float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
 
     // Pass 3: normalize and write back.
     for (size_t j = threadIdx.x; j < n; j += blockDim.x) {
@@ -192,12 +141,6 @@ __global__ void softmax_scale_inplace_bf16_vec8_kernel(
     const size_t n8 = n >> 3;
     uint4* row_vec = reinterpret_cast<uint4*>(data + row * n);
 
-    __shared__ float smem[16];
-    __shared__ float s_val;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int nwarps = blockDim.x >> 5;
-
     float vals[8];
     const bool active = static_cast<size_t>(threadIdx.x) < n8;
     float local_max = -INFINITY;
@@ -212,15 +155,7 @@ __global__ void softmax_scale_inplace_bf16_vec8_kernel(
             local_max = fmaxf(local_max, fmaxf(vals[2 * k], vals[2 * k + 1]));
         }
     }
-    local_max = warp_reduce_max(local_max);
-    if (lane == 0) smem[warp] = local_max;
-    __syncthreads();
-
-    float row_max = (threadIdx.x < nwarps) ? smem[threadIdx.x] : -INFINITY;
-    if (warp == 0) row_max = warp_reduce_max(row_max);
-    if (threadIdx.x == 0) s_val = row_max;
-    __syncthreads();
-    row_max = s_val;
+    const float row_max = qwen4::block_reduce_max(local_max);
 
     if (!isfinite(row_max) && row_max < 0.0f) {
         if (active) {
@@ -237,15 +172,8 @@ __global__ void softmax_scale_inplace_bf16_vec8_kernel(
             local_sum += vals[k];
         }
     }
-    local_sum = qwen4::warp_reduce_sum(local_sum);
-    if (lane == 0) smem[warp] = local_sum;
-    __syncthreads();
-
-    float row_sum = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) row_sum = qwen4::warp_reduce_sum(row_sum);
-    if (threadIdx.x == 0) s_val = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
-    __syncthreads();
-    const float inv_sum = s_val;
+    const float row_sum = qwen4::block_reduce_sum(local_sum);
+    const float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
 
     if (active) {
         uint4 out_raw;
@@ -280,17 +208,10 @@ __global__ void vit_heads_to_tokens_kernel(
     }
 }
 
-int pick_threads(int n) {
-    if (n >= 256) return 256;
-    if (n >= 128) return 128;
-    if (n >= 64) return 64;
-    return 32;
-}
-
 template <typename T>
 int launch_layernorm(const T* x, const float* scale, const float* shift, T* out, int rows, int cols, float eps, cudaStream_t stream) {
     if (rows <= 0 || cols <= 0) return static_cast<int>(cudaSuccess);
-    layernorm_kernel<T><<<rows, pick_threads(cols), 0, stream>>>(x, scale, shift, out, cols, eps);
+    layernorm_kernel<T><<<rows, qwen4::pick_threads(cols), 0, stream>>>(x, scale, shift, out, cols, eps);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -300,24 +221,21 @@ int launch_vit_qkv_rope_split(
     int n_tokens, int heads, int dim, cudaStream_t stream
 ) {
     if (n_tokens <= 0 || heads <= 0 || dim <= 0) return static_cast<int>(cudaSuccess);
-    const int blocks = heads * n_tokens;
-    const int threads = pick_threads(dim >> 1);
-    vit_qkv_rope_split_kernel<T><<<blocks, threads, 0, stream>>>(qkv, cos_tab, sin_tab, q_out, k_out, v_out, n_tokens, heads, dim);
+    vit_qkv_rope_split_kernel<T><<<heads * n_tokens, qwen4::pick_threads(dim >> 1), 0, stream>>>(qkv, cos_tab, sin_tab, q_out, k_out, v_out, n_tokens, heads, dim);
     return static_cast<int>(cudaGetLastError());
 }
 
 template <typename T>
 int launch_softmax_scale_inplace(T* data, int rows, int cols, float scale, cudaStream_t stream) {
     if (rows <= 0 || cols <= 0) return static_cast<int>(cudaSuccess);
-    softmax_scale_inplace_kernel<T><<<rows, pick_threads(cols), 0, stream>>>(data, cols, scale);
+    softmax_scale_inplace_kernel<T><<<rows, qwen4::pick_threads(cols), 0, stream>>>(data, cols, scale);
     return static_cast<int>(cudaGetLastError());
 }
 
 template <typename T>
 int launch_vit_heads_to_tokens(const T* src, T* dst, int heads, int n_tokens, int dim, cudaStream_t stream) {
     if (heads <= 0 || n_tokens <= 0 || dim <= 0) return static_cast<int>(cudaSuccess);
-    const int blocks = heads * n_tokens;
-    vit_heads_to_tokens_kernel<T><<<blocks, pick_threads(dim), 0, stream>>>(src, dst, heads, n_tokens, dim);
+    vit_heads_to_tokens_kernel<T><<<heads * n_tokens, qwen4::pick_threads(dim), 0, stream>>>(src, dst, heads, n_tokens, dim);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -348,11 +266,7 @@ int qwen4_softmax_scale_inplace_f32(float* data, int rows, int cols, float scale
 int qwen4_softmax_scale_inplace_bf16(__nv_bfloat16* data, int rows, int cols, float scale, cudaStream_t stream) {
     if (rows <= 0 || cols <= 0) return static_cast<int>(cudaSuccess);
     if ((cols & 7) == 0 && cols <= 4096 && (reinterpret_cast<uintptr_t>(data) & 15u) == 0) {
-        const int n8 = cols >> 3;
-        int threads = 32;
-        while (threads < n8 && threads < 512) {
-            threads <<= 1;
-        }
+        const int threads = qwen4::next_pow2_clamped(cols >> 3, 512);
         softmax_scale_inplace_bf16_vec8_kernel<<<rows, threads, 0, stream>>>(data, cols, scale);
         return static_cast<int>(cudaGetLastError());
     }

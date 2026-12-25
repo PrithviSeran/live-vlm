@@ -4,7 +4,7 @@
 //! contiguous `active_buf` (~64.6 MB on Qwen4) so every `Session::snapshot`, `rollback`, `set_base`, and `restart`
 //! executes as a single async D2D `cudaMemcpyAsync` (~36 us on H200) without ever changing active GPU pointers.
 
-use super::{alloc_slice, check_cuda, memcpy_d2d_async, set_device, slice_mut_ptr, storage_const_ptr, stream_ptr};
+use super::{alloc_slice, memcpy_d2d_async, set_device, slice_mut_ptr, storage_const_ptr, stream_ptr};
 use anyhow::{Result, bail, ensure};
 use candle_core::backend::BackendDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
@@ -115,45 +115,21 @@ impl CudaStateLayout {
         let ngram_conv_bytes = ngram_shape.map_or(0, |(h, w)| h * w * dtype_bytes);
 
         let mut off = 0usize;
-        let mut rec_mem_offsets = Vec::with_capacity(num_rec);
-        for _ in 0..num_rec {
-            off = align_up(off, ALIGN_BYTES);
-            rec_mem_offsets.push(off);
-            off += rec_mem_bytes;
-        }
-        let mut rec_conv_offsets = Vec::with_capacity(num_rec);
-        for _ in 0..num_rec {
-            off = align_up(off, ALIGN_BYTES);
-            rec_conv_offsets.push(off);
-            off += rec_conv_bytes;
-        }
-        let ngram_conv_offset = if ngram_shape.is_some() {
+        let mut alloc_off = |bytes: usize| -> usize {
             off = align_up(off, ALIGN_BYTES);
             let o = off;
-            off += ngram_conv_bytes;
-            Some(o)
-        } else {
-            None
+            off += bytes;
+            o
         };
-        let mut attn_tail_offsets = Vec::with_capacity(num_attn);
-        for _ in 0..num_attn {
-            off = align_up(off, ALIGN_BYTES);
-            attn_tail_offsets.push(off);
-            off += attn_tail_bytes;
-        }
-        off = align_up(off, ALIGN_BYTES);
-        let last_hidden_offset = off;
+        let rec_mem_offsets = (0..num_rec).map(|_| alloc_off(rec_mem_bytes)).collect();
+        let rec_conv_offsets = (0..num_rec).map(|_| alloc_off(rec_conv_bytes)).collect();
+        let ngram_conv_offset = ngram_shape.map(|_| alloc_off(ngram_conv_bytes));
+        let attn_tail_offsets = (0..num_attn).map(|_| alloc_off(attn_tail_bytes)).collect();
+        let last_hidden_offset = alloc_off(hidden * dtype_bytes);
         let last_hidden_bytes = hidden * dtype_bytes;
-        off += last_hidden_bytes;
         let pending_h_bytes = if has_mtp { hc_count * hidden * dtype_bytes } else { 0 };
         let (pending_h_offset, mtp_tail_offset) = if has_mtp {
-            off = align_up(off, ALIGN_BYTES);
-            let ph = off;
-            off += pending_h_bytes;
-            off = align_up(off, ALIGN_BYTES);
-            let mt = off;
-            off += attn_tail_bytes;
-            (Some(ph), Some(mt))
+            (Some(alloc_off(pending_h_bytes)), Some(alloc_off(attn_tail_bytes)))
         } else {
             (None, None)
         };
@@ -265,21 +241,23 @@ impl CudaState {
         })
     }
 
-    /// Copies a `[1, hc_count * hidden]` CUDA tensor into `active_buf.pending_h`.
-    pub fn set_pending_h(&mut self, t: &Tensor) -> Result<()> {
-        let Some(off) = self.layout.pending_h_offset else { return Ok(()) };
-        let wide = self.layout.hc_count * self.layout.hidden;
+    fn copy_into_active(&mut self, t: &Tensor, cols: usize, offset: usize, bytes: usize, label: &str) -> Result<()> {
         let t = if t.is_contiguous() { t.clone() } else { t.contiguous()? };
-        ensure!(t.dtype() == self.layout.dtype && t.dims() == [1, wide], "set_pending_h shape/dtype mismatch");
+        ensure!(t.dtype() == self.layout.dtype && t.dims() == [1, cols], "{label} shape/dtype mismatch");
         set_device(&self.dev)?;
         let stream = self.dev.cuda_stream();
         let (ts, tl) = t.storage_and_layout();
-        let Storage::Cuda(tc) = &*ts else { bail!("set_pending_h requires CUDA tensor"); };
-        ensure!(self.dev.same_device(&tc.device), "set_pending_h device mismatch");
+        let Storage::Cuda(tc) = &*ts else { bail!("{label} requires CUDA tensor"); };
+        ensure!(self.dev.same_device(&tc.device), "{label} device mismatch");
         let (src, _gs) = storage_const_ptr(tc, tl, &stream, self.layout.dtype)?;
         let (act_base, _ga) = self.active_buf.device_ptr_mut(&stream);
-        let dst = (act_base + off as u64) as *mut c_void;
-        memcpy_d2d_async(dst, src, self.layout.pending_h_bytes, stream_ptr(&stream))
+        memcpy_d2d_async((act_base + offset as u64) as *mut c_void, src, bytes, stream_ptr(&stream))
+    }
+
+    /// Copies a `[1, hc_count * hidden]` CUDA tensor into `active_buf.pending_h`.
+    pub fn set_pending_h(&mut self, t: &Tensor) -> Result<()> {
+        let Some(off) = self.layout.pending_h_offset else { return Ok(()) };
+        self.copy_into_active(t, self.layout.hc_count * self.layout.hidden, off, self.layout.pending_h_bytes, "set_pending_h")
     }
 
     /// Returns a fresh `[1, hc_count * hidden]` Candle tensor copied from `active_buf.pending_h`.
@@ -293,24 +271,12 @@ impl CudaState {
 
     /// Copies a `[1, hidden]` CUDA tensor into `active_buf.last_hidden`.
     pub fn set_last_hidden(&mut self, t: &Tensor) -> Result<()> {
-        let t = if t.is_contiguous() { t.clone() } else { t.contiguous()? };
-        ensure!(t.dtype() == self.layout.dtype && t.dims() == [1, self.layout.hidden], "set_last_hidden shape/dtype mismatch");
-        set_device(&self.dev)?;
-        let stream = self.dev.cuda_stream();
-        let (ts, tl) = t.storage_and_layout();
-        let Storage::Cuda(tc) = &*ts else { bail!("set_last_hidden requires CUDA tensor"); };
-        ensure!(self.dev.same_device(&tc.device), "set_last_hidden device mismatch");
-        let (src, _gs) = storage_const_ptr(tc, tl, &stream, self.layout.dtype)?;
-        let (act_base, _ga) = self.active_buf.device_ptr_mut(&stream);
-        let dst = (act_base + self.layout.last_hidden_offset as u64) as *mut c_void;
-        memcpy_d2d_async(dst, src, self.layout.last_hidden_bytes, stream_ptr(&stream))
+        self.copy_into_active(t, self.layout.hidden, self.layout.last_hidden_offset, self.layout.last_hidden_bytes, "set_last_hidden")
     }
 
     /// Returns a fresh `[1, hidden]` Candle tensor copied from `active_buf.last_hidden`.
     pub fn get_last_hidden(&self) -> Result<Tensor> {
-        let stream = self.dev.cuda_stream();
-        let (act_base, _ga) = self.active_buf.device_ptr(&stream);
-        self.copy_out_tensor(act_base + self.layout.last_hidden_offset as u64, self.layout.dtype, (1, self.layout.hidden))
+        self.last_hidden_from_buf(&self.active_buf)
     }
 
     pub fn fixed_bytes(&self) -> usize {
@@ -473,61 +439,38 @@ impl CudaSnapshotPool {
     }
 
     /// 1 single async D2D copy from an arbitrary device address (`bytes` long) into `slots[slot]`.
-    pub fn save_addr_to_slot(&mut self, src_addr: u64, slot: usize) -> Result<()> {
+    pub(super) fn save_addr_to_slot(&mut self, src_addr: u64, slot: usize) -> Result<()> {
         set_device(&self.dev)?;
         let stream = self.dev.cuda_stream();
         let (dst, _gd) = self.slots[slot].device_ptr_mut(&stream);
-        check_cuda(
-            unsafe { super::qwen4_cuda_memcpy_d2d_async(dst as *mut c_void, src_addr as *const c_void, self.bytes, stream_ptr(&stream)) },
-            "save_addr_to_slot",
-        )
+        memcpy_d2d_async(dst as *mut c_void, src_addr as *const c_void, self.bytes, stream_ptr(&stream))
     }
 
     /// 1 single async D2D copy from `state.active_buf` into `slots[slot]`.
     pub fn save_slot(&mut self, state: &CudaState, slot: usize) -> Result<()> {
-        set_device(&self.dev)?;
-        let stream = self.dev.cuda_stream();
-        let (src, _gs) = state.active_buf.device_ptr(&stream);
-        let (dst, _gd) = self.slots[slot].device_ptr_mut(&stream);
-        check_cuda(
-            unsafe { super::qwen4_cuda_memcpy_d2d_async(dst as *mut c_void, src as *const c_void, self.bytes, stream_ptr(&stream)) },
-            "save_slot",
-        )
+        copy_d2d(&self.dev, &state.active_buf, &mut self.slots[slot], self.bytes)
     }
 
     /// 1 single async D2D copy from `slots[slot]` back into `state.active_buf` (active pointer unchanged!).
     pub fn restore_slot(&self, state: &mut CudaState, slot: usize) -> Result<()> {
-        set_device(&self.dev)?;
-        let stream = self.dev.cuda_stream();
-        let (src, _gs) = self.slots[slot].device_ptr(&stream);
-        let (dst, _gd) = state.active_buf.device_ptr_mut(&stream);
-        check_cuda(
-            unsafe { super::qwen4_cuda_memcpy_d2d_async(dst as *mut c_void, src as *const c_void, self.bytes, stream_ptr(&stream)) },
-            "restore_slot",
-        )
+        copy_d2d(&self.dev, &self.slots[slot], &mut state.active_buf, self.bytes)
     }
 
     /// 1 single async D2D copy from `state.active_buf` into the dedicated permanent `base_slot`.
     pub fn save_base(&mut self, state: &CudaState) -> Result<()> {
-        set_device(&self.dev)?;
-        let stream = self.dev.cuda_stream();
-        let (src, _gs) = state.active_buf.device_ptr(&stream);
-        let (dst, _gd) = self.base_slot.device_ptr_mut(&stream);
-        check_cuda(
-            unsafe { super::qwen4_cuda_memcpy_d2d_async(dst as *mut c_void, src as *const c_void, self.bytes, stream_ptr(&stream)) },
-            "save_base",
-        )
+        copy_d2d(&self.dev, &state.active_buf, &mut self.base_slot, self.bytes)
     }
 
     /// 1 single async D2D copy from `base_slot` back into `state.active_buf` (active pointer unchanged!).
     pub fn restore_base(&self, state: &mut CudaState) -> Result<()> {
-        set_device(&self.dev)?;
-        let stream = self.dev.cuda_stream();
-        let (src, _gs) = self.base_slot.device_ptr(&stream);
-        let (dst, _gd) = state.active_buf.device_ptr_mut(&stream);
-        check_cuda(
-            unsafe { super::qwen4_cuda_memcpy_d2d_async(dst as *mut c_void, src as *const c_void, self.bytes, stream_ptr(&stream)) },
-            "restore_base",
-        )
+        copy_d2d(&self.dev, &self.base_slot, &mut state.active_buf, self.bytes)
     }
+}
+
+fn copy_d2d(dev: &CudaDevice, src: &CudaSlice<u8>, dst: &mut CudaSlice<u8>, bytes: usize) -> Result<()> {
+    set_device(dev)?;
+    let stream = dev.cuda_stream();
+    let (s, _gs) = src.device_ptr(&stream);
+    let (d, _gd) = dst.device_ptr_mut(&stream);
+    memcpy_d2d_async(d as *mut c_void, s as *const c_void, bytes, stream_ptr(&stream))
 }

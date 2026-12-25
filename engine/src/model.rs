@@ -7,7 +7,11 @@ use crate::weights::Weights;
 use anyhow::{Result, ensure};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+static MTP_K_ENV: OnceLock<usize> = OnceLock::new();
+#[cfg(feature = "cuda")]
+static NO_GRAPH_ENV: OnceLock<bool> = OnceLock::new();
 
 /// Outputs of individual layers, recorded only by the matching tests.
 pub type Trace = BTreeMap<String, Tensor>;
@@ -209,6 +213,19 @@ impl StreamMix {
         };
         Ok((mixed, back))
     }
+
+    #[cfg(feature = "cuda")]
+    fn to_spec(&self) -> crate::cuda::graph::StreamMixSpec {
+        crate::cuda::graph::StreamMixSpec {
+            norm_scale: self.norm.scale().clone(),
+            down_and_back: self.down_and_back.clone(),
+            up: self.up.clone(),
+            lowrank: self.lowrank,
+            has_back: self.has_back,
+            streams: self.streams,
+            eps: self.norm.eps(),
+        }
+    }
 }
 
 /// Adds a layer's output back into every stream.
@@ -269,51 +286,6 @@ impl Recurrent {
         let qkv_dim = self.channels();
         let z_dim = self.heads * self.vd;
         let proj = x.matmul(&self.in_proj_all.t()?)?;
-
-        #[cfg(feature = "cuda")]
-        if ops.use_fused_gdn()
-            && self.kd <= 128
-            && x.device().is_cuda()
-            && matches!(x.dtype(), DType::F32 | DType::BF16)
-        {
-            if t == 1 {
-                let (gated, new_mem, new_conv) = crate::cuda::gdn_decode_step(
-                    &proj,
-                    conv,
-                    &self.conv,
-                    memory,
-                    &self.decay,
-                    &self.dt_bias,
-                    &self.norm,
-                    self.key_heads,
-                    self.heads,
-                    self.kd,
-                    self.vd,
-                    self.eps,
-                )?;
-                *memory = new_mem;
-                *conv = new_conv;
-                return self.out.forward(&gated);
-            }
-            let (q, k, v, decay, beta, new_conv) = crate::cuda::gdn_prefill_prep(
-                &proj,
-                conv,
-                &self.conv,
-                &self.decay,
-                &self.dt_bias,
-                self.key_heads,
-                self.heads,
-                self.kd,
-                self.vd,
-            )?;
-            *conv = new_conv;
-            let input = DeltaInput { query: q, key: k, value: v, decay, beta };
-            let (y, new_mem) = ops.delta_rule(&input, memory)?;
-            *memory = new_mem;
-            let gated = crate::cuda::gdn_gated_rmsnorm(&y, &proj, &self.norm, qkv_dim, self.eps)?;
-            return self.out.forward(&gated);
-        }
-
         let qkv = proj.narrow(1, 0, qkv_dim)?;
         let z = proj.narrow(1, qkv_dim, z_dim)?;
         let a = proj.narrow(1, qkv_dim + z_dim, self.heads)?;
@@ -406,6 +378,39 @@ impl Attention {
             limit: c.indexer_budget,
             group: c.indexer_compress_ratio,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn supports_cuda_graph(&self) -> bool {
+        !self.out.has_bias()
+            && self.dim <= 256
+            && self.search_dim <= 256
+            && self.group > 0
+            && self.limit >= self.group
+            && self.limit.is_multiple_of(self.group)
+            && self.kv_heads > 0
+            && self.heads.is_multiple_of(self.kv_heads)
+            && self.heads / self.kv_heads <= 32
+    }
+
+    #[cfg(feature = "cuda")]
+    fn to_spec(&self) -> crate::cuda::graph::AttentionSpec {
+        crate::cuda::graph::AttentionSpec {
+            qkv_search_proj: self.qkv_search_proj.clone(),
+            out_w: self.out.weight().clone(),
+            q_scale: self.q_norm.scale().clone(),
+            k_scale: self.k_norm.scale().clone(),
+            sq_scale: self.search_q_norm.scale().clone(),
+            sk_scale: self.search_k_norm.scale().clone(),
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            dim: self.dim,
+            search_heads: self.search_heads,
+            search_dim: self.search_dim,
+            limit: self.limit,
+            group: self.group,
+            eps: self.q_norm.eps(),
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -540,10 +545,29 @@ impl Moe {
         })
     }
 
+    #[cfg(feature = "cuda")]
+    fn supports_cuda_graph(&self) -> bool {
+        !self.router_and_sg.has_bias() && self.shared_matches_moe
+    }
+
+    #[cfg(feature = "cuda")]
+    fn to_spec(&self) -> Result<crate::cuda::graph::MoeSpec> {
+        Ok(crate::cuda::graph::MoeSpec {
+            router_and_sg_w: self.router_and_sg.weight().clone(),
+            gate_up: self.experts.gate_up.clone(),
+            down: self.experts.down.clone(),
+            shared_gate_up: self.shared_gate_up.clone(),
+            shared_down: self.shared_down.clone(),
+            num_experts: self.num_experts,
+            top_k: self.top_k,
+            inner: self.experts.down.dim(2)?,
+        })
+    }
+
     fn forward(&self, x: &Tensor, ops: &dyn Ops) -> Result<Tensor> {
         let logits_and_sg = self.router_and_sg.forward(x)?;
         #[cfg(feature = "cuda")]
-        if ops.use_fused_moe()
+        if ops.use_fused_cuda()
             && self.shared_matches_moe
             && x.dim(0)? == 1
             && x.device().is_cuda()
@@ -696,55 +720,57 @@ impl Ngram {
     }
 
     #[cfg(feature = "cuda")]
+    fn extend_cpu_row(t: &Tensor, row_idx: usize, width: usize, target_dtype: DType, dst: &mut Vec<u8>) -> bool {
+        let (storage, layout) = t.storage_and_layout();
+        let elem_off = layout.start_offset() + row_idx * width;
+        let row_bytes = width * target_dtype.size_in_bytes();
+        if let candle_core::Storage::Cpu(cpu) = &*storage {
+            match (cpu, target_dtype) {
+                (candle_core::CpuStorage::F32(v), DType::F32) => {
+                    let bytes = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                    dst.extend_from_slice(bytes);
+                    return true;
+                }
+                (candle_core::CpuStorage::BF16(v), DType::BF16) => {
+                    let bytes = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                    dst.extend_from_slice(bytes);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "cuda")]
     fn gather_batch_bytes(&self, ids: &[u32], last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
         let rows = self.rows(ids, last);
-        let row_bytes = self.width * target_dtype.size_in_bytes();
         dst.clear();
-        dst.reserve(rows.len() * row_bytes);
+        dst.reserve(rows.len() * self.width * target_dtype.size_in_bytes());
         for r in rows {
             let part = &self.parts[r / self.part_rows];
             let local_r = r % self.part_rows;
-            if part.dtype() == target_dtype && part.is_contiguous() {
-                let (storage, layout) = part.storage_and_layout();
-                let elem_off = layout.start_offset() + local_r * self.width;
-                if let candle_core::Storage::Cpu(cpu) = &*storage {
-                    match (cpu, target_dtype) {
-                        (candle_core::CpuStorage::F32(v), DType::F32) => {
-                            let sl = &v[elem_off..elem_off + self.width];
-                            let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
-                            dst.extend_from_slice(bytes);
-                            continue;
-                        }
-                        (candle_core::CpuStorage::BF16(v), DType::BF16) => {
-                            let sl = &v[elem_off..elem_off + self.width];
-                            let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
-                            dst.extend_from_slice(bytes);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
+            if part.dtype() == target_dtype
+                && part.is_contiguous()
+                && Self::extend_cpu_row(part, local_r, self.width, target_dtype, dst)
+            {
+                continue;
             }
             let row_t = part.i(local_r)?.to_dtype(target_dtype)?.contiguous()?;
-            let (storage, layout) = row_t.storage_and_layout();
-            let elem_off = layout.start_offset();
-            if let candle_core::Storage::Cpu(cpu) = &*storage {
-                match (cpu, target_dtype) {
-                    (candle_core::CpuStorage::F32(v), DType::F32) => {
-                        let sl = &v[elem_off..elem_off + self.width];
-                        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
-                        dst.extend_from_slice(bytes);
-                    }
-                    (candle_core::CpuStorage::BF16(v), DType::BF16) => {
-                        let sl = &v[elem_off..elem_off + self.width];
-                        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, row_bytes) };
-                        dst.extend_from_slice(bytes);
-                    }
-                    _ => anyhow::bail!("unsupported ngram target dtype {target_dtype:?}"),
-                }
-            }
+            ensure!(
+                Self::extend_cpu_row(&row_t, 0, self.width, target_dtype, dst),
+                "unsupported ngram target dtype {target_dtype:?}"
+            );
         }
         Ok(())
+    }
+
+    fn forward_state(&self, h: &Tensor, ids: &[u32], state: &mut State) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = state.cuda.as_mut() {
+            return self.forward_cuda(h, ids, state.last, cs);
+        }
+        self.forward(h, ids, state.last, state.ngram_conv.as_mut().expect("ngram_conv"))
     }
 
     #[cfg(feature = "cuda")]
@@ -773,6 +799,45 @@ impl Ngram {
 enum Mixer {
     Recurrent(Recurrent),
     Attention(Attention),
+}
+
+impl Mixer {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_state(
+        &self,
+        input: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        state: &mut State,
+        layer_idx: usize,
+        rec_idx: &mut usize,
+        attn_idx: &mut usize,
+        ops: &dyn Ops,
+    ) -> Result<(Tensor, &'static str)> {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = state.cuda.as_mut() {
+            return match self {
+                Mixer::Recurrent(r) => {
+                    let y = r.forward_cuda(input, cs, *rec_idx)?;
+                    *rec_idx += 1;
+                    Ok((y, "recurrent"))
+                }
+                Mixer::Attention(a) => {
+                    let y = a.forward_cuda(input, cos, sin, cs, *attn_idx)?;
+                    *attn_idx += 1;
+                    Ok((y, "attention"))
+                }
+            };
+        }
+        let _ = (rec_idx, attn_idx);
+        match (self, &mut state.layers[layer_idx]) {
+            (Mixer::Recurrent(r), LayerState::Recurrent { memory, conv }) => Ok((r.forward(input, memory, conv, ops)?, "recurrent")),
+            (Mixer::Attention(a), LayerState::Attention { keys, values, index, tail }) => {
+                Ok((a.forward(input, cos, sin, keys, values, index, tail, ops)?, "attention"))
+            }
+            _ => unreachable!("state built for a different model"),
+        }
+    }
 }
 
 struct Layer {
@@ -834,7 +899,6 @@ impl MtpHead {
     }
 
     /// Populates MTP's dedicated 1-layer KV/index slab + `mtp_tail` on CUDA for `T >= 1` tokens.
-    /// Returns `(mtp_hc_out [T, hc*hidden], mtp_last [T, hidden])` when `with_last` is true.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn forward_cuda(
@@ -845,8 +909,7 @@ impl MtpHead {
         sin: &Tensor,
         cs: &mut crate::cuda::state::CudaState,
         ops: &dyn Ops,
-        with_last: bool,
-    ) -> Result<(Tensor, Option<Tensor>)> {
+    ) -> Result<()> {
         let t = x.dim(0)?;
         let mut h = self.fuse_input(x, h_hc)?;
         let (input, back) = self.mix_in.forward(&h)?;
@@ -873,10 +936,9 @@ impl MtpHead {
         h = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
         let (input, back) = self.moe_in.forward(&h)?;
         let y = self.moe.forward(&input, ops)?;
-        h = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
+        let _ = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
         cs.mtp_kv_len += t;
-        let last = if with_last { Some(self.last_mix.forward(&h)?.0) } else { None };
-        Ok((h, last))
+        Ok(())
     }
 }
 
@@ -893,6 +955,12 @@ pub struct Model {
     device: Device,
     dtype: DType,
     inv_freq: Vec<(usize, f32)>,
+    #[cfg(feature = "cuda")]
+    cuda_graph_supported: bool,
+    #[cfg(feature = "cuda")]
+    cuda_mtp_supported: bool,
+    #[cfg(feature = "cuda")]
+    cuda_mtp_max_row: usize,
 }
 
 impl Model {
@@ -923,16 +991,57 @@ impl Model {
             })
             .collect();
         let mtp = MtpHead::load(w, c)?;
+        let head = Linear::load(w, "lm_head", false)?;
+        #[cfg(feature = "cuda")]
+        let cuda_graph_supported = w.device.is_cuda()
+            && ops.use_fused_cuda()
+            && matches!(w.dtype, DType::F32 | DType::BF16)
+            && !head.has_bias()
+            && layers.iter().all(|l| {
+                let ngram_ok = l.ngram.as_ref().is_none_or(|n| !n.key.has_bias() && !n.value.has_bias());
+                let mixer_ok = match &l.mixer {
+                    Mixer::Recurrent(r) => !r.out.has_bias() && r.kd <= 128,
+                    Mixer::Attention(a) => a.supports_cuda_graph(),
+                };
+                ngram_ok && mixer_ok && l.moe.supports_cuda_graph()
+            });
+        #[cfg(feature = "cuda")]
+        let (cuda_mtp_supported, cuda_mtp_max_row) = match &mtp {
+            Some(m) => {
+                let max_inner = layers
+                    .iter()
+                    .filter_map(|l| l.moe.experts.down.dim(2).ok())
+                    .chain(m.moe.experts.down.dim(2).ok())
+                    .fold(0usize, usize::max);
+                let max_topk = layers.iter().map(|l| l.moe.top_k).fold(m.moe.top_k, usize::max);
+                let ngram_keep = c.ple_conv_kernel_size.saturating_sub(1) * c.ngram_size;
+                let ok = !m.fc_embedding.has_bias()
+                    && !m.fc_hidden.has_bias()
+                    && m.attn.supports_cuda_graph()
+                    && m.moe.supports_cuda_graph()
+                    && max_topk <= 32
+                    && c.linear_conv_kernel_dim.saturating_sub(1) <= 8
+                    && ngram_keep <= 16;
+                (ok, c.hidden_size.max(max_inner))
+            }
+            None => (false, 0),
+        };
         Ok(Self {
             embed: w.get(&format!("{root}.embed_tokens.weight"))?,
             layers,
             last_mix: StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?,
-            head: Linear::load(w, "lm_head", false)?,
+            head,
             mtp,
             ops,
             device: w.device.clone(),
             dtype: w.dtype,
             inv_freq,
+            #[cfg(feature = "cuda")]
+            cuda_graph_supported,
+            #[cfg(feature = "cuda")]
+            cuda_mtp_supported,
+            #[cfg(feature = "cuda")]
+            cuda_mtp_max_row,
             config: c.clone(),
         })
     }
@@ -947,10 +1056,10 @@ impl Model {
         if self.mtp.is_none() {
             return 0;
         }
-        match std::env::var("ENGINE_MTP_K") {
+        *MTP_K_ENV.get_or_init(|| match std::env::var("ENGINE_MTP_K") {
             Ok(v) => v.trim().parse::<usize>().unwrap_or(3).min(7),
             Err(_) => 3,
-        }
+        })
     }
 
     /// The state before anything has been read.
@@ -964,8 +1073,7 @@ impl Model {
         let c = &self.config;
         #[cfg(feature = "cuda")]
         if let Device::Cuda(cuda_dev) = &self.device
-            && self.ops.use_fused_attn()
-            && self.ops.use_fused_gdn()
+            && self.ops.use_fused_cuda()
             && matches!(self.dtype, DType::F32 | DType::BF16)
             && c.linear_key_head_dim <= 128
             && c.head_dim <= 256
@@ -1102,91 +1210,21 @@ impl Model {
 
     #[cfg(feature = "cuda")]
     pub fn can_use_cuda_graph(&self) -> bool {
-        if std::env::var("ENGINE_NO_GRAPH").as_deref() == Ok("1") {
-            return false;
-        }
-        if !self.device.is_cuda()
-            || !self.ops.use_fused_attn()
-            || !self.ops.use_fused_gdn()
-            || !self.ops.use_fused_moe()
-            || !matches!(self.dtype, DType::F32 | DType::BF16)
-            || self.head.has_bias()
-        {
-            return false;
-        }
-        self.layers.iter().all(|l| {
-            let ngram_ok = l.ngram.as_ref().is_none_or(|n| !n.key.has_bias() && !n.value.has_bias());
-            let mixer_ok = match &l.mixer {
-                Mixer::Recurrent(r) => !r.out.has_bias() && r.kd <= 128,
-                Mixer::Attention(a) => {
-                    !a.out.has_bias()
-                        && a.dim <= 256
-                        && a.search_dim <= 256
-                        && a.group > 0
-                        && a.limit >= a.group
-                        && a.limit.is_multiple_of(a.group)
-                        && a.kv_heads > 0
-                        && a.heads.is_multiple_of(a.kv_heads)
-                        && a.heads / a.kv_heads <= 32
-                }
-            };
-            let moe_ok = !l.moe.router_and_sg.has_bias() && l.moe.shared_matches_moe;
-            ngram_ok && mixer_ok && moe_ok
-        })
+        self.cuda_graph_supported && !*NO_GRAPH_ENV.get_or_init(|| std::env::var("ENGINE_NO_GRAPH").as_deref() == Ok("1"))
     }
 
     #[cfg(feature = "cuda")]
     pub fn can_use_cuda_mtp(&self) -> bool {
         let k = self.mtp_k();
-        if k == 0 || !self.can_use_cuda_graph() {
-            return false;
-        }
-        let Some(mtp) = &self.mtp else { return false; };
-        let v_tokens = k + 1;
-        let ngram_keep = (self.config.ple_conv_kernel_size.saturating_sub(1)) * self.config.ngram_size;
-        let a = &mtp.attn;
-        let max_inner = self
-            .layers
-            .iter()
-            .filter_map(|l| l.moe.experts.down.dim(2).ok())
-            .chain(mtp.moe.experts.down.dim(2).ok())
-            .fold(0usize, usize::max);
-        let max_topk = self
-            .layers
-            .iter()
-            .map(|l| l.moe.top_k)
-            .fold(mtp.moe.top_k, usize::max);
-        !mtp.fc_embedding.has_bias()
-            && !mtp.fc_hidden.has_bias()
-            && !a.out.has_bias()
-            && a.dim <= 256
-            && a.search_dim <= 256
-            && a.group > 0
-            && a.limit >= a.group
-            && a.limit.is_multiple_of(a.group)
-            && a.kv_heads > 0
-            && a.heads.is_multiple_of(a.kv_heads)
-            && a.heads / a.kv_heads <= 32
-            && !mtp.moe.router_and_sg.has_bias()
-            && mtp.moe.shared_matches_moe
-            && max_topk <= 32
-            && self.config.linear_conv_kernel_dim.saturating_sub(1) <= 8
-            && ngram_keep <= 16
-            && v_tokens * self.config.hidden_size.max(max_inner) * self.dtype.size_in_bytes() <= 48 * 1024
+        k > 0
+            && self.can_use_cuda_graph()
+            && self.cuda_mtp_supported
+            && (k + 1) * self.cuda_mtp_max_row * self.dtype.size_in_bytes() <= 48 * 1024
     }
 
     #[cfg(feature = "cuda")]
     fn build_decode_plan_spec(&self) -> Result<crate::cuda::graph::DecodePlanSpec> {
         use crate::cuda::graph::*;
-        let sm = |s: &StreamMix| StreamMixSpec {
-            norm_scale: s.norm.scale().clone(),
-            down_and_back: s.down_and_back.clone(),
-            up: s.up.clone(),
-            lowrank: s.lowrank,
-            has_back: s.has_back,
-            streams: s.streams,
-            eps: s.norm.eps(),
-        };
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             let ngram = l.ngram.as_ref().map(|n| NgramSpec {
@@ -1215,39 +1253,14 @@ impl Model {
                     vd: r.vd,
                     eps: r.eps,
                 }),
-                Mixer::Attention(a) => MixerSpec::Attention(AttentionSpec {
-                    qkv_search_proj: a.qkv_search_proj.clone(),
-                    out_w: a.out.weight().clone(),
-                    q_scale: a.q_norm.scale().clone(),
-                    k_scale: a.k_norm.scale().clone(),
-                    sq_scale: a.search_q_norm.scale().clone(),
-                    sk_scale: a.search_k_norm.scale().clone(),
-                    heads: a.heads,
-                    kv_heads: a.kv_heads,
-                    dim: a.dim,
-                    search_heads: a.search_heads,
-                    search_dim: a.search_dim,
-                    limit: a.limit,
-                    group: a.group,
-                    eps: a.q_norm.eps(),
-                }),
-            };
-            let moe = MoeSpec {
-                router_and_sg_w: l.moe.router_and_sg.weight().clone(),
-                gate_up: l.moe.experts.gate_up.clone(),
-                down: l.moe.experts.down.clone(),
-                shared_gate_up: l.moe.shared_gate_up.clone(),
-                shared_down: l.moe.shared_down.clone(),
-                num_experts: l.moe.num_experts,
-                top_k: l.moe.top_k,
-                inner: l.moe.experts.down.dim(2)?,
+                Mixer::Attention(a) => MixerSpec::Attention(a.to_spec()),
             };
             layers.push(LayerSpec {
                 ngram,
-                mix_in: sm(&l.mix_in),
+                mix_in: l.mix_in.to_spec(),
                 mixer,
-                moe_in: sm(&l.moe_in),
-                moe,
+                moe_in: l.moe_in.to_spec(),
+                moe: l.moe.to_spec()?,
             });
         }
         Ok(DecodePlanSpec {
@@ -1259,60 +1272,24 @@ impl Model {
             inv_freq: self.inv_freq.clone(),
             embed: self.embed.clone(),
             layers,
-            last_mix: sm(&self.last_mix),
+            last_mix: self.last_mix.to_spec(),
             lm_head_w: self.head.weight().clone(),
         })
     }
 
     #[cfg(feature = "cuda")]
     fn build_mtp_plan_spec(&self) -> Result<crate::cuda::mtp::MtpPlanSpec> {
-        use crate::cuda::graph::{AttentionSpec, MoeSpec, StreamMixSpec};
-        use crate::cuda::mtp::MtpPlanSpec;
         let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("Model has no MTP head"))?;
-        let sm = |s: &StreamMix| StreamMixSpec {
-            norm_scale: s.norm.scale().clone(),
-            down_and_back: s.down_and_back.clone(),
-            up: s.up.clone(),
-            lowrank: s.lowrank,
-            has_back: s.has_back,
-            streams: s.streams,
-            eps: s.norm.eps(),
-        };
-        let a = &mtp.attn;
-        Ok(MtpPlanSpec {
+        Ok(crate::cuda::mtp::MtpPlanSpec {
             pre_fc_norm_emb_scale: mtp.pre_fc_norm_embedding.scale().clone(),
             pre_fc_norm_hid_scale: mtp.pre_fc_norm_hidden.scale().clone(),
             fc_embedding_w: mtp.fc_embedding.weight().clone(),
             fc_hidden_w: mtp.fc_hidden.weight().clone(),
-            mix_in: sm(&mtp.mix_in),
-            attn: AttentionSpec {
-                qkv_search_proj: a.qkv_search_proj.clone(),
-                out_w: a.out.weight().clone(),
-                q_scale: a.q_norm.scale().clone(),
-                k_scale: a.k_norm.scale().clone(),
-                sq_scale: a.search_q_norm.scale().clone(),
-                sk_scale: a.search_k_norm.scale().clone(),
-                heads: a.heads,
-                kv_heads: a.kv_heads,
-                dim: a.dim,
-                search_heads: a.search_heads,
-                search_dim: a.search_dim,
-                limit: a.limit,
-                group: a.group,
-                eps: a.q_norm.eps(),
-            },
-            moe_in: sm(&mtp.moe_in),
-            moe: MoeSpec {
-                router_and_sg_w: mtp.moe.router_and_sg.weight().clone(),
-                gate_up: mtp.moe.experts.gate_up.clone(),
-                down: mtp.moe.experts.down.clone(),
-                shared_gate_up: mtp.moe.shared_gate_up.clone(),
-                shared_down: mtp.moe.shared_down.clone(),
-                num_experts: mtp.moe.num_experts,
-                top_k: mtp.moe.top_k,
-                inner: mtp.moe.experts.down.dim(2)?,
-            },
-            last_mix: sm(&mtp.last_mix),
+            mix_in: mtp.mix_in.to_spec(),
+            attn: mtp.attn.to_spec(),
+            moe_in: mtp.moe_in.to_spec(),
+            moe: mtp.moe.to_spec()?,
+            last_mix: mtp.last_mix.to_spec(),
             eps: mtp.eps,
         })
     }
@@ -1397,23 +1374,14 @@ impl Model {
         plan.materialize_deferred_snapshots(pool, base_kv_len, pending)
     }
 
-    /// Eager reference 1-step MTP forward (for `tests/cuda_p2.rs` parity checks against `draft_exec`).
     #[cfg(feature = "cuda")]
-    pub fn mtp_reference_step(&self, tok_id: u32, pos: u32, h_hc: &Tensor, state: &mut State) -> Result<(Tensor, Tensor)> {
-        let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("Model has no MTP head"))?;
-        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("mtp_reference_step requires CudaState"))?;
-        let x = self.embed(&[tok_id])?;
-        let (cos, sin) = self.rotation(&text_positions(pos, 1))?;
-        let (hc_out, last) = mtp.forward_cuda(&x, h_hc, &cos, &sin, cs, self.ops.as_ref(), true)?;
-        let logits = self.logits(&last.expect("with_last"))?;
-        Ok((hc_out, logits))
-    }
-
-    /// Zero-allocation single-graph decode + greedy argmax for `Session::write(Pick::Best)`.
-    /// Reads `token_id` at text `pos`, updates `state` + `active_buf.last_hidden`, and returns the next greedy token.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn decode_step_and_pick(&self, token_id: u32, pos: u32, state: &mut State) -> Result<u32> {
-        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("decode_step_and_pick requires CudaState"))?;
+    fn run_decode_graph_step<R>(
+        &self,
+        token_id: u32,
+        state: &mut State,
+        launch: impl FnOnce(&mut crate::cuda::graph::CudaDecodePlan, usize, Option<&[u8]>) -> Result<R>,
+    ) -> Result<R> {
+        let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("CUDA graph decode requires CudaState"))?;
         cs.check_capacity(1)?;
         let mut ngram_buf = Vec::new();
         let ngram_bytes = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
@@ -1424,15 +1392,20 @@ impl Model {
         };
         self.ensure_decode_plan(cs)?;
         let past_len = cs.kv_len;
-        let next_tok = cs
-            .decode_plan
-            .as_mut()
-            .expect("decode_plan built")
-            .launch_step_and_pick(token_id, [pos, pos, pos], past_len, ngram_bytes)?;
+        let res = launch(cs.decode_plan.as_mut().expect("decode_plan built"), past_len, ngram_bytes)?;
         cs.kv_len += 1;
         state.last = [state.last[1], token_id];
         state.tokens += 1;
-        Ok(next_tok)
+        Ok(res)
+    }
+
+    /// Zero-allocation single-graph decode + greedy argmax for `Session::write(Pick::Best)`.
+    /// Reads `token_id` at text `pos`, updates `state` + `active_buf.last_hidden`, and returns the next greedy token.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn decode_step_and_pick(&self, token_id: u32, pos: u32, state: &mut State) -> Result<u32> {
+        self.run_decode_graph_step(token_id, state, |plan, past_len, ng| {
+            plan.launch_step_and_pick(token_id, [pos, pos, pos], past_len, ng)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1452,27 +1425,11 @@ impl Model {
         #[cfg(not(feature = "cuda"))]
         let _ = sync_mtp;
         #[cfg(feature = "cuda")]
-        if t == 1 && !sync_mtp && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph()
-            && let Some(cs) = state.cuda.as_mut()
-        {
-            cs.check_capacity(1)?;
-            let mut ngram_buf = Vec::new();
-            let ngram_bytes = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
-                n.gather_1tok_bytes(ids[0], state.last, self.dtype, &mut ngram_buf)?;
-                Some(ngram_buf.as_slice())
-            } else {
-                None
-            };
-            self.ensure_decode_plan(cs)?;
-            let past_len = cs.kv_len;
-            cs.decode_plan
-                .as_mut()
-                .expect("decode_plan built")
-                .launch_step(x, [pos[0][0], pos[1][0], pos[2][0]], past_len, ngram_bytes)?;
-            cs.kv_len += 1;
-            state.last = [state.last[1], ids[0]];
-            state.tokens += 1;
-            return cs.get_last_hidden();
+        if t == 1 && !sync_mtp && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph() && state.cuda.is_some() {
+            self.run_decode_graph_step(ids[0], state, |plan, past_len, ng| {
+                plan.launch_step(x, [pos[0][0], pos[1][0], pos[2][0]], past_len, ng)
+            })?;
+            return state.cuda.as_ref().unwrap().get_last_hidden();
         }
         let (timed, mut since) = (spent.is_some(), std::time::Instant::now());
         let mut note = |name: &'static str, layer: Option<usize>, v: &Tensor| -> Result<()> {
@@ -1490,93 +1447,25 @@ impl Model {
         #[cfg(feature = "cuda")]
         if let Some(cs) = state.cuda.as_mut() {
             cs.check_capacity(t)?;
-            let (cos, sin) = self.rotation(pos)?;
-            let mut h = x.repeat((1, self.config.hc_count))?;
-            if timed {
-                note("start", None, &h)?;
-            }
-            let (mut rec_idx, mut attn_idx) = (0usize, 0usize);
-            for (i, layer) in self.layers.iter().enumerate() {
-                if let Some(before) = given.filter(|_| i > 0).and_then(|g| g.get(&format!("layers.{}", i - 1))) {
-                    h = before.to_device(&self.device)?.to_dtype(self.dtype)?.reshape(h.dims())?;
-                }
-                if let Some(n) = &layer.ngram {
-                    let y = n.forward_cuda(&h, ids, state.last, cs)?;
-                    note("ple", Some(i), &y)?;
-                    h = (h + y)?;
-                }
-                let (input, back) = layer.mix_in.forward(&h)?;
-                note("attn_mix", Some(i), &input)?;
-                let (y, kind) = match &layer.mixer {
-                    Mixer::Recurrent(r) => {
-                        let y = r.forward_cuda(&input, cs, rec_idx)?;
-                        rec_idx += 1;
-                        (y, "recurrent")
-                    }
-                    Mixer::Attention(a) => {
-                        let y = a.forward_cuda(&input, &cos, &sin, cs, attn_idx)?;
-                        attn_idx += 1;
-                        (y, "attention")
-                    }
-                };
-                note(if timed { kind } else { "mixer" }, Some(i), &y)?;
-                h = add_back(&h, &y, &back.expect("layers feed back"))?;
-                if timed {
-                    note("add_back", Some(i), &h)?;
-                }
-                let (input, back) = layer.moe_in.forward(&h)?;
-                if timed {
-                    note("moe_in", Some(i), &input)?;
-                }
-                let y = layer.moe.forward(&input, ops)?;
-                note("mlp", Some(i), &y)?;
-                h = add_back(&h, &y, &back.expect("layers feed back"))?;
-                note(if timed { "add_back" } else { "layer" }, Some(i), &h)?;
-            }
-            cs.kv_len += t;
-            if sync_mtp && cs.layout.has_mtp && given.is_none() && cs.mtp_kv_len + t == cs.kv_len
-                && let Some(mtp) = &self.mtp
-            {
-                let prev_h = cs.get_pending_h()?;
-                let mtp_h = if t == 1 {
-                    prev_h
-                } else {
-                    Tensor::cat(&[&prev_h, &h.narrow(0, 0, t - 1)?], 0)?
-                };
-                mtp.forward_cuda(x, &mtp_h, &cos, &sin, cs, ops, false)?;
-                cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
-            } else if cs.layout.has_mtp {
-                cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
-            }
-            state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
-            state.tokens += t;
-            let out = self.last_mix.forward(&h)?.0;
-            note("final", None, &out)?;
-            return Ok(out);
         }
         let (cos, sin) = self.rotation(pos)?;
         let mut h = x.repeat((1, self.config.hc_count))?;
         if timed {
             note("start", None, &h)?;
         }
-        for (i, (layer, mem)) in self.layers.iter().zip(&mut state.layers).enumerate() {
+        let (mut rec_idx, mut attn_idx) = (0usize, 0usize);
+        for (i, layer) in self.layers.iter().enumerate() {
             if let Some(before) = given.filter(|_| i > 0).and_then(|g| g.get(&format!("layers.{}", i - 1))) {
                 h = before.to_device(&self.device)?.to_dtype(self.dtype)?.reshape(h.dims())?;
             }
-            if let (Some(n), Some(past)) = (&layer.ngram, &mut state.ngram_conv) {
-                let y = n.forward(&h, ids, state.last, past)?;
+            if let Some(n) = &layer.ngram {
+                let y = n.forward_state(&h, ids, state)?;
                 note("ple", Some(i), &y)?;
                 h = (h + y)?;
             }
             let (input, back) = layer.mix_in.forward(&h)?;
             note("attn_mix", Some(i), &input)?;
-            let (y, kind) = match (&layer.mixer, mem) {
-                (Mixer::Recurrent(r), LayerState::Recurrent { memory, conv }) => (r.forward(&input, memory, conv, ops)?, "recurrent"),
-                (Mixer::Attention(a), LayerState::Attention { keys, values, index, tail }) => {
-                    (a.forward(&input, &cos, &sin, keys, values, index, tail, ops)?, "attention")
-                }
-                _ => unreachable!("state built for a different model"),
-            };
+            let (y, kind) = layer.mixer.forward_state(&input, &cos, &sin, state, i, &mut rec_idx, &mut attn_idx, ops)?;
             // Under its one name for comparing with the official code, and by its kind for the time it took.
             note(if timed { kind } else { "mixer" }, Some(i), &y)?;
             h = add_back(&h, &y, &back.expect("layers feed back"))?;
@@ -1591,6 +1480,20 @@ impl Model {
             note("mlp", Some(i), &y)?;
             h = add_back(&h, &y, &back.expect("layers feed back"))?;
             note(if timed { "add_back" } else { "layer" }, Some(i), &h)?;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = state.cuda.as_mut() {
+            cs.kv_len += t;
+            if cs.layout.has_mtp {
+                if sync_mtp && given.is_none() && cs.mtp_kv_len + t == cs.kv_len
+                    && let Some(mtp) = &self.mtp
+                {
+                    let prev_h = cs.get_pending_h()?;
+                    let mtp_h = if t == 1 { prev_h } else { Tensor::cat(&[&prev_h, &h.narrow(0, 0, t - 1)?], 0)? };
+                    mtp.forward_cuda(x, &mtp_h, &cos, &sin, cs, ops)?;
+                }
+                cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
+            }
         }
         state.last = if t >= 2 { [ids[t - 2], ids[t - 1]] } else { [state.last[1], ids[0]] };
         state.tokens += t;

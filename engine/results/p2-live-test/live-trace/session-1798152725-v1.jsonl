@@ -1,0 +1,2 @@
+{"compact_hard_tokens":28000,"compact_idle_tokens":16000,"diff_threshold":5.0,"event":"session_start","frame_mode":"Regions","quiet_when_idle":true,"think_mode":"Adaptive { followup_max: 0 }"}
+{"actions":0,"compactions":0,"dropped_frames":0,"event":"session_end","final_context_tokens":1234,"frames_read":0,"frames_received":0,"t_s":9.792162957}
