@@ -237,16 +237,11 @@ mod tests {
                 shape: "circle".into(),
                 id: Some("c1".into()),
                 coordinate: Some((500, 500)),
-                to: None,
-                r#box: None,
-                points: None,
                 text: Some("Mask".into()),
-                color: Some("#38BDF8".into()),
-                bg: None,
+                color: Some("#0A0A0A".into()),
                 radius: Some(30),
                 stroke: Some(3),
-                font_size: None,
-                ttl_ms: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(out.as_deref(), Some("drew circle #c1"));

@@ -2007,16 +2007,11 @@ fn canvas_large_call_output_events_and_deterministic_replay() {
         shape: "circle".into(),
         id: Some("step1".into()),
         coordinate: Some((500, 500)),
-        to: None,
-        r#box: None,
-        points: None,
         text: Some("Check sign".into()),
         color: Some("#38BDF8".into()),
-        bg: None,
         radius: Some(30),
         stroke: Some(3),
-        font_size: None,
-        ttl_ms: None,
+        ..Default::default()
     });
 
     let c = Clock::default();

@@ -22,7 +22,7 @@ pub type Point = (u16, u16);
 pub type Box1000 = [u16; 4];
 
 /// Fast-path on-screen drawing/annotation/text primitive in normalized `0..=1000` screen coordinates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CanvasDraw {
     pub shape: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +45,10 @@ pub struct CanvasDraw {
     pub radius: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,11 +267,11 @@ impl Action {
             let shape = unquote(shape_raw).to_ascii_lowercase();
             let valid_shape = matches!(
                 shape.as_str(),
-                "circle" | "box" | "arrow" | "line" | "path" | "text" | "spotlight" | "remove" | "clear"
+                "circle" | "ellipse" | "box" | "polygon" | "arrow" | "line" | "path" | "text" | "spotlight" | "remove" | "clear"
             );
             if !valid_shape {
                 return Err(format!(
-                    "invalid shape {shape:?}: expected circle, box, arrow, line, path, text, spotlight, remove, or clear"
+                    "invalid shape {shape:?}: expected circle, ellipse, box, polygon, arrow, line, path, text, spotlight, remove, or clear"
                 ));
             }
             let id = seen.remove("id").map(unquote).filter(|s| !s.is_empty());
@@ -277,11 +281,23 @@ impl Action {
             let points_raw = seen.remove("points");
             let text = seen.remove("text").or_else(|| seen.remove("label")).map(|s| s.to_string()).filter(|s| !s.is_empty());
             let color = seen.remove("color").map(unquote).filter(|s| !s.is_empty());
-            let bg = seen.remove("bg").or_else(|| seen.remove("background")).map(unquote).filter(|s| !s.is_empty());
+            let bg = seen
+                .remove("bg")
+                .or_else(|| seen.remove("background"))
+                .or_else(|| seen.remove("fill"))
+                .map(unquote)
+                .filter(|s| !s.is_empty());
             let size_raw = seen.remove("size");
             let radius_raw = seen.remove("radius").or_else(|| if shape == "circle" { size_raw } else { None });
             let font_size_raw = seen.remove("font_size").or_else(|| if shape == "text" { size_raw } else { None });
             let stroke_raw = seen.remove("stroke");
+            let dash = seen
+                .remove("dash")
+                .or_else(|| seen.remove("dasharray"))
+                .or_else(|| seen.remove("line_style"))
+                .map(unquote)
+                .filter(|s| !s.is_empty());
+            let opacity_raw = seen.remove("opacity");
             let ttl_raw = seen.remove("ttl_ms");
             if let Some(extra) = seen.keys().next() {
                 return Err(format!("unknown parameter {extra:?} for canvas_draw"));
@@ -309,9 +325,19 @@ impl Action {
                     r.trim()
                         .parse::<i32>()
                         .ok()
-                        .filter(|&v| v > 0)
-                        .map(|v| v.clamp(1, 24) as u16)
-                        .ok_or_else(|| format!("invalid stroke: expected positive integer, got {:?}", r.trim()))
+                        .filter(|&v| v >= 0)
+                        .map(|v| v.clamp(0, 24) as u16)
+                        .ok_or_else(|| format!("invalid stroke: expected non-negative integer, got {:?}", r.trim()))
+                })
+                .transpose()?;
+            let opacity = opacity_raw
+                .map(|r| {
+                    r.trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(0.05, 1.0))
+                        .ok_or_else(|| format!("invalid opacity: expected float in 0.05..=1.0, got {:?}", r.trim()))
                 })
                 .transpose()?;
             let font_size = font_size_raw
@@ -336,12 +362,15 @@ impl Action {
                 .transpose()?;
             match shape.as_str() {
                 "circle" if coordinate.is_none() => return Err("canvas_draw circle requires parameter \"coordinate\"".into()),
-                "box" | "spotlight" if r#box.is_none() => return Err(format!("canvas_draw {shape} requires parameter \"box\"")),
+                "box" | "ellipse" | "spotlight" if r#box.is_none() => return Err(format!("canvas_draw {shape} requires parameter \"box\"")),
                 "arrow" | "line" if coordinate.is_none() || to.is_none() => {
                     return Err(format!("canvas_draw {shape} requires parameters \"coordinate\" and \"to\""));
                 }
                 "path" if points.as_ref().is_none_or(|p| p.len() < 2) => {
                     return Err("canvas_draw path requires parameter \"points\" with at least 2 [x, y] pairs".into());
+                }
+                "polygon" if points.as_ref().is_none_or(|p| p.len() < 3) => {
+                    return Err("canvas_draw polygon requires parameter \"points\" with at least 3 [x, y] pairs".into());
                 }
                 "text" => {
                     if text.is_none() {
@@ -367,6 +396,8 @@ impl Action {
                     bg,
                     radius,
                     stroke,
+                    dash,
+                    opacity,
                     font_size,
                     ttl_ms,
                 }),
@@ -692,6 +723,12 @@ impl Action {
                 if let Some(s) = d.stroke {
                     parameters.push_str(&format!("<parameter=stroke>\n{s}\n</parameter>\n"));
                 }
+                if let Some(dash) = &d.dash {
+                    parameters.push_str(&format!("<parameter=dash>\n{dash}\n</parameter>\n"));
+                }
+                if let Some(op) = d.opacity {
+                    parameters.push_str(&format!("<parameter=opacity>\n{op}\n</parameter>\n"));
+                }
                 if let Some(fs) = d.font_size {
                     parameters.push_str(&format!("<parameter=font_size>\n{fs}\n</parameter>\n"));
                 }
@@ -965,16 +1002,13 @@ mod tests {
             shape: "circle".into(),
             id: Some("mask".into()),
             coordinate: Some((500, 500)),
-            to: None,
-            r#box: None,
-            points: None,
             text: Some("Layer Mask".into()),
             color: Some("#38BDF8".into()),
             bg: Some("rgba(15,23,42,0.85)".into()),
             radius: Some(40),
             stroke: Some(4),
-            font_size: None,
             ttl_ms: Some(5000),
+            ..Default::default()
         });
         assert_eq!(Action::parse(&circle.call()), Some(circle.clone()));
         assert!(circle.targets().is_empty());
@@ -984,34 +1018,43 @@ mod tests {
             id: Some("ptr".into()),
             coordinate: Some((200, 300)),
             to: Some((800, 700)),
-            r#box: None,
-            points: None,
             text: Some("Click here".into()),
-            color: None,
-            bg: None,
-            radius: None,
-            stroke: None,
-            font_size: None,
-            ttl_ms: None,
+            dash: Some("dashed".into()),
+            opacity: Some(0.85),
+            ..Default::default()
         });
         assert_eq!(Action::parse(&arrow.call()), Some(arrow));
 
         let path = Action::CanvasDraw(CanvasDraw {
             shape: "path".into(),
             id: Some("curve".into()),
-            coordinate: None,
-            to: None,
-            r#box: None,
             points: Some(vec![(100, 100), (200, 150), (350, 90)]),
-            text: None,
             color: Some("#F472B6".into()),
-            bg: None,
-            radius: None,
             stroke: Some(3),
-            font_size: None,
-            ttl_ms: None,
+            ..Default::default()
         });
         assert_eq!(Action::parse(&path.call()), Some(path));
+
+        let poly = Action::CanvasDraw(CanvasDraw {
+            shape: "polygon".into(),
+            id: Some("tri".into()),
+            points: Some(vec![(400, 200), (500, 400), (300, 400)]),
+            color: Some("#DC2626".into()),
+            bg: Some("rgba(220, 38, 38, 0.18)".into()),
+            stroke: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(Action::parse(&poly.call()), Some(poly));
+
+        let ellipse = Action::CanvasDraw(CanvasDraw {
+            shape: "ellipse".into(),
+            id: Some("oval".into()),
+            r#box: Some([200, 200, 600, 400]),
+            color: Some("#16A34A".into()),
+            dash: Some("dotted".into()),
+            ..Default::default()
+        });
+        assert_eq!(Action::parse(&ellipse.call()), Some(ellipse));
 
         // Text without explicit coordinate/box defaults cleanly to top-center banner.
         let bare_text = "<function=canvas_draw>\n<parameter=shape>\ntext\n</parameter>\n<parameter=text>\nStep 1: open layers\n</parameter>\n</function>";

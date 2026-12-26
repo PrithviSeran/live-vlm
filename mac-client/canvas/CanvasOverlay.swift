@@ -241,13 +241,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
 <meta charset="utf-8">
 <style>
   :root {
-    --canvas-accent: #38BDF8;
-    --canvas-fg: #F8FAFC;
-    --canvas-muted: #94A3B8;
-    --canvas-bg: rgba(15, 23, 42, 0.88);
-    --canvas-border: rgba(148, 163, 184, 0.28);
-    --canvas-radius: 14px;
-    --canvas-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --canvas-accent: #0A0A0A;
+    --canvas-ink: #0A0A0A;
+    --canvas-fg: #1F1F1F;
+    --canvas-muted: #6B6B6B;
+    --canvas-bg: rgba(252, 252, 250, 0.94);
+    --canvas-surface: rgba(10, 10, 10, 0.035);
+    --canvas-border: rgba(10, 10, 10, 0.14);
+    --canvas-radius: 6px;
+    --canvas-serif: "Iowan Old Style", "New York", Georgia, "Times New Roman", serif;
+    --canvas-sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "SF Pro Text", sans-serif;
+    --canvas-font: var(--canvas-serif);
     --canvas-mono: ui-monospace, "SF Mono", Menlo, monospace;
   }
   * { box-sizing: border-box; }
@@ -262,6 +266,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     color: var(--canvas-fg);
     -webkit-font-smoothing: antialiased;
     user-select: none;
+  }
+  button, input, textarea, select {
+    font-family: var(--canvas-sans);
   }
   #backdrop {
     position: fixed;
@@ -298,38 +305,45 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     background: var(--canvas-bg);
     color: var(--canvas-fg);
     border: 1px solid var(--canvas-border);
-    border-radius: 12px;
-    padding: 10px 14px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    line-height: 1.45;
-    max-width: 560px;
+    border-radius: var(--canvas-radius);
+    padding: 12px 16px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.07);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    line-height: 1.54;
+    max-width: 540px;
     word-wrap: break-word;
     animation: fadeIn 140ms ease-out;
   }
   .draw-text-card h1, .draw-text-card h2, .draw-text-card h3 {
     margin: 0 0 6px 0;
-    font-weight: 650;
+    font-family: var(--canvas-sans);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--canvas-ink);
   }
   .draw-text-card p { margin: 0 0 6px 0; }
   .draw-text-card p:last-child { margin-bottom: 0; }
-  .draw-text-card ul, .draw-text-card ol { margin: 4px 0; padding-left: 20px; }
+  .draw-text-card ul, .draw-text-card ol { margin: 4px 0; padding-left: 18px; }
   .draw-text-card code {
     font-family: var(--canvas-mono);
-    background: rgba(148, 163, 184, 0.18);
+    background: rgba(10, 10, 10, 0.06);
+    border: 1px solid rgba(10, 10, 10, 0.08);
     padding: 1px 5px;
-    border-radius: 4px;
-    font-size: 0.9em;
+    border-radius: 3px;
+    font-size: 0.86em;
+    color: var(--canvas-ink);
   }
   .draw-text-card pre {
     font-family: var(--canvas-mono);
-    background: rgba(2, 6, 23, 0.72);
-    padding: 8px 10px;
-    border-radius: 8px;
+    background: rgba(10, 10, 10, 0.045);
+    border: 1px solid var(--canvas-border);
+    padding: 9px 11px;
+    border-radius: 4px;
     overflow-x: auto;
-    margin: 6px 0;
-    font-size: 0.88em;
+    margin: 8px 0;
+    font-size: 0.85em;
+    color: var(--canvas-ink);
   }
   .canvas-card {
     position: fixed;
@@ -337,9 +351,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     color: var(--canvas-fg);
     border: 1px solid var(--canvas-border);
     border-radius: var(--canvas-radius);
-    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.42);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.13), 0 1px 4px rgba(0, 0, 0, 0.07);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -365,12 +379,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 12px;
-    background: rgba(255, 255, 255, 0.05);
+    padding: 9px 14px;
+    background: var(--canvas-surface);
     border-bottom: 1px solid var(--canvas-border);
-    font-size: 13px;
-    font-weight: 600;
-    letter-spacing: 0.01em;
+    font-family: var(--canvas-sans);
+    font-size: 12px;
+    font-weight: 550;
+    letter-spacing: -0.01em;
+    color: var(--canvas-ink);
     user-select: none;
     cursor: grab;
   }
@@ -385,29 +401,31 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     gap: 6px;
   }
   .canvas-card-btn {
-    border: none;
-    background: rgba(255, 255, 255, 0.09);
-    color: var(--canvas-fg);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--canvas-muted);
     width: 22px;
     height: 22px;
-    border-radius: 6px;
+    border-radius: 4px;
     cursor: pointer;
-    font-size: 13px;
-    line-height: 22px;
+    font-size: 14px;
+    line-height: 20px;
     padding: 0;
+    transition: background 120ms ease, color 120ms ease;
   }
-  .canvas-card-btn:hover { background: rgba(255, 255, 255, 0.2); }
+  .canvas-card-btn:hover { background: rgba(10, 10, 10, 0.08); color: var(--canvas-ink); }
   .canvas-card-body {
     flex: 1;
-    padding: 12px 14px;
+    padding: 14px 16px;
     overflow: auto;
     position: relative;
   }
   .canvas-card.frameless .canvas-card-body { padding: 0; overflow: visible; }
   .canvas-math {
-    font-family: "STIX Two Math", "Cambria Math", Georgia, serif;
-    font-size: 1.12em;
+    font-family: "STIX Two Math", "Iowan Old Style", Georgia, serif;
+    font-size: 1.14em;
     letter-spacing: 0.01em;
+    color: var(--canvas-ink);
   }
   .canvas-frac {
     display: inline-flex;
@@ -427,43 +445,90 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     flex-direction: column;
     width: 100%;
     height: 100%;
-    background: rgba(2, 6, 23, 0.7);
+    background: #FFFFFF;
     border: 1px solid var(--canvas-border);
-    border-radius: 10px;
+    border-radius: 4px;
     overflow: hidden;
   }
   .sketchpad-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    padding: 6px 8px;
-    background: rgba(255, 255, 255, 0.05);
+    padding: 7px 10px;
+    background: var(--canvas-surface);
     border-bottom: 1px solid var(--canvas-border);
+    font-family: var(--canvas-sans);
+  }
+  .sketchpad-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .sketchpad-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--canvas-border);
+    margin: 0 2px;
   }
   .sketchpad-swatch {
-    width: 18px;
-    height: 18px;
+    width: 15px;
+    height: 15px;
     border-radius: 50%;
-    border: 2px solid transparent;
+    border: 1.5px solid rgba(10, 10, 10, 0.2);
     cursor: pointer;
     padding: 0;
+    transition: transform 110ms ease, box-shadow 110ms ease;
   }
-  .sketchpad-swatch.active { border-color: #fff; transform: scale(1.12); }
+  .sketchpad-swatch.active { box-shadow: 0 0 0 2px #FFFFFF, 0 0 0 3.5px #0A0A0A; transform: scale(1.06); }
+  .sketchpad-color-picker {
+    width: 22px;
+    height: 20px;
+    padding: 0;
+    border: 1px solid var(--canvas-border);
+    border-radius: 4px;
+    background: #FFFFFF;
+    cursor: pointer;
+  }
+  .sketchpad-size {
+    width: 56px;
+    accent-color: #0A0A0A;
+    cursor: pointer;
+  }
+  .sketchpad-size-lbl {
+    font-family: var(--canvas-mono);
+    font-size: 10.5px;
+    color: var(--canvas-muted);
+    min-width: 24px;
+  }
+  .sketchpad-mode {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--canvas-fg);
+    border-radius: 4px;
+    padding: 3px 7px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .sketchpad-mode:hover { background: rgba(10, 10, 10, 0.06); }
+  .sketchpad-mode.active { background: #0A0A0A; color: #FAFAFA; }
   .sketchpad-tool {
     margin-left: auto;
     display: flex;
-    gap: 5px;
+    gap: 4px;
   }
   .sketchpad-tool button {
     border: 1px solid var(--canvas-border);
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--canvas-fg);
-    border-radius: 6px;
+    background: #FFFFFF;
+    color: var(--canvas-ink);
+    border-radius: 4px;
     padding: 3px 8px;
     font-size: 11px;
+    font-weight: 500;
     cursor: pointer;
   }
-  .sketchpad-tool button:hover { background: rgba(255, 255, 255, 0.18); }
+  .sketchpad-tool button:hover { background: rgba(10, 10, 10, 0.06); }
   .sketchpad-canvas {
     flex: 1;
     width: 100%;
@@ -479,29 +544,32 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     z-index: 9999;
     display: none;
     align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
+    gap: 4px;
+    padding: 4px 5px;
     border-radius: 999px;
-    background: rgba(15, 23, 42, 0.82);
-    border: 1px solid rgba(148, 163, 184, 0.32);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: rgba(252, 252, 250, 0.94);
+    border: 1px solid rgba(10, 10, 10, 0.16);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.06);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     pointer-events: auto;
+    font-family: var(--canvas-sans);
     font-size: 11px;
   }
   #canvas-hud button {
-    border: none;
-    background: rgba(255, 255, 255, 0.1);
-    color: #F8FAFC;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #0A0A0A;
     border-radius: 999px;
-    padding: 4px 10px;
+    padding: 4px 11px;
     font-size: 11px;
-    font-weight: 550;
+    font-weight: 500;
+    letter-spacing: -0.005em;
     cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
   }
-  #canvas-hud button:hover { background: rgba(255, 255, 255, 0.22); }
-  #canvas-hud button.locked { background: #F59E0B; color: #0F172A; }
+  #canvas-hud button:hover { background: rgba(10, 10, 10, 0.07); }
+  #canvas-hud button.locked { background: #0A0A0A; color: #FAFAFA; }
   @keyframes fadeIn {
     from { opacity: 0; transform: scale(0.985); }
     to { opacity: 1; transform: scale(1); }
@@ -513,7 +581,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
   <svg id="draw-layer" xmlns="http://www.w3.org/2000/svg">
     <defs id="draw-defs">
       <filter id="canvas-glow" x="-30%" y="-30%" width="160%" height="160%">
-        <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="rgba(0,0,0,0.45)" />
+        <feDropShadow dx="0" dy="0" stdDeviation="1.6" flood-color="rgba(255,255,255,0.72)" />
+        <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="rgba(0,0,0,0.22)" />
       </filter>
     </defs>
     <g id="draw-root"></g>
@@ -681,20 +750,21 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
 
   function makeLabelGroup(x, y, text, color, bg) {
     const g = svgEl("g");
-    const padX = 10, padY = 5, fontSize = 13;
-    const estW = Math.max(40, Math.min(360, text.length * 7.6 + padX * 2));
+    const padX = 10, padY = 5, fontSize = 12;
+    const estW = Math.max(40, Math.min(360, text.length * 7.2 + padX * 2));
     const h = fontSize + padY * 2 + 2;
     const lx = Math.max(8, Math.min(dims.logW - estW - 8, x - estW / 2));
     const ly = Math.max(8, Math.min(dims.logH - h - 8, y));
     g.appendChild(svgEl("rect", {
-      x: lx, y: ly, width: estW, height: h, rx: 8, ry: 8,
-      fill: bg || "rgba(15, 23, 42, 0.9)",
-      stroke: color, "stroke-width": 1.25
+      x: lx, y: ly, width: estW, height: h, rx: 4, ry: 4,
+      fill: bg || "rgba(10, 10, 10, 0.92)",
+      stroke: "rgba(255, 255, 255, 0.22)", "stroke-width": 1
     }));
     const t = svgEl("text", {
-      x: lx + estW / 2, y: ly + h / 2 + 4.5,
-      fill: "#F8FAFC", "font-size": fontSize, "font-weight": 600,
-      "text-anchor": "middle", "font-family": "-apple-system, BlinkMacSystemFont, sans-serif"
+      x: lx + estW / 2, y: ly + h / 2 + 4,
+      fill: "#FAFAFA", "font-size": fontSize, "font-weight": 500,
+      "letter-spacing": "-0.01em",
+      "text-anchor": "middle", "font-family": "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"
     });
     t.textContent = text;
     g.appendChild(t);
@@ -754,9 +824,19 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     const id = spec.id || ("draw-" + (autoId++));
     removeItem(id);
 
-    const color = spec.color || "#38BDF8";
-    const stroke = Number(spec.stroke || 3);
+    const color = spec.color || (shape === "spotlight" ? "#FAFAFA" : "#0A0A0A");
+    const stroke = spec.stroke !== undefined && spec.stroke !== null ? Number(spec.stroke) : 2.5;
     const bg = spec.bg || null;
+    const opacity = spec.opacity !== undefined && spec.opacity !== null ? Math.max(0.05, Math.min(1, Number(spec.opacity))) : null;
+    const dashRaw = spec.dash ? String(spec.dash).trim().toLowerCase() : null;
+    const dashArray = !dashRaw ? null
+      : dashRaw === "dashed" ? "8 6"
+      : dashRaw === "dotted" ? "2 5"
+      : String(spec.dash).trim();
+    const withStrokeStyle = (attrs) => {
+      if (dashArray) attrs["stroke-dasharray"] = dashArray;
+      return attrs;
+    };
 
     if (shape === "text") {
       const div = document.createElement("div");
@@ -765,6 +845,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
       div.innerHTML = markdown(spec.text || "");
       if (spec.color) div.style.color = spec.color;
       if (bg) div.style.background = bg;
+      if (opacity !== null) div.style.opacity = String(opacity);
       if (spec.font_size) div.style.fontSize = Number(spec.font_size) + "px";
       if (spec.box) {
         const r = boxToPx(spec.box);
@@ -782,58 +863,87 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
       textLayer.appendChild(div);
       drawItems.set(id, div);
     } else {
-      const g = svgEl("g", { "data-id": id, filter: "url(#canvas-glow)" });
+      const gAttrs = { "data-id": id, filter: "url(#canvas-glow)" };
+      if (opacity !== null) gAttrs.opacity = opacity;
+      const g = svgEl("g", gAttrs);
       if (shape === "circle") {
         const [cx, cy] = toPx(spec.coordinate[0], spec.coordinate[1]);
         const r = Math.max(8, (Number(spec.radius || 24) / 1000.0) * dims.logW);
-        g.appendChild(svgEl("circle", {
+        g.appendChild(svgEl("circle", withStrokeStyle({
           cx, cy, r,
-          fill: bg || "rgba(56, 189, 248, 0.12)",
+          fill: bg || "rgba(10, 10, 10, 0.05)",
           stroke: color, "stroke-width": stroke
-        }));
+        })));
         if (spec.text) {
-          g.appendChild(makeLabelGroup(cx, cy - r - 34 > 8 ? cy - r - 34 : cy + r + 10, spec.text, color, bg));
+          g.appendChild(makeLabelGroup(cx, cy - r - 34 > 8 ? cy - r - 34 : cy + r + 10, spec.text, color, null));
+        }
+      } else if (shape === "ellipse") {
+        const r = boxToPx(spec.box);
+        const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        g.appendChild(svgEl("ellipse", withStrokeStyle({
+          cx, cy, rx: r.w / 2, ry: r.h / 2,
+          fill: bg || "rgba(10, 10, 10, 0.05)",
+          stroke: color, "stroke-width": stroke
+        })));
+        if (spec.text) {
+          g.appendChild(makeLabelGroup(cx, r.y - 32 > 8 ? r.y - 32 : r.y + r.h + 8, spec.text, color, null));
         }
       } else if (shape === "box") {
         const r = boxToPx(spec.box);
-        g.appendChild(svgEl("rect", {
-          x: r.x, y: r.y, width: r.w, height: r.h, rx: 10, ry: 10,
-          fill: bg || "rgba(56, 189, 248, 0.10)",
+        g.appendChild(svgEl("rect", withStrokeStyle({
+          x: r.x, y: r.y, width: r.w, height: r.h, rx: 5, ry: 5,
+          fill: bg || "rgba(10, 10, 10, 0.04)",
           stroke: color, "stroke-width": stroke
-        }));
+        })));
         if (spec.text) {
-          g.appendChild(makeLabelGroup(r.x + r.w / 2, r.y - 32 > 8 ? r.y - 32 : r.y + r.h + 8, spec.text, color, bg));
+          g.appendChild(makeLabelGroup(r.x + r.w / 2, r.y - 32 > 8 ? r.y - 32 : r.y + r.h + 8, spec.text, color, null));
         }
       } else if (shape === "spotlight") {
         const r = boxToPx(spec.box);
         const maskId = "mask-" + id;
         const mask = svgEl("mask", { id: maskId });
         mask.appendChild(svgEl("rect", { x: 0, y: 0, width: dims.logW, height: dims.logH, fill: "white" }));
-        mask.appendChild(svgEl("rect", { x: r.x, y: r.y, width: r.w, height: r.h, rx: 12, ry: 12, fill: "black" }));
+        mask.appendChild(svgEl("rect", { x: r.x, y: r.y, width: r.w, height: r.h, rx: 6, ry: 6, fill: "black" }));
         drawDefs.appendChild(mask);
         g.appendChild(svgEl("rect", {
           x: 0, y: 0, width: dims.logW, height: dims.logH,
-          fill: bg || "rgba(2, 6, 23, 0.58)",
+          fill: bg || "rgba(0, 0, 0, 0.54)",
           mask: "url(#" + maskId + ")"
         }));
-        g.appendChild(svgEl("rect", {
-          x: r.x, y: r.y, width: r.w, height: r.h, rx: 12, ry: 12,
+        g.appendChild(svgEl("rect", withStrokeStyle({
+          x: r.x, y: r.y, width: r.w, height: r.h, rx: 6, ry: 6,
           fill: "none", stroke: color, "stroke-width": stroke
-        }));
+        })));
         if (spec.text) {
           g.appendChild(makeLabelGroup(r.x + r.w / 2, r.y + r.h + 12 < dims.logH - 36 ? r.y + r.h + 12 : r.y - 34, spec.text, color, null));
         }
       } else if (shape === "arrow" || shape === "line") {
         const [x1, y1] = toPx(spec.coordinate[0], spec.coordinate[1]);
         const [x2, y2] = toPx(spec.to[0], spec.to[1]);
-        const attrs = {
+        const attrs = withStrokeStyle({
           x1, y1, x2, y2,
           stroke: color, "stroke-width": stroke, "stroke-linecap": "round"
-        };
+        });
         if (shape === "arrow") attrs["marker-end"] = ensureArrowMarker(color);
         g.appendChild(svgEl("line", attrs));
         if (spec.text) {
-          g.appendChild(makeLabelGroup((x1 + x2) / 2, (y1 + y2) / 2 - 28, spec.text, color, bg));
+          g.appendChild(makeLabelGroup((x1 + x2) / 2, (y1 + y2) / 2 - 28, spec.text, color, null));
+        }
+      } else if (shape === "polygon") {
+        const pts = (spec.points || []).map((p) => toPx(p[0], p[1]));
+        if (pts.length >= 3) {
+          const ptsAttr = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+          g.appendChild(svgEl("polygon", withStrokeStyle({
+            points: ptsAttr,
+            fill: bg || "rgba(10, 10, 10, 0.06)",
+            stroke: color, "stroke-width": stroke,
+            "stroke-linejoin": "round"
+          })));
+          if (spec.text) {
+            const cx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
+            const minY = Math.min(...pts.map((p) => p[1]));
+            g.appendChild(makeLabelGroup(cx, minY - 32 > 8 ? minY - 32 : minY + 12, spec.text, color, null));
+          }
         }
       } else if (shape === "path") {
         const pts = (spec.points || []).map((p) => toPx(p[0], p[1]));
@@ -842,13 +952,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
           for (let i = 1; i < pts.length; i++) {
             d += ` L ${pts[i][0].toFixed(1)} ${pts[i][1].toFixed(1)}`;
           }
-          g.appendChild(svgEl("path", {
-            d, fill: "none", stroke: color, "stroke-width": stroke,
+          g.appendChild(svgEl("path", withStrokeStyle({
+            d, fill: bg || "none", stroke: color, "stroke-width": stroke,
             "stroke-linecap": "round", "stroke-linejoin": "round"
-          }));
+          })));
           if (spec.text) {
             const last = pts[pts.length - 1];
-            g.appendChild(makeLabelGroup(last[0], last[1] - 32, spec.text, color, bg));
+            g.appendChild(makeLabelGroup(last[0], last[1] - 32, spec.text, color, null));
           }
         }
       }
@@ -897,33 +1007,124 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     const padId = opts.id || container.closest(".canvas-card")?.dataset.id || "sketchpad";
     const wrap = document.createElement("div");
     wrap.className = "sketchpad-wrap";
-    const colors = opts.colors || ["#38BDF8", "#F8FAFC", "#F472B6", "#FACC15", "#4ADE80"];
+    const colors = opts.colors || ["#0A0A0A", "#6B6B6B", "#DC2626", "#EA580C", "#CA8A04", "#16A34A", "#2563EB", "#7C3AED"];
     const bar = document.createElement("div");
     bar.className = "sketchpad-bar";
     let penColor = colors[0];
     let penWidth = Number(opts.strokeWidth || 3);
-    let erasing = false;
+    let tool = "pen";
+    let fillShape = false;
+
+    const toolGroup = document.createElement("div");
+    toolGroup.className = "sketchpad-group";
+    const modeBtns = [];
+    const modeDefs = [
+      ["pen", "Pen"],
+      ["highlight", "Marker"],
+      ["line", "Line"],
+      ["arrow", "Arrow"],
+      ["rect", "Rect"],
+      ["circle", "Oval"],
+      ["eraser", "Eraser"]
+    ];
+    modeDefs.forEach(([id, label]) => {
+      const b = document.createElement("button");
+      b.className = "sketchpad-mode" + (id === tool ? " active" : "");
+      b.textContent = label;
+      b.onclick = () => {
+        tool = id;
+        modeBtns.forEach((m) => m.classList.remove("active"));
+        b.classList.add("active");
+      };
+      modeBtns.push(b);
+      toolGroup.appendChild(b);
+    });
+    const fillBtn = document.createElement("button");
+    fillBtn.className = "sketchpad-mode";
+    fillBtn.textContent = "Fill";
+    fillBtn.title = "Fill closed shapes";
+    fillBtn.onclick = () => {
+      fillShape = !fillShape;
+      fillBtn.classList.toggle("active", fillShape);
+    };
+    toolGroup.appendChild(fillBtn);
+    bar.appendChild(toolGroup);
+
+    const sep1 = document.createElement("div");
+    sep1.className = "sketchpad-sep";
+    bar.appendChild(sep1);
+
+    const colorGroup = document.createElement("div");
+    colorGroup.className = "sketchpad-group";
     const swatches = [];
-    colors.forEach((c, idx) => {
+    const colorPicker = document.createElement("input");
+    colorPicker.type = "color";
+    colorPicker.value = penColor;
+    colorPicker.title = "Pick any color";
+    colorPicker.className = "sketchpad-color-picker";
+
+    colors.forEach((col, idx) => {
       const b = document.createElement("button");
       b.className = "sketchpad-swatch" + (idx === 0 ? " active" : "");
-      b.style.background = c;
+      b.style.background = col;
       b.onclick = () => {
-        erasing = false;
-        penColor = c;
+        penColor = col;
+        colorPicker.value = col;
+        if (tool === "eraser") {
+          tool = "pen";
+          modeBtns.forEach((m, i) => m.classList.toggle("active", i === 0));
+        }
         swatches.forEach((s) => s.classList.remove("active"));
         b.classList.add("active");
       };
       swatches.push(b);
-      bar.appendChild(b);
+      colorGroup.appendChild(b);
     });
+    colorPicker.addEventListener("input", () => {
+      penColor = colorPicker.value;
+      if (tool === "eraser") {
+        tool = "pen";
+        modeBtns.forEach((m, i) => m.classList.toggle("active", i === 0));
+      }
+      swatches.forEach((s) => s.classList.remove("active"));
+    });
+    colorGroup.appendChild(colorPicker);
+    bar.appendChild(colorGroup);
+
+    const sep2 = document.createElement("div");
+    sep2.className = "sketchpad-sep";
+    bar.appendChild(sep2);
+
+    const sizeGroup = document.createElement("div");
+    sizeGroup.className = "sketchpad-group";
+    const sizeSlider = document.createElement("input");
+    sizeSlider.type = "range";
+    sizeSlider.min = "1";
+    sizeSlider.max = "24";
+    sizeSlider.value = String(penWidth);
+    sizeSlider.className = "sketchpad-size";
+    sizeSlider.title = "Stroke width";
+    const sizeLbl = document.createElement("span");
+    sizeLbl.className = "sketchpad-size-lbl";
+    sizeLbl.textContent = `${penWidth}px`;
+    sizeSlider.addEventListener("input", () => {
+      penWidth = Number(sizeSlider.value);
+      sizeLbl.textContent = `${penWidth}px`;
+    });
+    sizeGroup.appendChild(sizeSlider);
+    sizeGroup.appendChild(sizeLbl);
+    bar.appendChild(sizeGroup);
+
     const tools = document.createElement("div");
     tools.className = "sketchpad-tool";
     const undoBtn = document.createElement("button");
     undoBtn.textContent = "Undo";
+    const redoBtn = document.createElement("button");
+    redoBtn.textContent = "Redo";
     const clearBtn = document.createElement("button");
     clearBtn.textContent = "Clear";
     tools.appendChild(undoBtn);
+    tools.appendChild(redoBtn);
     tools.appendChild(clearBtn);
     bar.appendChild(tools);
 
@@ -936,6 +1137,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
 
     const ctx = c.getContext("2d");
     const strokes = [];
+    const redoStack = [];
     let current = null;
     let strokeEmitTimer = null;
     const debounceMs = opts.emitDebounceMs !== undefined ? Number(opts.emitDebounceMs) : 1200;
@@ -958,33 +1160,99 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       redraw();
     }
-    function redraw() {
-      ctx.clearRect(0, 0, c.width, c.height);
-      for (const st of strokes) {
-        if (st.pts.length < 2) continue;
-        ctx.strokeStyle = st.color;
-        ctx.lineWidth = st.width;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
+
+    function renderItem(st) {
+      if (!st.pts || st.pts.length < 2) return;
+      ctx.save();
+      ctx.globalAlpha = st.alpha !== undefined ? st.alpha : 1;
+      ctx.strokeStyle = st.color;
+      ctx.fillStyle = st.color;
+      ctx.lineWidth = st.width;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      if (st.kind === "pen" || st.kind === "highlight" || st.kind === "eraser") {
         ctx.beginPath();
         ctx.moveTo(st.pts[0][0], st.pts[0][1]);
         for (let i = 1; i < st.pts.length; i++) {
           ctx.lineTo(st.pts[i][0], st.pts[i][1]);
         }
         ctx.stroke();
+      } else {
+        const [x0, y0] = st.pts[0];
+        const [x1, y1] = st.pts[st.pts.length - 1];
+        if (st.kind === "line" || st.kind === "arrow") {
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+          if (st.kind === "arrow") {
+            const ang = Math.atan2(y1 - y0, x1 - x0);
+            const head = Math.max(10, st.width * 3.2);
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x1 - head * Math.cos(ang - 0.45), y1 - head * Math.sin(ang - 0.45));
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45));
+            ctx.stroke();
+          }
+        } else if (st.kind === "rect") {
+          const rx = Math.min(x0, x1), ry = Math.min(y0, y1);
+          const rw = Math.abs(x1 - x0), rh = Math.abs(y1 - y0);
+          if (st.fill) {
+            ctx.globalAlpha = 0.18;
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.globalAlpha = 1;
+          }
+          ctx.strokeRect(rx, ry, rw, rh);
+        } else if (st.kind === "circle") {
+          const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+          const rx = Math.max(1, Math.abs(x1 - x0) / 2), ry = Math.max(1, Math.abs(y1 - y0) / 2);
+          ctx.beginPath();
+          ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+          if (st.fill) {
+            ctx.globalAlpha = 0.18;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+          }
+          ctx.stroke();
+        }
       }
+      ctx.restore();
     }
+
+    function redraw() {
+      ctx.clearRect(0, 0, c.width, c.height);
+      for (const st of strokes) renderItem(st);
+    }
+
     c.addEventListener("pointerdown", (e) => {
       cancelPendingStrokeEmit();
       const rect = c.getBoundingClientRect();
-      current = { color: erasing ? "#020617" : penColor, width: erasing ? 14 : penWidth, pts: [[e.clientX - rect.left, e.clientY - rect.top]] };
+      const pt = [e.clientX - rect.left, e.clientY - rect.top];
+      const isEraser = tool === "eraser";
+      const isHl = tool === "highlight";
+      current = {
+        kind: tool,
+        color: isEraser ? "#FFFFFF" : penColor,
+        width: isEraser ? Math.max(14, penWidth * 2.5) : isHl ? Math.max(12, penWidth * 3.5) : penWidth,
+        alpha: isHl ? 0.3 : 1,
+        fill: fillShape,
+        pts: [pt, pt]
+      };
+      redoStack.length = 0;
       strokes.push(current);
       c.setPointerCapture(e.pointerId);
     });
     c.addEventListener("pointermove", (e) => {
       if (!current) return;
       const rect = c.getBoundingClientRect();
-      current.pts.push([e.clientX - rect.left, e.clientY - rect.top]);
+      const pt = [e.clientX - rect.left, e.clientY - rect.top];
+      if (current.kind === "pen" || current.kind === "highlight" || current.kind === "eraser") {
+        current.pts.push(pt);
+      } else {
+        current.pts[1] = pt;
+      }
       redraw();
     });
     c.addEventListener("pointerup", (e) => {
@@ -1003,11 +1271,30 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
         }
       }
     });
-    undoBtn.onclick = () => { cancelPendingStrokeEmit(); strokes.pop(); redraw(); };
-    clearBtn.onclick = () => { cancelPendingStrokeEmit(); strokes.length = 0; redraw(); emit(padId, "sketchpad_cleared", {}); };
+    undoBtn.onclick = () => {
+      cancelPendingStrokeEmit();
+      if (strokes.length > 0) {
+        redoStack.push(strokes.pop());
+        redraw();
+      }
+    };
+    redoBtn.onclick = () => {
+      cancelPendingStrokeEmit();
+      if (redoStack.length > 0) {
+        strokes.push(redoStack.pop());
+        redraw();
+      }
+    };
+    clearBtn.onclick = () => {
+      cancelPendingStrokeEmit();
+      strokes.length = 0;
+      redoStack.length = 0;
+      redraw();
+      emit(padId, "sketchpad_cleared", {});
+    };
     requestAnimationFrame(resize);
     new ResizeObserver(resize).observe(wrap);
-    return { canvas: c, ctx, strokes, clear: () => { strokes.length = 0; redraw(); } };
+    return { canvas: c, ctx, strokes, clear: () => { strokes.length = 0; redoStack.length = 0; redraw(); } };
   }
 
   function applyStyle(id, styles) {
