@@ -1972,3 +1972,115 @@ fn silent_sentinel_after_long_thought_survives_evicted_snapshot() {
     assert_eq!(said, "Yes, still alive!");
     check_format(&stream.mind.inner.transcript());
 }
+
+/// Canvas tool calls support larger `max_canvas_call` budgets (> `max_call`), return JS/DOM outputs back into
+/// `<|im_start|>tool`, accept structured `Event::CanvasEvent` interactions from the user, and replay identically.
+#[test]
+fn canvas_large_call_output_events_and_deterministic_replay() {
+    use engine::action::{CanvasDraw, CanvasOp};
+    use engine::prompt::{PromptMode, PromptOptions};
+
+    let sys_canvas = engine::prompt::system_with_options(
+        PromptMode::RegionsLocal,
+        engine::prompt::EFFORT,
+        PromptOptions { voice: false, canvas: true },
+    );
+    assert!(sys_canvas.contains("\"name\": \"canvas_draw\""));
+    assert!(sys_canvas.contains("\"name\": \"canvas\""));
+    assert!(sys_canvas.contains("window.canvas"));
+
+    // Build a canvas HTML/JS call intentionally longer than `max_call` (20 tokens) yet within `max_canvas_call`.
+    let big_html = "<div class='card'>".to_string() + &"<span>row</span>".repeat(25) + "</div>";
+    let mount = Action::Canvas(CanvasOp {
+        action: "mount".into(),
+        id: Some("math".into()),
+        r#box: Some([550, 80, 960, 880]),
+        title: Some("Math Scratchpad".into()),
+        html: Some(big_html),
+        css: None,
+        js: Some("return 'ready:math';".into()),
+        interactive: Some(true),
+        draggable: Some(true),
+        frameless: None,
+    });
+    let circle = Action::CanvasDraw(CanvasDraw {
+        shape: "circle".into(),
+        id: Some("step1".into()),
+        coordinate: Some((500, 500)),
+        to: None,
+        r#box: None,
+        points: None,
+        text: Some("Check sign".into()),
+        color: Some("#38BDF8".into()),
+        bg: None,
+        radius: Some(30),
+        stroke: Some(3),
+        font_size: None,
+        ttl_ms: None,
+    });
+
+    let c = Clock::default();
+    let mount_w = mount.written();
+    let circle_w = circle.written();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Check sign") {
+            "</think>All set!<|im_end|>".into()
+        } else if body.contains("[Canvas #math event=\"submit\"]: {\"answer\":\"x=3\"}") {
+            format!("</think>Nice, let me check that.{circle_w}<|im_end|>")
+        } else if body.contains("ready:math") {
+            "</think>Your scratchpad is up—try solving it!<|im_end|>".into()
+        } else if body.contains("Open a math whiteboard") {
+            format!("</think>{mount_w}<|im_end|>")
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("live-vlm-canvas-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rec = Recorder::folder(&dir).unwrap();
+
+    let set = Settings {
+        max_call: 20, // Tiny pointer-tool cap; canvas call must succeed via `max_canvas_call`.
+        max_canvas_call: 2048,
+        ..Settings::default()
+    };
+    let mut r = Run::set(
+        mind,
+        &c,
+        vec![
+            frame(0.0, &[]),
+            typed(0.2, "Open a math whiteboard"),
+            (4.0, Event::CanvasEvent { id: "math".into(), event: "submit".into(), data: "{\"answer\":\"x=3\"}".into() }),
+        ],
+        Some(rec),
+        set.clone(),
+    );
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, action: Action::Canvas(_) } => {
+            vec![(now + 0.02, Event::PerformedOutput { id: *id, at: now + 0.02, output: "ready:math".into() })]
+        }
+        Out::Act { id, .. } => vec![(now + 0.02, Event::Performed { id: *id, at: now + 0.02 })],
+        _ => vec![],
+    });
+    r.until(6.5);
+    r.stream.mind.transcript();
+    let acts = r.acts();
+    assert_eq!(acts.len(), 2, "expected mount + circle, got {acts:?}");
+    assert!(matches!(acts[0], Action::Canvas(_)));
+    assert!(matches!(acts[1], Action::CanvasDraw(_)));
+    let (said, _) = r.sent();
+    assert!(said.contains("Your scratchpad is up"), "{said:?}");
+    assert!(said.contains("Nice, let me check that."), "{said:?}");
+    let tr = r.stream.mind.transcript();
+    assert!(tr.contains("<|im_start|>tool\nready:math\n<|im_end|>"), "tool output missing: {tr}");
+    assert!(tr.contains("[Canvas #math event=\"submit\"]: {\"answer\":\"x=3\"}"), "canvas event missing: {tr}");
+    check_format(&tr);
+
+    // Flush recorder by dropping Run, then verify bit-exact deterministic replay.
+    drop(r);
+    let lines = replay(&dir, TOK.clone(), &SYSTEM, set).expect("canvas recording replays identically");
+    assert!(lines > 10);
+    let _ = std::fs::remove_dir_all(&dir);
+}

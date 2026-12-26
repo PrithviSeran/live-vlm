@@ -35,7 +35,7 @@ impl Meter {
     /// of its turn.
     pub fn arrived(&mut self, event: &Event, now: f64, writing: bool) {
         let words = match event {
-            Event::Typed(_) | Event::Heard(_) | Event::Pause => {
+            Event::Typed(_) | Event::Heard(_) | Event::Pause | Event::CanvasEvent { .. } => {
                 self.asked = Some(now);
                 !matches!(event, Event::Pause)
             }

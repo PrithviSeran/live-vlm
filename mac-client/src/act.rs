@@ -660,6 +660,7 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
         Action::SetKeys(keys) => {
             apply_set_keys(keys)?;
         }
+        Action::CanvasDraw(_) | Action::Canvas(_) => {}
         Action::Key(keys) | Action::HoldKey(keys, _) => {
             release_all_held_keys();
             let hold_ms = match action {

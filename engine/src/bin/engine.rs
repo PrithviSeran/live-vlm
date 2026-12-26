@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use engine::config::Config;
 use engine::model::Model;
 use engine::ops::default_ops;
-use engine::prompt::{self, PromptMode};
+use engine::prompt::{self, PromptMode, PromptOptions};
 use engine::recorder::{Recorder, replay};
 use engine::standin::{Real, Script, Scripted, Speeds};
 use engine::meter::Meter;
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
-    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode) = (None, None, None, false);
+    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode) = (None, None, None, false, false);
     let mut voice_cfg = VoiceConfig::default();
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think, mut peek_words) = (None, None, None, None, None, None);
     while let Some(a) = args.next() {
@@ -62,6 +62,10 @@ fn main() -> Result<()> {
         }
         if a == "--voice-mode" {
             voice_mode = true;
+            continue;
+        }
+        if a == "--canvas" {
+            canvas_mode = true;
             continue;
         }
         if a == "--tts-greedy" {
@@ -123,7 +127,7 @@ fn main() -> Result<()> {
     if let Some(folder) = again {
         let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
         let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-        let system = prompt::tokens_with_effort(&tok, pmode, effort);
+        let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice_mode, canvas: canvas_mode });
         println!("identical: {} log lines", replay(&folder, tok.clone(), &system, set)?);
         return Ok(());
     }
@@ -156,7 +160,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -183,7 +187,7 @@ fn main() -> Result<()> {
                 )?;
                 let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
                 let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode) {
+                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
                     println!("\nthat session ended with an error: {e:#}");
                 }
                 if once {
@@ -206,7 +210,7 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
             println!("\nthat session ended with an error: {e:#}");
         }
         if once {
@@ -526,8 +530,10 @@ impl LiveTrace {
                 }
             }
             Event::Performed { id, at } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "performed", "at": at })),
+            Event::PerformedOutput { id, at, output } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "performed", "at": at, "output": output })),
             Event::Refused { id, why } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "refused", "why": why })),
             Event::Held { id } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "held" })),
+            Event::CanvasEvent { id, event, data } => self.write(serde_json::json!({ "event": "canvas_event", "t_s": t_s, "id": id, "name": event, "data": data })),
             Event::Frame(_) => {}
         }
     }
@@ -633,6 +639,7 @@ fn serve<M: Mind>(
     ears: Option<&mpsc::Sender<Sound>>,
     voice: Option<&VoiceHandle>,
     voice_mode: bool,
+    canvas_mode: bool,
 ) -> Result<()> {
     let (client, _) = listener.accept()?;
     client.set_nodelay(true)?;
@@ -687,12 +694,23 @@ fn serve<M: Mind>(
                     lv.store(enabled, Ordering::Release);
                     true
                 }
+                (Arrived::CanvasMode(enabled), _) => {
+                    println!("\n[client canvas overlay: {}]", if enabled { "enabled" } else { "disabled" });
+                    true
+                }
+                (Arrived::CanvasEvent { id, event, data, .. }, _) => {
+                    tx.send(Incoming::Event(Event::CanvasEvent { id, event, data })).is_ok()
+                }
                 (Arrived::FrameWithApp { frame: f, active_app }, _) => tx
                     .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + ahead, image: f.image }), active_app))
                     .is_ok(),
-                (Arrived::PerformedWithApp { id, at, active_app }, _) => tx
-                    .send(Incoming::EventWithApp(Event::Performed { id, at: at + ahead }, active_app))
-                    .is_ok(),
+                (Arrived::PerformedWithApp { id, at, active_app, output }, _) => {
+                    let ev = match output {
+                        Some(out) => Event::PerformedOutput { id, at: at + ahead, output: out },
+                        None => Event::Performed { id, at: at + ahead },
+                    };
+                    tx.send(Incoming::EventWithApp(ev, active_app)).is_ok()
+                }
                 (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + ahead, image: f.image }))).is_ok(),
                 (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + ahead, image: f.image })).is_ok(),
                 (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + ahead })).is_ok(),
@@ -715,7 +733,7 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_voice(&tok, pmode, effort, voice.is_some() || voice_mode);
+    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice.is_some() || voice_mode, canvas: canvas_mode });
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",
@@ -727,6 +745,7 @@ fn serve<M: Mind>(
             "quiet_when_idle": set.quiet_when_idle,
             "peek_words": set.peek_words,
             "silent_sentinel": set.silent_sentinel,
+            "canvas": canvas_mode,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;
@@ -952,8 +971,36 @@ fn parse_think(s: &str) -> Result<ThinkMode> {
     }
 }
 
-/// Stands in for the model with no case to follow. It answers whatever is typed or said, clicks somewhere when only
-/// the screen changed, about one time in four, and otherwise keeps quiet.
+/// Extracts genuine user-typed/spoken/canvas-event lines from `<|im_start|>user\n` blocks, ignoring
+/// `<|im_start|>tool\n` outputs, vision tokens, and engine-injected metadata headers (`Active app:`, `Region N`, etc.).
+fn user_words_in(given: &str) -> String {
+    let mut out = Vec::new();
+    for block in given.split("<|im_start|>user\n").skip(1) {
+        let body = block.split_once("<|im_end|>").map_or(block, |(b, _)| b);
+        let no_vision: String = body
+            .split("<|vision_start|>")
+            .map(|p| p.split_once("<|vision_end|>").map_or(p, |q| q.1))
+            .collect();
+        for line in no_vision.lines() {
+            let t = line.trim();
+            if t.is_empty()
+                || t.starts_with("Active app:")
+                || t.starts_with("Held keys:")
+                || t.starts_with("Region ")
+                || t.starts_with("Full screen (region ")
+                || t.starts_with("Changed region ")
+                || t.starts_with("Context compacted")
+            {
+                continue;
+            }
+            out.push(t.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Stands in for the model with no case to follow. It answers whatever is typed, spoken, or emitted by a canvas
+/// widget, and stays quiet on screen-only or post-tool frames so live terminal capture never feeds back into itself.
 fn script(context: &str) -> String {
     // What it has been given since its last turn.
     let closed = context.ends_with("<|im_start|>assistant\n<think></think>");
@@ -965,18 +1012,82 @@ fn script(context: &str) -> String {
         Some((_, last)) => last.split_once("<|im_end|>\n").map_or("", |g| g.1),
         None => context.find("<|im_start|>user\n").map_or("", |from| &context[from..]),
     };
-    // Mixed up, so that answers vary: the length alone can grow by the same amount every time.
-    let n = (context.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> 40;
-    let click = engine::action::Action::Click(((n % 1000) as u16, (n / 7 % 1000) as u16)).written();
-    let words: String = given.split("<|vision_start|>").map(|p| p.split_once("<|vision_end|>").map_or(p, |q| q.1)).collect();
-    let words = words.replace("<|im_start|>user\n", "").replace("<|im_start|>tool\n", "").replace("<|im_end|>", "");
+    let words = user_words_in(given);
     let pre = if closed { "" } else { "</think>" };
-    if !words.trim().is_empty() && given.contains("<|im_start|>user") {
+    if !words.trim().is_empty() {
+        let lower = words.to_ascii_lowercase();
         let thought = if closed { "" } else { "This is a stand-in for the model, so there is nothing to think about.</think>" };
+        if words.starts_with("[Canvas #") {
+            return format!("{thought}Got your canvas interaction: {}<|im_end|>", words.trim());
+        }
+        if lower.contains("clear canvas") {
+            let clear = engine::action::Action::Canvas(engine::action::CanvasOp {
+                action: "clear".into(),
+                id: None,
+                r#box: None,
+                title: None,
+                html: None,
+                css: None,
+                js: None,
+                interactive: None,
+                draggable: None,
+                frameless: None,
+            })
+            .written();
+            return format!("{thought}Cleared the canvas.{clear}<|im_end|>");
+        }
+        if lower.contains("whiteboard") || lower.contains("sketchpad") || lower.contains("canvas demo") {
+            let mount = engine::action::Action::Canvas(engine::action::CanvasOp {
+                action: "mount".into(),
+                id: Some("demo".into()),
+                r#box: Some([560, 80, 960, 860]),
+                title: Some("Live Interactive Canvas".into()),
+                html: Some("<div style=\"display:flex;flex-direction:column;gap:10px;height:100%\"><div id=\"math-box\" style=\"font-size:18px;padding:10px;border-radius:10px;background:rgba(56,189,248,0.12)\"></div><div id=\"pad\" style=\"flex:1;min-height:220px;border-radius:10px;overflow:hidden\"></div><button id=\"done-btn\" style=\"padding:8px 14px;border-radius:8px;border:none;background:#38BDF8;color:#0F172A;font-weight:600;cursor:pointer\">Check my work</button></div>".into()),
+                css: None,
+                js: Some("el.querySelector('#math-box').innerHTML = canvas.renderMath('Solve: x^2 - 5x + 6 = 0'); canvas.makeSketchpad(el.querySelector('#pad'), {id: 'demo'}); el.querySelector('#done-btn').onclick = () => emit('check', {status: 'clicked'}); return 'mounted demo whiteboard';".into()),
+                interactive: Some(true),
+                draggable: Some(true),
+                frameless: None,
+            })
+            .written();
+            return format!("{thought}Opening an interactive whiteboard on your screen.{mount}<|im_end|>");
+        }
+        if lower.contains("cat") {
+            let cat = engine::action::Action::Canvas(engine::action::CanvasOp {
+                action: "mount".into(),
+                id: Some("cat".into()),
+                r#box: Some([360, 220, 640, 620]),
+                title: None,
+                html: Some("<svg viewBox=\"0 0 240 240\" style=\"width:100%;height:100%;overflow:visible\"><polygon points=\"42,95 62,25 104,72\" fill=\"rgba(244,114,182,0.22)\" stroke=\"#F472B6\" stroke-width=\"5\" stroke-linejoin=\"round\"/><polygon points=\"198,95 178,25 136,72\" fill=\"rgba(244,114,182,0.22)\" stroke=\"#F472B6\" stroke-width=\"5\" stroke-linejoin=\"round\"/><polygon points=\"112,132 128,132 120,144\" fill=\"#F472B6\"/><path d=\"M 120 144 Q 108 158 96 150 M 120 144 Q 132 158 144 150\" fill=\"none\" stroke=\"#F472B6\" stroke-width=\"4\" stroke-linecap=\"round\"/><path d=\"M 30 132 L 88 136 M 24 148 L 88 146 M 34 164 L 90 156 M 210 132 L 152 136 M 216 148 L 152 146 M 206 164 L 150 156\" stroke=\"#F8FAFC\" stroke-width=\"3.5\" stroke-linecap=\"round\"/></svg>".into()),
+                css: None,
+                js: None,
+                interactive: Some(false),
+                draggable: None,
+                frameless: Some(true),
+            })
+            .written();
+            return format!("{thought}Drew transparent cat ears and whiskers right on screen.{cat}<|im_end|>");
+        }
+        if lower.contains("circle") || lower.contains("draw") {
+            let draw = engine::action::Action::CanvasDraw(engine::action::CanvasDraw {
+                shape: "circle".into(),
+                id: Some("hint".into()),
+                coordinate: Some((500, 500)),
+                to: None,
+                r#box: None,
+                points: None,
+                text: Some("Right here".into()),
+                color: Some("#38BDF8".into()),
+                bg: None,
+                radius: Some(42),
+                stroke: Some(4),
+                font_size: Some(16),
+                ttl_ms: None,
+            })
+            .written();
+            return format!("{thought}Pointing it out on your screen.{draw}<|im_end|>");
+        }
         return format!("{thought}I am only a stand-in. I was given: {}<|im_end|>", words.trim().replace('\n', " "));
     }
-    match n % 4 {
-        0 if given.contains("<|vision_start|>") => format!("{pre}{click}<|im_end|>"),
-        _ => format!("{pre}<|im_end|>"),
-    }
+    format!("{pre}<|im_end|>")
 }

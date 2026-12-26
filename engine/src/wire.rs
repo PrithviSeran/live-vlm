@@ -52,6 +52,8 @@ pub enum ToEngine {
         at: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     Refused { id: u32, why: String },
     Held { id: u32 },
@@ -59,6 +61,10 @@ pub enum ToEngine {
     UserInput { at: f64, kind: String },
     /// Tells the engine the client is running local voice TTS (so engine enables voice-style prompt + VAD StopSound).
     VoiceMode { enabled: bool },
+    /// Tells the engine the client has a live on-screen canvas overlay attached.
+    CanvasMode { enabled: bool },
+    /// Structured user interaction emitted from an interactive canvas widget (`window.canvas.emit(...)`).
+    CanvasEvent { at: f64, id: String, event: String, data: String },
 }
 
 const MOST: u32 = 64 << 20;
@@ -149,10 +155,14 @@ pub enum Arrived {
     UserInput { at: f64, kind: String },
     /// Frame + optional OS frontmost app/window context.
     FrameWithApp { frame: Frame, active_app: Option<String> },
-    /// Action performed + optional post-action OS frontmost app/window context.
-    PerformedWithApp { id: u32, at: f64, active_app: Option<String> },
+    /// Action performed + optional post-action OS frontmost app/window context and optional tool output text.
+    PerformedWithApp { id: u32, at: f64, active_app: Option<String>, output: Option<String> },
     /// Client requested voice-mode prompt / VAD StopSound signaling (for local Mac TTS).
     VoiceMode(bool),
+    /// Client announced a live on-screen canvas overlay.
+    CanvasMode(bool),
+    /// Structured user interaction event emitted by an interactive canvas widget.
+    CanvasEvent { at: f64, id: String, event: String, data: String },
 }
 
 /// The engine's end: the screen as it is now, kept up to date from what the client sends.
@@ -188,9 +198,9 @@ impl Receiver {
                 }
                 Event::Frame(frame)
             }
-            ToEngine::Performed { id, at, active_app } => {
-                if active_app.is_some() {
-                    return Ok(Arrived::PerformedWithApp { id, at, active_app });
+            ToEngine::Performed { id, at, active_app, output } => {
+                if active_app.is_some() || output.is_some() {
+                    return Ok(Arrived::PerformedWithApp { id, at, active_app, output });
                 }
                 Event::Performed { id, at }
             }
@@ -198,6 +208,8 @@ impl Receiver {
             ToEngine::Held { id } => Event::Held { id },
             ToEngine::UserInput { at, kind } => return Ok(Arrived::UserInput { at, kind }),
             ToEngine::VoiceMode { enabled } => return Ok(Arrived::VoiceMode(enabled)),
+            ToEngine::CanvasMode { enabled } => return Ok(Arrived::CanvasMode(enabled)),
+            ToEngine::CanvasEvent { at, id, event, data } => return Ok(Arrived::CanvasEvent { at, id, event, data }),
         }))
     }
 }
@@ -311,15 +323,20 @@ mod tests {
         let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
         let f0 = screen(40, 50, 60);
         s.frame_with_app(&mut b, 0.5, &f0, Some("Safari — Coolmath Games".into())).unwrap().unwrap();
-        send(&mut b, &ToEngine::Performed { id: 3, at: 1.2, active_app: Some("Antigravity".into()) }, &[]).unwrap();
+        send(&mut b, &ToEngine::Performed { id: 3, at: 1.2, active_app: Some("Antigravity".into()), output: Some("mounted #math".into()) }, &[]).unwrap();
         send(&mut b, &ToEngine::VoiceMode { enabled: true }, &[]).unwrap();
+        send(&mut b, &ToEngine::CanvasMode { enabled: true }, &[]).unwrap();
+        send(&mut b, &ToEngine::CanvasEvent { at: 2.5, id: "math".into(), event: "submit".into(), data: "{\"x\":3}".into() }, &[]).unwrap();
         let mut from = &b[..];
         let Arrived::FrameWithApp { frame, active_app } = r.arrived(&mut from).unwrap() else { panic!("expected FrameWithApp") };
         assert_eq!(frame.at, 0.5);
         assert_eq!(active_app.as_deref(), Some("Safari — Coolmath Games"));
-        let Arrived::PerformedWithApp { id, at, active_app } = r.arrived(&mut from).unwrap() else { panic!("expected PerformedWithApp") };
-        assert_eq!((id, at, active_app.as_deref()), (3, 1.2, Some("Antigravity")));
+        let Arrived::PerformedWithApp { id, at, active_app, output } = r.arrived(&mut from).unwrap() else { panic!("expected PerformedWithApp") };
+        assert_eq!((id, at, active_app.as_deref(), output.as_deref()), (3, 1.2, Some("Antigravity"), Some("mounted #math")));
         let Arrived::VoiceMode(true) = r.arrived(&mut from).unwrap() else { panic!("expected VoiceMode(true)") };
+        let Arrived::CanvasMode(true) = r.arrived(&mut from).unwrap() else { panic!("expected CanvasMode(true)") };
+        let Arrived::CanvasEvent { at, id, event, data } = r.arrived(&mut from).unwrap() else { panic!("expected CanvasEvent") };
+        assert_eq!((at, id.as_str(), event.as_str(), data.as_str()), (2.5, "math", "submit", "{\"x\":3}"));
     }
 
     #[test]

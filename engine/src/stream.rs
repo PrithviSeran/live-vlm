@@ -82,10 +82,14 @@ pub enum Event {
     Frame(Frame),
     /// The client carried out an action, at this time.
     Performed { id: u32, at: f64 },
+    /// The client carried out an action and returned short tool output text (e.g. canvas JS eval result).
+    PerformedOutput { id: u32, at: f64, output: String },
     /// The client did not carry out an action.
     Refused { id: u32, why: String },
     /// The client is asking the user to confirm an action. The engine goes on waiting for what comes of it.
     Held { id: u32 },
+    /// Structured user interaction emitted from an interactive on-screen canvas widget.
+    CanvasEvent { id: String, event: String, data: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +218,8 @@ pub struct Settings {
     pub max_thought: usize,
     /// The longest call, in tokens. One that runs on past this is taken back.
     pub max_call: usize,
+    /// The longest canvas call (`canvas` / `canvas_draw`), in tokens, allowing rich HTML/CSS/SVG/JS widgets.
+    pub max_canvas_call: usize,
     /// How different a click target may look, from 0 to 255, before the click is called off.
     pub target_change: f32,
     /// After this many cancelled actions in a row, the next one fires anyway: its target may never hold still.
@@ -256,6 +262,7 @@ impl Default for Settings {
             patience: 1.0,
             max_thought: 2048,
             max_call: 512,
+            max_canvas_call: 4096,
             target_change: 12.0,
             max_cancels: 2,
             budget: usize::MAX,
@@ -354,6 +361,7 @@ struct Turn<K> {
 /// The user's words as they arrive, typed and spoken, in the order they came.
 enum Said {
     Typed(String),
+    CanvasEvent { id: String, event: String, data: String },
     Word(String),
     Pause,
 }
@@ -570,6 +578,15 @@ impl<M: Mind> Stream<M> {
                     self.settle = Some(now + wait);
                 }
             }
+            Event::PerformedOutput { id, at, output } => {
+                if self.reported(id) {
+                    self.acted_at = at;
+                    let clipped = clip(&output, 1000);
+                    self.results.push_back((!clipped.is_empty()).then_some(clipped));
+                    let wait = if self.last_action_nonblocking { self.set.patience.min(0.12) } else { self.set.patience };
+                    self.settle = Some(now + wait);
+                }
+            }
             Event::Refused { id, why } => {
                 if self.reported(id) {
                     self.push_action(format!("Tool refused: {}", clip(&why, 160)));
@@ -577,6 +594,9 @@ impl<M: Mind> Stream<M> {
                 }
             }
             Event::Held { .. } => {}
+            Event::CanvasEvent { id, event, data } => {
+                self.said.push_back(Said::CanvasEvent { id, event, data });
+            }
         }
         Ok(())
     }
@@ -676,7 +696,7 @@ impl<M: Mind> Stream<M> {
         // turns, but let an in-flight mid-sentence peek/interjection finish (~15 tokens) so trailing user syllables
         // don't cancel a proactive interjection before it lands.
         let in_peek = self.turn.as_ref().is_some_and(|t| t.peek);
-        if matches!(self.said.front(), Some(Said::Typed(_)))
+        if matches!(self.said.front(), Some(Said::Typed(_) | Said::CanvasEvent { .. }))
             || (!in_peek && matches!(self.said.front(), Some(Said::Word(_))))
         {
             self.interrupt(now, out)?;
@@ -901,7 +921,7 @@ impl<M: Mind> Stream<M> {
     /// and go in as they come: the model has read every word by the time the speaker pauses.
     fn read_words(&mut self) -> Result<()> {
         let mut ids = vec![];
-        while let Some(Said::Typed(_) | Said::Word(_)) = self.said.front() {
+        while let Some(Said::Typed(_) | Said::CanvasEvent { .. } | Said::Word(_)) = self.said.front() {
             match self.said.pop_front() {
                 Some(Said::Typed(words)) => {
                     if !self.heard_buf.trim().is_empty() {
@@ -915,6 +935,31 @@ impl<M: Mind> Stream<M> {
                     self.input(&mut ids, true);
                     ids.extend(self.tok.text(&words));
                     // Typed words are whole, and end whatever was being said.
+                    (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
+                    self.words_since_peek = 0;
+                    if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
+                        self.force_full_frame = true;
+                        let at = self.seen.unwrap_or(0.0);
+                        self.seed_full_refresh_slot(at);
+                    }
+                    if self.set.quiet_when_idle || self.force_full_frame {
+                        self.looked = false;
+                    }
+                }
+                Some(Said::CanvasEvent { id, event, data }) => {
+                    if !self.heard_buf.trim().is_empty() {
+                        let flushed = clip(self.heard_buf.trim(), 240);
+                        self.push_conversation(format!("User (spoken): {flushed}"));
+                        self.heard_buf.clear();
+                    }
+                    let msg = if data.trim().is_empty() {
+                        format!("[Canvas #{id} event={event:?}]")
+                    } else {
+                        format!("[Canvas #{id} event={event:?}]: {}", clip(&data, 600))
+                    };
+                    self.push_conversation(format!("User (canvas): {}", clip(&msg, 240)));
+                    self.input(&mut ids, true);
+                    ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
@@ -1410,6 +1455,9 @@ impl<M: Mind> Stream<M> {
                                         self.held_keys = keys.clone();
                                         self.last_action_nonblocking = true;
                                     }
+                                    Action::CanvasDraw(_) | Action::Canvas(_) => {
+                                        self.last_action_nonblocking = true;
+                                    }
                                     Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
                                         self.held_keys.clear();
                                         self.last_action_nonblocking = false;
@@ -1433,7 +1481,9 @@ impl<M: Mind> Stream<M> {
                     }
                     turn.note.kept = true;
                     turn.part = Writing::Words;
-                } else if self.tok.is_control(t) || tokens + 1 >= self.set.max_call {
+                } else if self.tok.is_control(t)
+                    || tokens + 1 >= if is_canvas_call(&self.call) { self.set.max_canvas_call.max(self.set.max_call) } else { self.set.max_call }
+                {
                     // It never finished the call: the turn ended inside it, or it ran on and on. An unfinished call
                     // never fires, and is taken back.
                     self.back(mark)?;
@@ -1651,6 +1701,12 @@ impl<M: Mind> Stream<M> {
         }
         Ok(())
     }
+}
+
+/// Returns true when the in-progress `<tool_call>` payload is a `canvas` or `canvas_draw` invocation.
+fn is_canvas_call(buf: &[u8]) -> bool {
+    let trimmed = buf.iter().position(|&b| !b.is_ascii_whitespace()).map_or(&[][..], |i| &buf[i..]);
+    trimmed.starts_with(b"<function=canvas")
 }
 
 /// Collapses newlines and truncates to at most `max_chars` Unicode scalar values for compact history summaries.

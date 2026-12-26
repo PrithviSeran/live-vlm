@@ -24,12 +24,14 @@
 //! `--measure FILE` needs no engine. It tries the difference function on the screen by itself: see `measure`.
 
 mod act;
+mod canvas;
 mod local_tts;
 mod measure;
 mod play;
 mod source;
 
 use anyhow::{Context, Result, bail};
+use canvas::CanvasOverlay;
 use engine::action::Action;
 use engine::patches::UNIT;
 use engine::stream::Out;
@@ -55,16 +57,21 @@ fn main() -> Result<()> {
     let mut every = 4.0;
     let (mut sound, mut sound_at): (Option<String>, f64) = (None, 2.0);
     let mut execute = false;
+    let mut enable_canvas = false;
     let mut speak = false;
     let mut no_aec = false;
     let mut max_width = 0usize;
-    let mut local_voice_dir: Option<PathBuf> = None;
-    let mut speaker = "caramel-2-female".to_string();
+    let mut local_voice_spec: Option<String> = None;
+    let mut speaker = "fantine".to_string();
     let mut tts_steps = 10usize;
     let mut record_audio: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         if a == "--act" {
             execute = true;
+            continue;
+        }
+        if a == "--canvas" {
+            enable_canvas = true;
             continue;
         }
         if a == "--speak" {
@@ -91,7 +98,7 @@ fn main() -> Result<()> {
             "--sound-at" => sound_at = value.parse()?,
             "--max-width" => max_width = value.parse()?,
             "--voice" => {
-                local_voice_dir = Some(PathBuf::from(value));
+                local_voice_spec = Some(value);
                 speak = true;
             }
             "--speaker" => speaker = value,
@@ -123,14 +130,14 @@ fn main() -> Result<()> {
         None
     };
     let playback = audio_io.as_ref().map(|io| io.queue());
-    let local_voice = match (&local_voice_dir, &playback) {
-        (Some(dir), Some(pb)) => {
+    let local_voice = match (&local_voice_spec, &playback) {
+        (Some(spec), Some(pb)) => {
             let t0 = Instant::now();
-            let lv = LocalVoice::start(dir, &speaker, tts_steps, pb.clone())?;
+            let lv = LocalVoice::start(spec, &speaker, tts_steps, pb.clone())?;
             println!(
-                "local Caramel-2 MLX voice ready in {:.2} s (speaker={speaker}, steps={tts_steps}, dir={})",
+                "local {} voice ready in {:.2} s (speaker={speaker}, model={spec})",
+                lv.backend_name(),
                 t0.elapsed().as_secs_f64(),
-                dir.display()
             );
             Some(Arc::new(lv))
         }
@@ -177,8 +184,21 @@ fn main() -> Result<()> {
         is_screen: kind == "screen",
         playback,
         local_voice,
+        canvas: Mutex::new(None),
+        last_quiet: AtomicBool::new(false),
     };
     let line = Arc::new(line);
+    if enable_canvas {
+        let l = line.clone();
+        let overlay = CanvasOverlay::start(display, false, start, move |at, id, event, data| {
+            println!("[{at:7.2}] [canvas event #{id} {event}]: {data}");
+            let _ = send(&mut *l.stream.lock().unwrap(), &ToEngine::CanvasEvent { at, id, event, data }, &[]);
+        })?;
+        let (pic, cap) = *line.dims.lock().unwrap();
+        let _ = overlay.update_dims(pic, cap, (width, height));
+        *line.canvas.lock().unwrap() = Some(Arc::new(overlay));
+        println!("transparent on-screen canvas overlay enabled (--canvas, display {display})");
+    }
     // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
     // this says what ours shows, so that it can tell when our pictures were taken.
     let mut incoming = std::io::BufReader::new(stream.try_clone()?);
@@ -188,6 +208,9 @@ fn main() -> Result<()> {
     send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
     if line.local_voice.is_some() {
         send(&mut *line.stream.lock().unwrap(), &ToEngine::VoiceMode { enabled: true }, &[])?;
+    }
+    if enable_canvas {
+        send(&mut *line.stream.lock().unwrap(), &ToEngine::CanvasMode { enabled: true }, &[])?;
     }
 
     let disconnected = Arc::new(AtomicBool::new(false));
@@ -277,6 +300,9 @@ fn main() -> Result<()> {
         // Whatever piled up while sending the last frame is already gone: the source only keeps the newest.
         let Some((at, image, cap)) = source.newest(Duration::from_millis(50)) else { continue };
         *line.dims.lock().unwrap() = ((image.width, image.height), cap);
+        if let Some(cv) = line.canvas.lock().unwrap().clone() {
+            let _ = cv.update_dims((image.width, image.height), cap, (width, height));
+        }
         let t = Instant::now();
         // Nothing is sent for a picture the engine already has.
         let app = if kind == "screen" { act::active_app() } else { None };
@@ -333,6 +359,10 @@ struct Line {
     is_screen: bool,
     playback: Option<Arc<PlaybackQueue>>,
     local_voice: Option<Arc<LocalVoice>>,
+    canvas: Mutex<Option<Arc<CanvasOverlay>>>,
+    /// Suppresses consecutive `(it looked and had nothing to say)` lines so printing to a captured Terminal window
+    /// cannot feed back into ScreenCaptureKit as a self-sustaining loop.
+    last_quiet: AtomicBool,
 }
 
 impl Line {
@@ -387,6 +417,7 @@ impl Line {
         };
         match &out {
             Out::Say(words) => {
+                self.last_quiet.store(false, Ordering::Relaxed);
                 if let Some(lv) = &self.local_voice {
                     lv.on_say(words);
                 }
@@ -394,10 +425,14 @@ impl Line {
                 return Ok(());
             }
             Out::Think(words) => {
+                self.last_quiet.store(false, Ordering::Relaxed);
                 show("thinks: ", words);
                 return Ok(());
             }
             _ => {}
+        }
+        if !matches!(out, Out::Quiet | Out::Hello) {
+            self.last_quiet.store(false, Ordering::Relaxed);
         }
         if !std::mem::take(&mut *open).is_empty() {
             println!();
@@ -405,22 +440,67 @@ impl Line {
         match out {
             Out::Act { id, action } => {
                 let (picture, capture) = *self.dims.lock().unwrap();
-                if self.execute {
-                    println!("[{now:7.2}] ACT: {}", describe(&action, picture, capture, (width, height)));
-                    match act::perform(&action, picture, capture, (width, height)) {
-                        Ok(()) => {
+                match &action {
+                    Action::CanvasDraw(draw_spec) => {
+                        let cv = self.canvas.lock().unwrap().clone();
+                        if let Some(cv) = cv {
+                            println!("[{now:7.2}] CANVAS: {}", describe(&action, picture, capture, (width, height)));
+                            let _ = cv.update_dims(picture, capture, (width, height));
+                            match cv.draw(draw_spec) {
+                                Ok(output) => {
+                                    let active_app = if self.is_screen { act::active_app() } else { None };
+                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
+                                }
+                                Err(e) => {
+                                    println!("[{now:7.2}] CANVAS FAILED: {e:#}");
+                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                                }
+                            }
+                        } else {
+                            println!("[{now:7.2}] would {} (pass --canvas to enable overlay)", describe(&action, picture, capture, (width, height)));
                             let active_app = if self.is_screen { act::active_app() } else { None };
-                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app }, &[])?;
-                        }
-                        Err(e) => {
-                            println!("[{now:7.2}] ACT FAILED: {e:#}");
-                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
                         }
                     }
-                } else {
-                    println!("[{now:7.2}] would {}", describe(&action, picture, capture, (width, height)));
-                    let active_app = if self.is_screen { act::active_app() } else { None };
-                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app }, &[])?;
+                    Action::Canvas(op_spec) => {
+                        let cv = self.canvas.lock().unwrap().clone();
+                        if let Some(cv) = cv {
+                            println!("[{now:7.2}] CANVAS: {}", describe(&action, picture, capture, (width, height)));
+                            let _ = cv.update_dims(picture, capture, (width, height));
+                            match cv.exec(op_spec) {
+                                Ok(output) => {
+                                    let active_app = if self.is_screen { act::active_app() } else { None };
+                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
+                                }
+                                Err(e) => {
+                                    println!("[{now:7.2}] CANVAS FAILED: {e:#}");
+                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                                }
+                            }
+                        } else {
+                            println!("[{now:7.2}] would {} (pass --canvas to enable overlay)", describe(&action, picture, capture, (width, height)));
+                            let active_app = if self.is_screen { act::active_app() } else { None };
+                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
+                        }
+                    }
+                    _ if self.execute => {
+                        println!("[{now:7.2}] ACT: {}", describe(&action, picture, capture, (width, height)));
+                        match act::perform(&action, picture, capture, (width, height)) {
+                            Ok(()) => {
+                                let active_app = if self.is_screen { act::active_app() } else { None };
+                                send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output: None }, &[])?;
+                            }
+                            Err(e) => {
+                                println!("[{now:7.2}] ACT FAILED: {e:#}");
+                                send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                            }
+                        }
+                    }
+                    _ => {
+                        println!("[{now:7.2}] would {}", describe(&action, picture, capture, (width, height)));
+                        let active_app = if self.is_screen { act::active_app() } else { None };
+                        send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
+                    }
                 }
             }
             // The engine made out a word. It is shown, and what it means is left to the model.
@@ -447,7 +527,11 @@ impl Line {
                 }
             }
             Out::Hello => {}
-            Out::Quiet => println!("[{now:7.2}] (it looked and had nothing to say)"),
+            Out::Quiet => {
+                if !self.last_quiet.swap(true, Ordering::Relaxed) {
+                    println!("[{now:7.2}] (it looked and had nothing to say)");
+                }
+            }
             other => println!("[{now:7.2}] {other:?}"),
         }
         Ok(())
@@ -477,5 +561,13 @@ fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), l
                 format!("hold keys {} (non-blocking)", k.join("+"))
             }
         }
+        Action::CanvasDraw(d) => d.id.as_deref().map_or_else(
+            || format!("canvas_draw {}", d.shape),
+            |id| format!("canvas_draw {} #{id}", d.shape),
+        ),
+        Action::Canvas(c) => c.id.as_deref().map_or_else(
+            || format!("canvas {}", c.action),
+            |id| format!("canvas {} #{id}", c.action),
+        ),
     }
 }

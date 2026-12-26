@@ -56,8 +56,10 @@ impl Recorder {
             Event::Word(word) => json!({ "word": word }),
             Event::Pause => json!({ "pause": true }),
             Event::Performed { id, at } => json!({ "performed": id, "at": at }),
+            Event::PerformedOutput { id, at, output } => json!({ "performed": id, "at": at, "output": output }),
             Event::Refused { id, why } => json!({ "refused": id, "why": why }),
             Event::Held { id } => json!({ "held": id }),
+            Event::CanvasEvent { id, event, data } => json!({ "canvas_event": { "id": id, "event": event, "data": data } }),
             Event::Frame(f) => {
                 self.frames += 1;
                 if let To::Folder { path, .. } = &self.to {
@@ -208,11 +210,21 @@ fn event(e: &Value, folder: &Path) -> Result<Event> {
         std::io::Read::read_to_end(&mut BufReader::new(File::open(folder.join(format!("frames/{n:06}.png")))?), &mut bytes)?;
         Event::Frame(Frame { at: at()?, image: Arc::new(decode_png(&bytes)?) })
     } else if let Some(id) = id("performed") {
-        Event::Performed { id, at: at()? }
+        if let Some(output) = e["output"].as_str() {
+            Event::PerformedOutput { id, at: at()?, output: output.into() }
+        } else {
+            Event::Performed { id, at: at()? }
+        }
     } else if let Some(id) = id("refused") {
         Event::Refused { id, why: e["why"].as_str().unwrap_or("").into() }
     } else if let Some(id) = id("held") {
         Event::Held { id }
+    } else if let Some(ce) = e.get("canvas_event").and_then(Value::as_object) {
+        Event::CanvasEvent {
+            id: ce.get("id").and_then(Value::as_str).unwrap_or("main").into(),
+            event: ce.get("event").and_then(Value::as_str).unwrap_or("").into(),
+            data: ce.get("data").and_then(Value::as_str).unwrap_or("").into(),
+        }
     } else {
         bail!("the recording has something in it that this version does not know: {e}")
     })

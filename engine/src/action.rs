@@ -19,6 +19,61 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub type Point = (u16, u16);
+pub type Box1000 = [u16; 4];
+
+/// Fast-path on-screen drawing/annotation/text primitive in normalized `0..=1000` screen coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasDraw {
+    pub shape: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#box: Option<Box1000>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u32>,
+}
+
+/// Malleable HTML/CSS/SVG/Canvas/WebGL/JS operation executed inside the live on-screen canvas runtime.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasOp {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#box: Option<Box1000>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draggable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frameless: Option<bool>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +91,10 @@ pub enum Action {
     HoldKey(Vec<String>, u32),
     /// Non-blocking held-key state: sets the exact keys currently held down (`[]` releases all held keys).
     SetKeys(Vec<String>),
+    /// Fast-path vector annotation / text overlay primitive on the transparent on-screen canvas.
+    CanvasDraw(CanvasDraw),
+    /// Malleable interactive HTML/CSS/SVG/Canvas/WebGL/JS surface operation on the on-screen canvas.
+    Canvas(CanvasOp),
 }
 
 /// What one parameter of a tool holds.
@@ -102,6 +161,56 @@ fn parse_point(raw: &str) -> Option<Point> {
     ((0..=1000).contains(&x) && (0..=1000).contains(&y)).then_some((x as u16, y as u16))
 }
 
+/// Parses a `[x0, y0, x1, y1]` normalized bounding box with `0 <= x0 < x1 <= 1000` and `0 <= y0 < y1 <= 1000`.
+fn parse_box(raw: &str) -> Option<Box1000> {
+    let s = raw.trim();
+    let arr = if let Ok(v) = serde_json::from_str::<[i32; 4]>(s) {
+        v
+    } else {
+        let inner = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(s);
+        let nums: Vec<i32> = inner.split(',').map(|p| p.trim().parse::<i32>().ok()).collect::<Option<_>>()?;
+        if nums.len() != 4 {
+            return None;
+        }
+        [nums[0], nums[1], nums[2], nums[3]]
+    };
+    if arr.iter().all(|&v| (0..=1000).contains(&v)) && arr[0] < arr[2] && arr[1] < arr[3] {
+        Some([arr[0] as u16, arr[1] as u16, arr[2] as u16, arr[3] as u16])
+    } else {
+        None
+    }
+}
+
+/// Parses a JSON array of `[x, y]` integer points in `0..=1000`.
+fn parse_points(raw: &str) -> Option<Vec<Point>> {
+    let arr = serde_json::from_str::<Vec<[i32; 2]>>(raw.trim()).ok()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for [x, y] in arr {
+        if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+            return None;
+        }
+        out.push((x as u16, y as u16));
+    }
+    Some(out)
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn unquote(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        serde_json::from_str::<String>(s).unwrap_or_else(|_| s[1..s.len() - 1].to_string())
+    } else {
+        s.to_string()
+    }
+}
+
 impl Action {
     /// Reads one finished call: everything between `<tool_call>` and `</tool_call>`. Rejects calls with a non-zero
     /// `region` parameter; use [`Action::parse_with_region`] + [`Action::resolve`] when region crops are active.
@@ -123,8 +232,13 @@ impl Action {
             .ok_or_else(|| "expected <function=name> XML format".to_string())?;
         let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
         let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
+        let is_canvas = name == "canvas_draw" || name == "canvas";
         let lookup_name = if name == "hold_key" || name == "set_keys" { "key" } else { name };
-        let tool = TOOLS.iter().find(|t| t.name == lookup_name).ok_or_else(|| format!("unknown function {name:?}"))?;
+        let tool = if is_canvas {
+            None
+        } else {
+            Some(TOOLS.iter().find(|t| t.name == lookup_name).ok_or_else(|| format!("unknown function {name:?}"))?)
+        };
         let mut seen: HashMap<&str, &str> = HashMap::new();
         while !rest.is_empty() {
             let after_open = rest.strip_prefix("<parameter=").ok_or_else(|| "malformed <parameter=...> block".to_string())?;
@@ -135,14 +249,190 @@ impl Action {
             }
             rest = after_close;
         }
+        let accepts_region = is_canvas || tool.is_some_and(|t| t.uses_region);
         let region = match seen.remove("region") {
-            Some(v) if tool.uses_region => v.trim().parse::<usize>().map_err(|_| format!("invalid region {:?}: expected non-negative integer", v.trim()))?,
+            Some(v) if accepts_region => v.trim().parse::<usize>().map_err(|_| format!("invalid region {:?}: expected non-negative integer", v.trim()))?,
             Some(_) => return Err(format!("function {name:?} does not accept a region parameter")),
             None => 0,
         };
         let point = |key: &str, raw: &str| {
             parse_point(raw).ok_or_else(|| format!("invalid {key}: expected [x, y] integers in 0..=1000, got {:?}", raw.trim()))
         };
+        if name == "canvas_draw" {
+            let shape_raw = seen.remove("shape").ok_or_else(|| "missing parameter \"shape\" for canvas_draw".to_string())?;
+            let shape = unquote(shape_raw).to_ascii_lowercase();
+            let valid_shape = matches!(
+                shape.as_str(),
+                "circle" | "box" | "arrow" | "line" | "path" | "text" | "spotlight" | "remove" | "clear"
+            );
+            if !valid_shape {
+                return Err(format!(
+                    "invalid shape {shape:?}: expected circle, box, arrow, line, path, text, spotlight, remove, or clear"
+                ));
+            }
+            let id = seen.remove("id").map(unquote).filter(|s| !s.is_empty());
+            let coord_raw = seen.remove("coordinate").or_else(|| seen.remove("start_coordinate"));
+            let to_raw = seen.remove("to").or_else(|| seen.remove("end_coordinate"));
+            let box_raw = seen.remove("box");
+            let points_raw = seen.remove("points");
+            let text = seen.remove("text").or_else(|| seen.remove("label")).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let color = seen.remove("color").map(unquote).filter(|s| !s.is_empty());
+            let bg = seen.remove("bg").or_else(|| seen.remove("background")).map(unquote).filter(|s| !s.is_empty());
+            let size_raw = seen.remove("size");
+            let radius_raw = seen.remove("radius").or_else(|| if shape == "circle" { size_raw } else { None });
+            let font_size_raw = seen.remove("font_size").or_else(|| if shape == "text" { size_raw } else { None });
+            let stroke_raw = seen.remove("stroke");
+            let ttl_raw = seen.remove("ttl_ms");
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for canvas_draw"));
+            }
+            let mut coordinate = coord_raw.map(|r| point("coordinate", r)).transpose()?;
+            let to = to_raw.map(|r| point("to", r)).transpose()?;
+            let r#box = box_raw
+                .map(|r| parse_box(r).ok_or_else(|| format!("invalid box: expected [x0, y0, x1, y1] with x0<x1 and y0<y1 in 0..=1000, got {:?}", r.trim())))
+                .transpose()?;
+            let points = points_raw
+                .map(|r| parse_points(r).ok_or_else(|| format!("invalid points: expected JSON array of [x, y] in 0..=1000, got {:?}", r.trim())))
+                .transpose()?;
+            let radius = radius_raw
+                .map(|r| {
+                    r.trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(2, 500) as u16)
+                        .ok_or_else(|| format!("invalid radius: expected positive integer, got {:?}", r.trim()))
+                })
+                .transpose()?;
+            let stroke = stroke_raw
+                .map(|r| {
+                    r.trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(1, 24) as u16)
+                        .ok_or_else(|| format!("invalid stroke: expected positive integer, got {:?}", r.trim()))
+                })
+                .transpose()?;
+            let font_size = font_size_raw
+                .map(|r| {
+                    r.trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(10, 96) as u16)
+                        .ok_or_else(|| format!("invalid font_size: expected positive integer, got {:?}", r.trim()))
+                })
+                .transpose()?;
+            let ttl_ms = ttl_raw
+                .map(|r| {
+                    r.trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(200, 600_000) as u32)
+                        .ok_or_else(|| format!("invalid ttl_ms: expected positive integer milliseconds, got {:?}", r.trim()))
+                })
+                .transpose()?;
+            match shape.as_str() {
+                "circle" if coordinate.is_none() => return Err("canvas_draw circle requires parameter \"coordinate\"".into()),
+                "box" | "spotlight" if r#box.is_none() => return Err(format!("canvas_draw {shape} requires parameter \"box\"")),
+                "arrow" | "line" if coordinate.is_none() || to.is_none() => {
+                    return Err(format!("canvas_draw {shape} requires parameters \"coordinate\" and \"to\""));
+                }
+                "path" if points.as_ref().is_none_or(|p| p.len() < 2) => {
+                    return Err("canvas_draw path requires parameter \"points\" with at least 2 [x, y] pairs".into());
+                }
+                "text" => {
+                    if text.is_none() {
+                        return Err("canvas_draw text requires non-empty parameter \"text\"".into());
+                    }
+                    if coordinate.is_none() && r#box.is_none() {
+                        coordinate = Some((500, 80));
+                    }
+                }
+                "remove" if id.is_none() => return Err("canvas_draw remove requires parameter \"id\"".into()),
+                _ => {}
+            }
+            return Ok((
+                Action::CanvasDraw(CanvasDraw {
+                    shape,
+                    id,
+                    coordinate,
+                    to,
+                    r#box,
+                    points,
+                    text,
+                    color,
+                    bg,
+                    radius,
+                    stroke,
+                    font_size,
+                    ttl_ms,
+                }),
+                region,
+            ));
+        }
+        if name == "canvas" {
+            let act_raw = seen.remove("action").or_else(|| seen.remove("op")).ok_or_else(|| "missing parameter \"action\" for canvas".to_string())?;
+            let action = unquote(act_raw).to_ascii_lowercase();
+            let valid_act = matches!(action.as_str(), "mount" | "patch" | "eval" | "backdrop" | "remove" | "clear");
+            if !valid_act {
+                return Err(format!("invalid canvas action {action:?}: expected mount, patch, eval, backdrop, remove, or clear"));
+            }
+            let id = seen.remove("id").map(unquote).filter(|s| !s.is_empty());
+            let box_raw = seen.remove("box");
+            let title = seen.remove("title").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let html = seen.remove("html").map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let css = seen.remove("css").or_else(|| if action == "backdrop" { seen.remove("bg").or_else(|| seen.remove("color")) } else { None }).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let js = seen.remove("js").map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let interactive = seen
+                .remove("interactive")
+                .map(|r| parse_bool(r).ok_or_else(|| format!("invalid interactive: expected true or false, got {:?}", r.trim())))
+                .transpose()?;
+            let draggable = seen
+                .remove("draggable")
+                .map(|r| parse_bool(r).ok_or_else(|| format!("invalid draggable: expected true or false, got {:?}", r.trim())))
+                .transpose()?;
+            let frameless = seen
+                .remove("frameless")
+                .or_else(|| seen.remove("transparent"))
+                .map(|r| parse_bool(r).ok_or_else(|| format!("invalid frameless: expected true or false, got {:?}", r.trim())))
+                .transpose()?;
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for canvas"));
+            }
+            let r#box = box_raw
+                .map(|r| parse_box(r).ok_or_else(|| format!("invalid box: expected [x0, y0, x1, y1] with x0<x1 and y0<y1 in 0..=1000, got {:?}", r.trim())))
+                .transpose()?;
+            match action.as_str() {
+                "mount" if html.is_none() && js.is_none() && css.is_none() => {
+                    return Err("canvas mount requires at least one of \"html\", \"css\", or \"js\"".into());
+                }
+                "patch" if html.is_none() && css.is_none() && js.is_none() && r#box.is_none() && title.is_none() && interactive.is_none() && draggable.is_none() && frameless.is_none() => {
+                    return Err("canvas patch requires at least one field to update".into());
+                }
+                "eval" if js.is_none() => return Err("canvas eval requires non-empty parameter \"js\"".into()),
+                "backdrop" if css.is_none() => return Err("canvas backdrop requires parameter \"css\" (e.g. \"rgba(10,14,26,0.75)\" or \"none\")".into()),
+                _ => {}
+            }
+            return Ok((
+                Action::Canvas(CanvasOp {
+                    action,
+                    id,
+                    r#box,
+                    title,
+                    html,
+                    css,
+                    js,
+                    interactive,
+                    draggable,
+                    frameless,
+                }),
+                region,
+            ));
+        }
+        let tool = tool.expect("non-canvas tool verified above");
         let keys = |raw: &str| -> Result<Vec<String>, String> {
             let parsed = serde_json::from_str::<Vec<String>>(raw.trim()).map_err(|_| format!("invalid keys: expected JSON array like [\"cmd\", \"s\"], got {:?}", raw.trim()))?;
             let keys: Vec<String> = parsed.iter().map(|k| k.trim().to_lowercase()).collect();
@@ -307,6 +597,31 @@ impl Action {
             Action::Right(p) => Action::Right(check_double_map(*p)?),
             Action::Drag(a, b) => Action::Drag(rect.map(*a), rect.map(*b)),
             Action::Scroll(p, n) => Action::Scroll(rect.map(*p), *n),
+            Action::CanvasDraw(d) => {
+                let mut mapped = d.clone();
+                mapped.coordinate = d.coordinate.map(|p| rect.map(p));
+                mapped.to = d.to.map(|p| rect.map(p));
+                mapped.r#box = d.r#box.map(|[a, b, c, e]| {
+                    let p0 = rect.map((a, b));
+                    let p1 = rect.map((c, e));
+                    [p0.0, p0.1, p1.0.max(p0.0.saturating_add(1)), p1.1.max(p0.1.saturating_add(1))]
+                });
+                mapped.points = d.points.as_ref().map(|pts| pts.iter().map(|&p| rect.map(p)).collect());
+                if let Some(r) = d.radius {
+                    let span = x1.saturating_sub(x0).max(1) as u32;
+                    mapped.radius = Some(((r as u32 * span + 500) / 1000).clamp(2, 500) as u16);
+                }
+                Action::CanvasDraw(mapped)
+            }
+            Action::Canvas(c) => {
+                let mut mapped = c.clone();
+                mapped.r#box = c.r#box.map(|[a, b, c2, e]| {
+                    let p0 = rect.map((a, b));
+                    let p1 = rect.map((c2, e));
+                    [p0.0, p0.1, p1.0.max(p0.0.saturating_add(1)), p1.1.max(p0.1.saturating_add(1))]
+                });
+                Action::Canvas(mapped)
+            }
             Action::Type(_) | Action::Key(_) | Action::HoldKey(..) | Action::SetKeys(_) => {
                 return Err("type, key, and set_keys do not take a region parameter".into());
             }
@@ -340,6 +655,86 @@ impl Action {
             Action::SetKeys(keys) => {
                 return format!("\n<function=set_keys>\n<parameter=keys>\n{}\n</parameter>\n</function>\n", list(keys));
             }
+            Action::CanvasDraw(d) => {
+                let mut parameters = String::new();
+                if let Some(id) = region {
+                    parameters.push_str(&format!("<parameter=region>\n{id}\n</parameter>\n"));
+                }
+                parameters.push_str(&format!("<parameter=shape>\n{}\n</parameter>\n", d.shape));
+                if let Some(id) = &d.id {
+                    parameters.push_str(&format!("<parameter=id>\n{id}\n</parameter>\n"));
+                }
+                if let Some(p) = &d.coordinate {
+                    parameters.push_str(&format!("<parameter=coordinate>\n{}\n</parameter>\n", point(p)));
+                }
+                if let Some(p) = &d.to {
+                    parameters.push_str(&format!("<parameter=to>\n{}\n</parameter>\n", point(p)));
+                }
+                if let Some([x0, y0, x1, y1]) = d.r#box {
+                    parameters.push_str(&format!("<parameter=box>\n[{x0}, {y0}, {x1}, {y1}]\n</parameter>\n"));
+                }
+                if let Some(pts) = &d.points {
+                    let s = pts.iter().map(point).collect::<Vec<_>>().join(", ");
+                    parameters.push_str(&format!("<parameter=points>\n[{s}]\n</parameter>\n"));
+                }
+                if let Some(t) = &d.text {
+                    parameters.push_str(&format!("<parameter=text>\n{t}\n</parameter>\n"));
+                }
+                if let Some(c) = &d.color {
+                    parameters.push_str(&format!("<parameter=color>\n{c}\n</parameter>\n"));
+                }
+                if let Some(bg) = &d.bg {
+                    parameters.push_str(&format!("<parameter=bg>\n{bg}\n</parameter>\n"));
+                }
+                if let Some(r) = d.radius {
+                    parameters.push_str(&format!("<parameter=radius>\n{r}\n</parameter>\n"));
+                }
+                if let Some(s) = d.stroke {
+                    parameters.push_str(&format!("<parameter=stroke>\n{s}\n</parameter>\n"));
+                }
+                if let Some(fs) = d.font_size {
+                    parameters.push_str(&format!("<parameter=font_size>\n{fs}\n</parameter>\n"));
+                }
+                if let Some(ttl) = d.ttl_ms {
+                    parameters.push_str(&format!("<parameter=ttl_ms>\n{ttl}\n</parameter>\n"));
+                }
+                return format!("\n<function=canvas_draw>\n{parameters}</function>\n");
+            }
+            Action::Canvas(c) => {
+                let mut parameters = String::new();
+                if let Some(id) = region {
+                    parameters.push_str(&format!("<parameter=region>\n{id}\n</parameter>\n"));
+                }
+                parameters.push_str(&format!("<parameter=action>\n{}\n</parameter>\n", c.action));
+                if let Some(id) = &c.id {
+                    parameters.push_str(&format!("<parameter=id>\n{id}\n</parameter>\n"));
+                }
+                if let Some([x0, y0, x1, y1]) = c.r#box {
+                    parameters.push_str(&format!("<parameter=box>\n[{x0}, {y0}, {x1}, {y1}]\n</parameter>\n"));
+                }
+                if let Some(t) = &c.title {
+                    parameters.push_str(&format!("<parameter=title>\n{t}\n</parameter>\n"));
+                }
+                if let Some(h) = &c.html {
+                    parameters.push_str(&format!("<parameter=html>\n{h}\n</parameter>\n"));
+                }
+                if let Some(css) = &c.css {
+                    parameters.push_str(&format!("<parameter=css>\n{css}\n</parameter>\n"));
+                }
+                if let Some(js) = &c.js {
+                    parameters.push_str(&format!("<parameter=js>\n{js}\n</parameter>\n"));
+                }
+                if let Some(inter) = c.interactive {
+                    parameters.push_str(&format!("<parameter=interactive>\n{inter}\n</parameter>\n"));
+                }
+                if let Some(drag) = c.draggable {
+                    parameters.push_str(&format!("<parameter=draggable>\n{drag}\n</parameter>\n"));
+                }
+                if let Some(fl) = c.frameless {
+                    parameters.push_str(&format!("<parameter=frameless>\n{fl}\n</parameter>\n"));
+                }
+                return format!("\n<function=canvas>\n{parameters}</function>\n");
+            }
         };
         let tool = TOOLS.iter().find(|t| t.name == name).expect("every action has a tool");
         let mut parameters = String::new();
@@ -369,6 +764,21 @@ impl Action {
                 } else {
                     format!("set keys {}", keys.join("+"))
                 }
+            }
+            Action::CanvasDraw(d) => {
+                let id = d.id.as_deref().map(|s| format!(" #{s}")).unwrap_or_default();
+                let loc = if let Some((x, y)) = d.coordinate {
+                    format!(" at {x} {y}")
+                } else if let Some([x0, y0, x1, y1]) = d.r#box {
+                    format!(" [{x0},{y0},{x1},{y1}]")
+                } else {
+                    String::new()
+                };
+                format!("canvas_draw {}{id}{loc}", d.shape)
+            }
+            Action::Canvas(c) => {
+                let id = c.id.as_deref().map(|s| format!(" #{s}")).unwrap_or_default();
+                format!("canvas {}{id}", c.action)
             }
         }
     }
@@ -547,5 +957,117 @@ mod tests {
         assert_eq!(Action::parse(bad_empty), None);
         let bad_region = "<function=set_keys>\n<parameter=region>\n1\n</parameter>\n<parameter=keys>\n[\"d\"]\n</parameter>\n</function>";
         assert_eq!(Action::parse_with_region(bad_region), None);
+    }
+
+    #[test]
+    fn canvas_draw_and_canvas_ops_parse_roundtrip_and_resolve_regions() {
+        let circle = Action::CanvasDraw(CanvasDraw {
+            shape: "circle".into(),
+            id: Some("mask".into()),
+            coordinate: Some((500, 500)),
+            to: None,
+            r#box: None,
+            points: None,
+            text: Some("Layer Mask".into()),
+            color: Some("#38BDF8".into()),
+            bg: Some("rgba(15,23,42,0.85)".into()),
+            radius: Some(40),
+            stroke: Some(4),
+            font_size: None,
+            ttl_ms: Some(5000),
+        });
+        assert_eq!(Action::parse(&circle.call()), Some(circle.clone()));
+        assert!(circle.targets().is_empty());
+
+        let arrow = Action::CanvasDraw(CanvasDraw {
+            shape: "arrow".into(),
+            id: Some("ptr".into()),
+            coordinate: Some((200, 300)),
+            to: Some((800, 700)),
+            r#box: None,
+            points: None,
+            text: Some("Click here".into()),
+            color: None,
+            bg: None,
+            radius: None,
+            stroke: None,
+            font_size: None,
+            ttl_ms: None,
+        });
+        assert_eq!(Action::parse(&arrow.call()), Some(arrow));
+
+        let path = Action::CanvasDraw(CanvasDraw {
+            shape: "path".into(),
+            id: Some("curve".into()),
+            coordinate: None,
+            to: None,
+            r#box: None,
+            points: Some(vec![(100, 100), (200, 150), (350, 90)]),
+            text: None,
+            color: Some("#F472B6".into()),
+            bg: None,
+            radius: None,
+            stroke: Some(3),
+            font_size: None,
+            ttl_ms: None,
+        });
+        assert_eq!(Action::parse(&path.call()), Some(path));
+
+        // Text without explicit coordinate/box defaults cleanly to top-center banner.
+        let bare_text = "<function=canvas_draw>\n<parameter=shape>\ntext\n</parameter>\n<parameter=text>\nStep 1: open layers\n</parameter>\n</function>";
+        let (parsed_text, r) = Action::parse_with_region(bare_text).unwrap();
+        assert_eq!(r, 0);
+        match parsed_text {
+            Action::CanvasDraw(d) => {
+                assert_eq!(d.coordinate, Some((500, 80)));
+                assert_eq!(d.text.as_deref(), Some("Step 1: open layers"));
+            }
+            other => panic!("expected CanvasDraw, got {other:?}"),
+        }
+
+        // Region resolution maps coordinates, boxes, and radius proportionally onto full screen.
+        let regions = vec![Some(Rect::FULL), Some(Rect { box_1000: [200, 100, 700, 600] })];
+        let reg_call = circle.call_in(Some(1));
+        let (act, rid) = Action::parse_with_region(&reg_call).unwrap();
+        assert_eq!(rid, 1);
+        let Action::CanvasDraw(resolved) = act.resolve(rid, &regions).unwrap() else {
+            panic!("expected resolved CanvasDraw");
+        };
+        assert_eq!(resolved.coordinate, Some((450, 350)));
+        assert_eq!(resolved.radius, Some(20));
+
+        // Malleable HTML/CSS/JS canvas mount + eval round-trip.
+        let mount = Action::Canvas(CanvasOp {
+            action: "mount".into(),
+            id: Some("math".into()),
+            r#box: Some([500, 50, 960, 900]),
+            title: Some("Math Tutor".into()),
+            html: Some("<div id=\"eq\">x^2 - 5x + 6 = 0</div>".into()),
+            css: Some("#eq { color: gold; }".into()),
+            js: Some("emit('loaded', {ok: true}); return 'mounted';".into()),
+            interactive: Some(true),
+            draggable: Some(true),
+            frameless: None,
+        });
+        assert_eq!(Action::parse(&mount.call()), Some(mount));
+
+        let eval = Action::Canvas(CanvasOp {
+            action: "eval".into(),
+            id: Some("math".into()),
+            r#box: None,
+            title: None,
+            html: None,
+            css: None,
+            js: Some("canvas.style('math', {bg: 'navy'})".into()),
+            interactive: None,
+            draggable: None,
+            frameless: None,
+        });
+        assert_eq!(Action::parse(&eval.call()), Some(eval));
+
+        // Invalid canvas calls are rejected with descriptive errors.
+        assert!(Action::parse_with_region_err("<function=canvas_draw>\n<parameter=shape>\ncircle\n</parameter>\n</function>").is_err());
+        assert!(Action::parse_with_region_err("<function=canvas_draw>\n<parameter=shape>\nbox\n</parameter>\n<parameter=box>\n[500, 500, 100, 600]\n</parameter>\n</function>").is_err());
+        assert!(Action::parse_with_region_err("<function=canvas>\n<parameter=action>\neval\n</parameter>\n</function>").is_err());
     }
 }

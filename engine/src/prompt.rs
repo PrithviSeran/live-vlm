@@ -35,6 +35,21 @@ When nothing is needed from you or you should stay silent while listening, end y
 To open or switch apps on macOS, prefer Spotlight (`cmd+space`, type the app name, press `return`) instead of clicking the Dock if the Dock is hidden or a click does not switch apps.
 For games or continuous movement, prefer non-blocking `set_keys` (e.g. `set_keys([\"d\"])` or `set_keys([\"w\", \"d\"])` to keep moving while watching live frames, and `set_keys([])` to release all held keys), or pass `duration_ms` (50 to 3000 ms) to `key` for a timed hold.";
 
+/// Appended to system instructions when the live on-screen canvas overlay (`--canvas`) is active.
+pub const CANVAS_INSTRUCTIONS: &str = "\
+\nYou also have a live, completely see-through, full-screen on-screen canvas floating over the desktop (0..1000 coordinates, identical to click/drag). You can draw anything, type, annotate apps, or build arbitrary interactive UI directly on screen:
+- Use `canvas_draw` for instant click-through screen markup and text overlays (`circle`, `box`, `arrow`, `line`, `path`, `text`, `spotlight`, `remove`, `clear`). Empty areas stay transparent and click-through so desktop apps keep working underneath. Reuse `id` to move, edit, or restyle an element in place.
+- Use `canvas` (`mount`, `patch`, `eval`, `backdrop`, `remove`, `clear`) to draw or build anything malleable on screen: completely see-through custom SVG/Canvas 2D/WebGL drawings and stickers directly over apps or camera feeds (`interactive=false` or `frameless=true`, no card background or border), as well as floating interactive cards, live math whiteboards, structured notes, charts, diagrams, slides, spreadsheets, calculators, or user-drawable sketchpads.
+- Inside `canvas` `js` scripts, `(el, canvas, emit)` are in scope. `window.canvas` provides `toPx(x, y)`, `boxToPx([x0, y0, x1, y1])`, `draw(spec)`, `mount(spec)`, `patch(id, p)`, `style(id, styles)`, `setBackdrop(css)`, `markdown(md)`, `renderMath(tex)`, `makeSketchpad(container, opts)`, `emit(id, event, data)`, `remove(id)`, and `clear()`.
+- Interactive widgets automatically accept mouse/keyboard input on hover and can send structured user events back to you via `emit(event, data)`. Keep animations calm (avoid infinite spinning loops unless requested) and respect user styling requests (colors, fonts, layout, clearing).";
+
+/// Optional prompt feature flags layered onto `PromptMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PromptOptions {
+    pub voice: bool,
+    pub canvas: bool,
+}
+
 /// Which framing of screen updates and tools the prompt describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptMode {
@@ -58,6 +73,10 @@ pub fn tools() -> Vec<String> {
 }
 
 pub fn tools_for(mode: PromptMode) -> Vec<String> {
+    tools_with_options(mode, PromptOptions::default())
+}
+
+pub fn tools_with_options(mode: PromptMode, opts: PromptOptions) -> Vec<String> {
     let with_region = mode == PromptMode::RegionsLocal;
     let mut out: Vec<String> = TOOLS
         .iter()
@@ -90,29 +109,44 @@ pub fn tools_for(mode: PromptMode) -> Vec<String> {
                 .into(),
         );
     }
+    if opts.canvas {
+        let region_prop = if with_region {
+            "\"region\": {\"type\": \"integer\", \"description\": \"Optional Region ID (0 = full screen, N = Changed region N)\"}, "
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{{\"type\": \"function\", \"function\": {{\"name\": \"canvas_draw\", \"description\": \"Draw fast click-through annotations or text overlays directly on the transparent screen canvas in 0..1000 coordinates.\", \"parameters\": {{\"type\": \"object\", \"properties\": {{{region_prop}\"shape\": {{\"type\": \"string\", \"enum\": [\"circle\", \"box\", \"arrow\", \"line\", \"path\", \"text\", \"spotlight\", \"remove\", \"clear\"]}}, \"id\": {{\"type\": \"string\", \"description\": \"Optional persistent layer ID to update or remove later\"}}, \"coordinate\": {{\"type\": \"array\", \"items\": {{\"type\": \"integer\"}}, \"description\": \"[x, y] in 0..1000 (center for circle, start for arrow/line, anchor for text)\"}}, \"to\": {{\"type\": \"array\", \"items\": {{\"type\": \"integer\"}}, \"description\": \"[x, y] end point for arrow/line\"}}, \"box\": {{\"type\": \"array\", \"items\": {{\"type\": \"integer\"}}, \"description\": \"[x0, y0, x1, y1] in 0..1000 for box, spotlight cutout, or bounded text card\"}}, \"points\": {{\"type\": \"array\", \"items\": {{\"type\": \"array\", \"items\": {{\"type\": \"integer\"}}}}, \"description\": \"Array of [x, y] points for freehand/polyline path\"}}, \"text\": {{\"type\": \"string\", \"description\": \"Label, callout, or markdown text to display\"}}, \"color\": {{\"type\": \"string\", \"description\": \"CSS stroke/text color\"}}, \"bg\": {{\"type\": \"string\", \"description\": \"CSS background/fill color\"}}, \"radius\": {{\"type\": \"integer\", \"description\": \"Circle radius in 0..500 normalized units\"}}, \"stroke\": {{\"type\": \"integer\", \"description\": \"Stroke width in px (1..24)\"}}, \"font_size\": {{\"type\": \"integer\", \"description\": \"Font size in px (10..96)\"}}, \"ttl_ms\": {{\"type\": \"integer\", \"description\": \"Optional auto-fade duration in ms\"}}}}, \"required\": [\"shape\"]}}}}}}"
+        ));
+        out.push(format!(
+            "{{\"type\": \"function\", \"function\": {{\"name\": \"canvas\", \"description\": \"Mount, update, or script arbitrary malleable HTML/CSS/SVG/Canvas/WebGL/JS drawings, overlays, widgets, whiteboards, notes, charts, or 3D views directly on the see-through on-screen canvas.\", \"parameters\": {{\"type\": \"object\", \"properties\": {{{region_prop}\"action\": {{\"type\": \"string\", \"enum\": [\"mount\", \"patch\", \"eval\", \"backdrop\", \"remove\", \"clear\"]}}, \"id\": {{\"type\": \"string\", \"description\": \"Target panel/layer ID (default main)\"}}, \"box\": {{\"type\": \"array\", \"items\": {{\"type\": \"integer\"}}, \"description\": \"[x0, y0, x1, y1] in 0..1000 position and size\"}}, \"title\": {{\"type\": \"string\", \"description\": \"Optional header title for a floating card\"}}, \"html\": {{\"type\": \"string\", \"description\": \"HTML/SVG/Canvas markup\"}}, \"css\": {{\"type\": \"string\", \"description\": \"Scoped CSS styles (or backdrop CSS background for action=backdrop)\"}}, \"js\": {{\"type\": \"string\", \"description\": \"JavaScript executed with (el, canvas, emit) in scope; return value is sent back as tool output\"}}, \"interactive\": {{\"type\": \"boolean\", \"description\": \"Capture mouse/keyboard when hovered (default true for mount; false for click-through transparent drawings)\"}}, \"draggable\": {{\"type\": \"boolean\", \"description\": \"Allow user to drag the card around\"}}, \"frameless\": {{\"type\": \"boolean\", \"description\": \"Remove card background/border for completely see-through floating SVG/Canvas/HTML graphics (auto-true when interactive=false and no title)\"}}}}, \"required\": [\"action\"]}}}}}}"
+        ));
+    }
     out
 }
 
 /// The start of every conversation, in the pieces the official code makes of it: each with whether the engine's own
 /// markers are read in it. The pieces are turned into tokens one by one, as the official code does.
-fn pieces_with_options(mode: PromptMode, effort: &str, voice: bool) -> Vec<(bool, String)> {
+fn pieces_with_options(mode: PromptMode, effort: &str, opts: PromptOptions) -> Vec<(bool, String)> {
     let base = match mode {
         PromptMode::Squares => INSTRUCTIONS,
         PromptMode::RegionsAbsolute => INSTRUCTIONS_REGIONS_ABSOLUTE,
         PromptMode::RegionsLocal => INSTRUCTIONS_REGIONS_LOCAL,
     };
-    let instructions = if voice {
-        format!("{base}{VOICE_INSTRUCTIONS}")
-    } else {
-        base.to_string()
-    };
+    let mut instructions = base.to_string();
+    if opts.voice {
+        instructions.push_str(VOICE_INSTRUCTIONS);
+    }
+    if opts.canvas {
+        instructions.push_str(CANVAS_INSTRUCTIONS);
+    }
     let mut p = vec![
         (true, "<|im_start|>system\n".to_string()),
         (false, effort.into()),
         (true, "\n\n".into()),
         (true, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n".into()),
     ];
-    for tool in tools_for(mode) {
+    for tool in tools_with_options(mode, opts) {
         p.push((false, tool));
         p.push((true, "\n".into()));
     }
@@ -139,7 +173,11 @@ pub fn system_for(mode: PromptMode) -> String {
 }
 
 pub fn system_with_effort(mode: PromptMode, effort: &str) -> String {
-    pieces_with_options(mode, effort, false).into_iter().map(|p| p.1).collect()
+    system_with_options(mode, effort, PromptOptions::default())
+}
+
+pub fn system_with_options(mode: PromptMode, effort: &str, opts: PromptOptions) -> String {
+    pieces_with_options(mode, effort, opts).into_iter().map(|p| p.1).collect()
 }
 
 /// The start of every conversation, as the model reads it.
@@ -152,9 +190,13 @@ pub fn tokens_for(tok: &Tokenizer, mode: PromptMode) -> Vec<u32> {
 }
 
 pub fn tokens_with_effort(tok: &Tokenizer, mode: PromptMode, effort: &str) -> Vec<u32> {
-    tokens_with_voice(tok, mode, effort, false)
+    tokens_with_options(tok, mode, effort, PromptOptions::default())
 }
 
 pub fn tokens_with_voice(tok: &Tokenizer, mode: PromptMode, effort: &str, voice: bool) -> Vec<u32> {
-    pieces_with_options(mode, effort, voice).iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
+    tokens_with_options(tok, mode, effort, PromptOptions { voice, canvas: false })
+}
+
+pub fn tokens_with_options(tok: &Tokenizer, mode: PromptMode, effort: &str, opts: PromptOptions) -> Vec<u32> {
+    pieces_with_options(mode, effort, opts).iter().flat_map(|(marks, text)| if *marks { tok.scaffold(text) } else { tok.text(text) }).collect()
 }
