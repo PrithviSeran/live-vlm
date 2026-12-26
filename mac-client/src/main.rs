@@ -41,6 +41,7 @@ use source::{Made, Screen, Source, TestScreen};
 use std::io::{BufRead, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -189,13 +190,22 @@ fn main() -> Result<()> {
         send(&mut *line.stream.lock().unwrap(), &ToEngine::VoiceMode { enabled: true }, &[])?;
     }
 
+    let disconnected = Arc::new(AtomicBool::new(false));
     let l = line.clone();
+    let disc = disconnected.clone();
     std::thread::spawn(move || {
-        while let Ok((out, payload)) = receive::<Out>(&mut incoming) {
-            if l.act(out, &payload, width, height).is_err() {
-                break;
+        loop {
+            match receive::<Out>(&mut incoming) {
+                Ok((out, payload)) => {
+                    if l.act(out, &payload, width, height).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
+        eprintln!("\n[mac-client] disconnected from engine");
+        disc.store(true, Ordering::Release);
     });
     let l = line.clone();
     std::thread::spawn(move || {
@@ -253,7 +263,10 @@ fn main() -> Result<()> {
         None => None,
     };
     let stop = counts.as_ref().map(|c| std::path::PathBuf::from(format!("{c}.stop")));
-    while start.elapsed().as_secs_f64() < seconds && !stop.as_ref().is_some_and(|s| s.exists()) {
+    while !disconnected.load(Ordering::Acquire)
+        && start.elapsed().as_secs_f64() < seconds
+        && !stop.as_ref().is_some_and(|s| s.exists())
+    {
         if execute && act::maybe_release_stale_held_keys(Duration::from_secs(4)) {
             println!("[{:7.2}] [watchdog] auto-released stale held keys after 4 s idle", start.elapsed().as_secs_f64());
         }

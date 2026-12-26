@@ -1885,3 +1885,90 @@ fn nonblocking_set_keys_tracks_held_state_and_fast_settles() {
     assert!(last_end < 1.2, "non-blocking SetKeys took too long to settle: {last_end:.2}s");
     check_format(&r.stream.mind.transcript());
 }
+
+/// Regression test for the live `this snapshot is gone` crash: when a model thinks for more tokens than
+/// `Session`'s snapshot ring buffer retains and then emits `[silent]`, `finish()` must gracefully suppress
+/// speech with `Out::Quiet` instead of returning an error that terminates the session.
+#[test]
+fn silent_sentinel_after_long_thought_survives_evicted_snapshot() {
+    struct SmallSnapRing {
+        inner: Scripted,
+        snaps: std::collections::VecDeque<<Scripted as Mind>::Mark>,
+        keep: usize,
+    }
+    impl Mind for SmallSnapRing {
+        type Mark = <Scripted as Mind>::Mark;
+        type Picture = <Scripted as Mind>::Picture;
+        fn encode(&mut self, image: &Image, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+            self.inner.encode(image, squares)
+        }
+        fn read(&mut self, parts: &[engine::stream::Part<Self::Picture>]) -> anyhow::Result<()> {
+            self.inner.read(parts)
+        }
+        fn write(&mut self) -> anyhow::Result<u32> {
+            self.inner.write()
+        }
+        fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+            self.inner.chance(token)
+        }
+        fn mark(&mut self) -> Self::Mark {
+            let m = self.inner.mark();
+            self.snaps.push_back(m);
+            while self.snaps.len() > self.keep {
+                self.snaps.pop_front();
+            }
+            m
+        }
+        fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
+            if !self.snaps.contains(&to) {
+                anyhow::bail!("this snapshot is gone");
+            }
+            self.inner.back(to)
+        }
+    }
+
+    let c = Clock::default();
+    let inner = scripted(&c, Speeds::TARGET, |ctx| {
+        let body = after_system(ctx);
+        if body.contains("still alive?") {
+            "</think>Yes, still alive!<|im_end|>".into()
+        } else if body.contains("okay cool") {
+            "The user just said okay cool so nothing at all is needed from me right now.</think>[silent]<|im_end|>".into()
+        } else {
+            "</think><|im_end|>".into()
+        }
+    });
+    let mind = SmallSnapRing { inner, snaps: std::collections::VecDeque::new(), keep: 4 };
+    let mut set = Settings::default();
+    set.silent_sentinel = true;
+    let mut stream = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    stream.deliver(frame(0.0, &[]).1, 0.0).unwrap();
+    stream.deliver(typed(0.2, "okay cool").1, 0.2).unwrap();
+    let mut outs = vec![];
+    for step in 0..200 {
+        let (worked, out) = stream.step(0.2 + step as f64 * 0.01).unwrap();
+        outs.extend(out);
+        if !worked {
+            break;
+        }
+    }
+    assert!(outs.iter().any(|o| *o == Out::Quiet), "expected Out::Quiet after long-thought [silent]");
+    assert!(!outs.iter().any(|o| matches!(o, Out::Say(s) if s.contains("silent"))), "must not speak [silent]: {outs:?}");
+
+    // Session MUST still be alive and answer subsequent user turns cleanly!
+    stream.deliver(typed(3.0, "still alive?").1, 3.0).unwrap();
+    let mut said = String::new();
+    for step in 0..200 {
+        let (worked, out) = stream.step(3.0 + step as f64 * 0.01).unwrap();
+        for o in out {
+            if let Out::Say(s) = o {
+                said.push_str(&s);
+            }
+        }
+        if !worked {
+            break;
+        }
+    }
+    assert_eq!(said, "Yes, still alive!");
+    check_format(&stream.mind.inner.transcript());
+}

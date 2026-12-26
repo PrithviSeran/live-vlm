@@ -1244,8 +1244,13 @@ impl<M: Mind> Stream<M> {
                 if turn.note.quiet.is_none() {
                     turn.note.quiet = Some(self.chance(self.end)?);
                 }
-                // From before every token, because any of them may begin a call that is then taken back.
-                let mark = self.mind.mark();
+                // From before every token once `[silent]` checking resolves (skipping redundant snapshots while
+                // buffering `[silent]` keeps `turn.opened` inside Session's ring buffer for zero-think peeks).
+                let mark = if turn.silent_resolved || turn.note.thought > 0 {
+                    Some(self.mind.mark())
+                } else {
+                    None
+                };
                 let t = self.write()?;
                 if t == self.end {
                     if !turn.silent_resolved {
@@ -1293,10 +1298,12 @@ impl<M: Mind> Stream<M> {
                         self.flush(out, true);
                     }
                     self.call.clear();
-                    turn.part = Writing::Call { mark, tokens: 0 };
+                    turn.part = Writing::Call { mark: mark.unwrap_or(turn.opened), tokens: 0 };
                 } else if self.tok.is_control(t) {
                     // A stray marker would garble the conversation. It is taken back, and the turn ends there.
-                    self.back(mark)?;
+                    if let Some(m) = mark {
+                        let _ = self.back(m);
+                    }
                     return self.finish(turn, END, now, out);
                 } else if !turn.silent_resolved {
                     self.partial.extend(self.tok.token_bytes(t));
@@ -1459,8 +1466,13 @@ impl<M: Mind> Stream<M> {
         } else {
             self.partial.clear();
             self.turn_said.clear();
-            self.back(turn.opened)?;
-            self.stood = turn.before;
+            if self.back(turn.opened).is_ok() {
+                self.stood = turn.before;
+            } else {
+                // `turn.opened` was evicted from Session's snapshot ring buffer (e.g. a long `<think>` followed
+                // by `[silent]`). Keep the already-closed silent turn cleanly instead of terminating the session.
+                self.stood = Stood { input: false, text: false, owed };
+            }
             // Cut short before it had written anything, it did not choose to keep quiet.
             if !turn.note.cut {
                 out.push(Out::Quiet);

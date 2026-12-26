@@ -293,9 +293,10 @@ fn json_quote(s: &str) -> String {
     out
 }
 
-/// Splits on sentence punctuation (`.!?`) once at least 3 words precede the punctuation (so short
-/// interjections like `"Hey!"` stay attached to the following sentence for natural prosody), or on
-/// newlines, or flushes everything when `force_all` is true.
+/// Splits on sentence punctuation (`.!?`) once at least 10 words precede the punctuation (so short
+/// two-sentence replies like `"Yep, I hear you. What's up?"` stay in one utterance for steady pitch and
+/// natural prosody instead of splitting off tiny 2-word fragments), or on newlines, or flushes everything
+/// when `force_all` is true.
 fn take_ready_sentence(buf: &mut String, force_all: bool) -> Option<String> {
     if buf.trim().is_empty() {
         if force_all {
@@ -309,7 +310,7 @@ fn take_ready_sentence(buf: &mut String, force_all: bool) -> Option<String> {
     let split_at = buf.char_indices().find_map(|(idx, ch)| {
         let end = idx + ch.len_utf8();
         let is_nl = ch == '\n';
-        let is_sent = matches!(ch, '.' | '!' | '?') && buf[..end].split_whitespace().count() >= 3;
+        let is_sent = matches!(ch, '.' | '!' | '?') && buf[..end].split_whitespace().count() >= 10;
         (is_nl || is_sent).then_some(end)
     })?;
     Some(buf.drain(..split_at).collect())
@@ -321,10 +322,15 @@ mod tests {
 
     #[test]
     fn sentence_splitter_coalesces_short_interjections() {
-        let mut b = "Hey! ".to_string();
+        let mut b = "Yep, I hear you. What's up?".to_string();
         assert_eq!(take_ready_sentence(&mut b, false), None);
-        b.push_str("Yeah, I opened Safari. Next?");
-        assert_eq!(take_ready_sentence(&mut b, false), Some("Hey! Yeah, I opened Safari.".to_string()));
-        assert_eq!(take_ready_sentence(&mut b, true), Some(" Next?".to_string()));
+        assert_eq!(take_ready_sentence(&mut b, true), Some("Yep, I hear you. What's up?".to_string()));
+
+        let mut long = "Cool Math Games is loaded in Safari and ready for you right now. What would you like to play?".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut long, false),
+            Some("Cool Math Games is loaded in Safari and ready for you right now.".to_string())
+        );
+        assert_eq!(take_ready_sentence(&mut long, true), Some(" What would you like to play?".to_string()));
     }
 }
