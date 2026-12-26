@@ -20,6 +20,7 @@ png = "0.18"
 accelerate = ["candle-core/accelerate"]
 metal = ["candle-core/metal", "moshi/metal"]
 cuda = ["candle-core/cuda", "moshi/cuda"]
+mlx = []
 
 [profile.dev]
 opt-level = 2

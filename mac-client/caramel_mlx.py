@@ -425,7 +425,9 @@ class Downsampler24k:
 
 class LocalCaramel:
     def __init__(self, weights_dir: Path, steps: int = 10):
-        mx.set_memory_limit(6 * 1024**3)
+        import os
+        mem_gb = float(os.environ.get("CARAMEL_MLX_MEM_LIMIT_GB", "6"))
+        mx.set_memory_limit(int(mem_gb * (1024 ** 3)))
         mx.set_cache_limit(256 * 1024**2)
         self.cfg = json.loads((weights_dir / "config.json").read_text())
         self.patch_size = int(self.cfg["patch_size"])

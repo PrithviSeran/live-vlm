@@ -129,10 +129,12 @@ fn main() -> Result<()> {
     }
 
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let ears = ears.map(|folder| listen(&folder, &device)).transpose()?;
+    // Candle-backed audio models (`moshi` STT and optional server-side TTS) use Metal when LLM is on MLX.
+    let audio_device = if device == "mlx" { "metal" } else { device.as_str() };
+    let ears = ears.map(|folder| listen(&folder, audio_device)).transpose()?;
     let voice = voice_dir
         .map(|folder| {
-            let vdev = voice_device.as_deref().unwrap_or(&device);
+            let vdev = voice_device.as_deref().unwrap_or(audio_device);
             let vdt = voice_dtype.as_deref().unwrap_or(&dtype);
             spawn_voice(&folder, vdev, vdt, voice_cfg.clone())
         })
@@ -164,6 +166,35 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let loading = Instant::now();
+    if device == "mlx" {
+        #[cfg(feature = "mlx")]
+        {
+            let mlx_dtype = engine::mlx::ffi::DType::parse(&dtype)?;
+            let (config, mlx_model, mlx_vision) = engine::mlx::MlxMind::load_shared(&dir, mlx_dtype)?;
+            println!("{} loaded in {:.1} s, {mlx_dtype:?} on MLX", dir.display(), loading.elapsed().as_secs_f64());
+            for visit in 1.. {
+                println!("\nwaiting on port {port}");
+                let inner = engine::mlx::MlxMind::from_loaded(
+                    mlx_model.clone(),
+                    mlx_vision.clone(),
+                    config.image_token_id,
+                    engine::session::Pick::Best,
+                    0,
+                )?;
+                let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
+                let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
+                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode) {
+                    println!("\nthat session ended with an error: {e:#}");
+                }
+                if once {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "mlx"))]
+        bail!("--device mlx requires compiling with `--features mlx`");
+    }
     let (device, dtype) = place(&device, &dtype)?;
     let config = Config::load(&dir)?;
     let weights = Weights::open(&dir, &device, dtype)?;
@@ -178,13 +209,16 @@ fn main() -> Result<()> {
         if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode) {
             println!("\nthat session ended with an error: {e:#}");
         }
+        if once {
+            break;
+        }
     }
     Ok(())
 }
 
 /// The real model, with everything it is given and writes printed as it happens, and the time each took.
-struct Shown {
-    inner: Real,
+struct Shown<M: Mind = Real> {
+    inner: M,
     tok: Arc<Tokenizer>,
     vocab: u32,
     /// Squares encoded, tokens read and tokens written so far, each with the seconds they took.
@@ -193,9 +227,9 @@ struct Shown {
     wrote: (usize, f64),
 }
 
-impl Mind for Shown {
-    type Mark = <Real as Mind>::Mark;
-    type Picture = <Real as Mind>::Picture;
+impl<M: Mind> Mind for Shown<M> {
+    type Mark = M::Mark;
+    type Picture = M::Picture;
 
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
         let start = Instant::now();
@@ -293,7 +327,7 @@ impl Mind for Shown {
     }
 }
 
-impl Drop for Shown {
+impl<M: Mind> Drop for Shown<M> {
     fn drop(&mut self) {
         let rate = |(n, s): (usize, f64)| n as f64 / s.max(1e-9);
         println!("\nthe model: {} squares encoded at {:.0} a second, {} tokens of text read, {} tokens written at {:.1} a second", self.encode.0, rate(self.encode), self.read.0, self.wrote.0, rate(self.wrote));

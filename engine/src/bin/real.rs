@@ -132,7 +132,16 @@ fn main() -> Result<()> {
         "around" => around(&model, Path::new(&or("vision", &get("model")?)), Path::new(&get("frames")?), &or("rings", "0,1,2,4"), &or("device", "cpu"), &or("dtype", "f32")),
         "export" => export(&model, Path::new(&get("cases")?), Path::new(&get("out")?), or("values", "0").parse()?, &or("device", "cpu"), &or("dtype", "f32")),
         "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
-        "speed" => speed(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, or("tokens", "64").parse()?),
+        "speed" => {
+            let dev = or("device", "cpu");
+            let dt = or("dtype", "f32");
+            let toks: usize = or("tokens", "64").parse()?;
+            if dev == "mlx" {
+                speed_mlx(&model, &dt, toks)
+            } else {
+                speed(&load(&model, &dev, &dt)?, toks)
+            }
+        }
         "where" => parted(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
         other => bail!("unknown command {other}: inputs, match, behave, regions, compact-test, export, judge, around, where, speed or bench-kernels"),
     }
@@ -254,6 +263,119 @@ fn around(config: &Path, weights: &Path, frames: &Path, rings: &str, device: &st
 }
 
 // ---------------------------------------------------------------- speed
+
+/// Per-component token latency breakdown on Apple Silicon MLX (`--device mlx`).
+fn speed_mlx(dir: &Path, dtype_str: &str, tokens: usize) -> Result<()> {
+    #[cfg(not(feature = "mlx"))]
+    {
+        let _ = (dir, dtype_str, tokens);
+        bail!("--device mlx requires compiling with `--features mlx`");
+    }
+    #[cfg(feature = "mlx")]
+    {
+        use engine::mlx::MlxMind;
+        use engine::mlx::ffi::{self, DType as MlxDType};
+
+        let start = Instant::now();
+        let dtype = MlxDType::parse(dtype_str)?;
+        let (config, model, _vision) = MlxMind::load_shared(dir, dtype)?;
+        let tok = load_tokenizer(dir)?;
+        println!(
+            "loaded {} in {:.1} s: {} layers, {dtype:?} on MLX",
+            dir.display(),
+            start.elapsed().as_secs_f64(),
+            config.text_config.num_hidden_layers
+        );
+
+        let ms = |seconds: f64| seconds * 1000.0 / tokens as f64;
+        let pick = |scores: &ffi::Array| -> Result<u32> {
+            scores.squeeze(0)?.astype(MlxDType::Float32)?.argmax_axis(0, false)?.item_u32()
+        };
+        let text = fold(
+            [
+                prompt::tokens(&tok),
+                tok.scaffold("<|im_start|>user\nTell me about the history of the bicycle.<|im_end|>\n<|im_start|>assistant\n<think>"),
+            ]
+            .concat(),
+            &config,
+        );
+
+        let (t0, mut state) = (Instant::now(), model.start()?);
+        let h = model.read(&model.embed(&text)?, &text, &text_positions(0, text.len()), &mut state, None)?;
+        let mut next = pick(&model.logits(&h.narrow(0, (text.len() - 1) as i32, 1)?)?)?;
+        let mut at = text.len() as u32;
+        println!(
+            "\nthe prompt, {} tokens, read in {:.2} s (including MLX first-use warmup).",
+            text.len(),
+            t0.elapsed().as_secs_f64()
+        );
+
+        let one = |state: &mut _, next: &mut u32, at: &mut u32| -> Result<()> {
+            let h = model.read(&model.embed(&[*next])?, &[*next], &text_positions(*at, 1), state, None)?;
+            (*next, *at) = (pick(&model.logits(&h)?)?, *at + 1);
+            Ok(())
+        };
+        for _ in 0..4 {
+            one(&mut state, &mut next, &mut at)?;
+        }
+
+        let t1 = Instant::now();
+        for _ in 0..tokens {
+            one(&mut state, &mut next, &mut at)?;
+        }
+        let plain = t1.elapsed().as_secs_f64();
+        println!(
+            "writing, {tokens} tokens one at a time: {:.1} ms a token, {:.1} tokens a second",
+            ms(plain),
+            tokens as f64 / plain
+        );
+
+        let (mut spent, mut embed, mut head, mut choose) = (BTreeMap::new(), 0.0, 0.0, 0.0);
+        let t2 = Instant::now();
+        for _ in 0..tokens {
+            let t = Instant::now();
+            let x = model.embed(&[next])?;
+            x.eval()?;
+            ffi::synchronize()?;
+            embed += t.elapsed().as_secs_f64();
+
+            let h = model.read_timed(&x, &[next], &text_positions(at, 1), &mut state, &mut spent)?;
+
+            let t = Instant::now();
+            let scores = model.logits(&h)?;
+            scores.eval()?;
+            ffi::synchronize()?;
+            head += t.elapsed().as_secs_f64();
+
+            let t = Instant::now();
+            (next, at) = (pick(&scores)?, at + 1);
+            choose += t.elapsed().as_secs_f64();
+        }
+        let waited = t2.elapsed().as_secs_f64();
+        println!("waiting after every part: {:.1} ms a token\n", ms(waited));
+        let [rec, att, ple] = model.kinds();
+        let rows = [
+            (format!("{rec} recurrent layers"), *spent.get("recurrent").unwrap_or(&0.0)),
+            (format!("{att} attention layers"), *spent.get("attention").unwrap_or(&0.0)),
+            (format!("{} mlp (MoE)", rec + att), *spent.get("mlp").unwrap_or(&0.0)),
+            ("mix in (attn)".into(), *spent.get("attn_mix").unwrap_or(&0.0)),
+            ("mix in (moe)".into(), *spent.get("moe_in").unwrap_or(&0.0)),
+            ("add back".into(), *spent.get("add_back").unwrap_or(&0.0)),
+            (format!("{ple} n-gram layer"), *spent.get("ple").unwrap_or(&0.0)),
+            ("final mix".into(), *spent.get("final").unwrap_or(&0.0)),
+            ("embed".into(), embed),
+            ("lm_head".into(), head),
+            ("argmax".into(), choose),
+        ];
+        for (label, s) in rows {
+            println!("  {label:<24} {:>7.2} ms  ({:>4.1}%)", ms(s), 100.0 * s / waited.max(1e-9));
+        }
+        let peak_mb = ffi::peak_memory().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let active_mb = ffi::active_memory().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        println!("\nMLX memory: active {:.1} MB, peak {:.1} MB", active_mb, peak_mb);
+        Ok(())
+    }
+}
 
 /// Where the time for one written token goes.
 fn speed(l: &Loaded, tokens: usize) -> Result<()> {

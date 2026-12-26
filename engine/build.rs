@@ -7,6 +7,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_MLX").is_some() {
+        link_mlx();
+    }
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
@@ -142,4 +145,34 @@ fn detect_cuda_arch() -> String {
     }
     // Default to Hopper H200 if nvidia-smi is unavailable at build time.
     "90a".to_string()
+}
+
+fn link_mlx() {
+    println!("cargo:rerun-if-env-changed=MLX_C_DIR");
+    let lib_dir = find_mlx_lib_dir().unwrap_or_else(|| {
+        panic!(
+            "libmlxc.dylib not found. Install via `brew install mlx mlx-c` or set MLX_C_DIR=/path/to/prefix"
+        )
+    });
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=dylib=mlxc");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+    println!("cargo:rustc-link-framework=Metal");
+    println!("cargo:rustc-link-framework=Foundation");
+    println!("cargo:rustc-link-framework=Accelerate");
+}
+
+fn find_mlx_lib_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = env::var("MLX_C_DIR")
+        && !dir.is_empty()
+    {
+        let p = PathBuf::from(dir);
+        candidates.push(p.join("lib"));
+        candidates.push(p);
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/lib"));
+    candidates.push(PathBuf::from("/usr/local/lib"));
+    candidates.into_iter().find(|d| d.join("libmlxc.dylib").exists() || d.join("libmlxc.a").exists())
 }
