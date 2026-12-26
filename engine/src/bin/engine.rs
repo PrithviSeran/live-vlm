@@ -647,14 +647,45 @@ fn serve<M: Mind>(
     let start = Instant::now();
     send(&mut &client, &Out::Hello, &[])?;
     let mut from_client = std::io::BufReader::new(client.try_clone()?);
+    let mut receiver = Receiver::default();
+    let mut ahead = 0.0;
+    let mut client_voice = false;
+    let mut client_canvas = false;
+    let mut first_arrived: Option<Arrived> = None;
+    // Read optional client mode announcements (`VoiceMode`, `CanvasMode`) sent ahead of `Clock`
+    // so the session's system prompt matches the client's attached audio/canvas capabilities automatically.
+    let _ = from_client.get_ref().set_read_timeout(Some(Duration::from_millis(1000)));
+    for _ in 0..8 {
+        match receiver.arrived(&mut from_client) {
+            Ok(Arrived::VoiceMode(enabled)) => client_voice = enabled,
+            Ok(Arrived::CanvasMode(enabled)) => client_canvas = enabled,
+            Ok(Arrived::Clock(at)) => {
+                ahead = start.elapsed().as_secs_f64() - at;
+                break;
+            }
+            Ok(other) => {
+                first_arrived = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = from_client.get_ref().set_read_timeout(None);
+    let effective_voice = voice.is_some() || voice_mode || client_voice;
+    let effective_canvas = canvas_mode || client_canvas;
+    if client_voice || client_canvas {
+        println!(
+            "[session {visit}: negotiated voice={}, canvas={}]",
+            effective_voice, effective_canvas
+        );
+    }
     // The ears and voice write to the client as well, so each message goes out whole.
     let to_client = Arc::new(Mutex::new(client));
     let active_epoch = Arc::new(AtomicU64::new(1));
     let speaking_until_ms = Arc::new(AtomicU64::new(0));
     let interject_until_ms = Arc::new(AtomicU64::new(0));
-    let local_voice = Arc::new(AtomicBool::new(voice_mode));
+    let local_voice = Arc::new(AtomicBool::new(voice_mode || client_voice));
     let (tx, rx) = mpsc::channel::<Incoming>();
-    let mut receiver = Receiver::default();
     if let Some(voice) = voice {
         voice.tx.send(VoiceCmd::Client {
             back: to_client.clone(),
@@ -682,12 +713,10 @@ fn serve<M: Mind>(
     let lv = local_voice.clone();
     std::thread::spawn(move || {
         let mut told = false;
-        // How far this engine's clock is ahead of the client's. The client says what its clock shows as it connects.
-        let mut ahead = 0.0;
-        while let Ok(arrived) = receiver.arrived(&mut from_client) {
-            let passed = match (arrived, &ears) {
+        let dispatch = |arrived: Arrived, ahead: &mut f64, told: &mut bool| -> bool {
+            match (arrived, &ears) {
                 (Arrived::Clock(at), _) => {
-                    ahead = start.elapsed().as_secs_f64() - at;
+                    *ahead = start.elapsed().as_secs_f64() - at;
                     true
                 }
                 (Arrived::VoiceMode(enabled), _) => {
@@ -702,29 +731,37 @@ fn serve<M: Mind>(
                     tx.send(Incoming::Event(Event::CanvasEvent { id, event, data })).is_ok()
                 }
                 (Arrived::FrameWithApp { frame: f, active_app }, _) => tx
-                    .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + ahead, image: f.image }), active_app))
+                    .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + *ahead, image: f.image }), active_app))
                     .is_ok(),
                 (Arrived::PerformedWithApp { id, at, active_app, output }, _) => {
                     let ev = match output {
-                        Some(out) => Event::PerformedOutput { id, at: at + ahead, output: out },
-                        None => Event::Performed { id, at: at + ahead },
+                        Some(out) => Event::PerformedOutput { id, at: at + *ahead, output: out },
+                        None => Event::Performed { id, at: at + *ahead },
                     };
                     tx.send(Incoming::EventWithApp(ev, active_app)).is_ok()
                 }
-                (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + ahead, image: f.image }))).is_ok(),
-                (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + ahead, image: f.image })).is_ok(),
-                (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + ahead })).is_ok(),
-                (Arrived::UserInput { at, kind }, _) => tx.send(Incoming::UserInput { at: at + ahead, kind }).is_ok(),
+                (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + *ahead, image: f.image }))).is_ok(),
+                (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + *ahead, image: f.image })).is_ok(),
+                (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + *ahead })).is_ok(),
+                (Arrived::UserInput { at, kind }, _) => tx.send(Incoming::UserInput { at: at + *ahead, kind }).is_ok(),
                 (Arrived::Event(e), _) => tx.send(Incoming::Event(e)).is_ok(),
                 (Arrived::Sound(samples), Some(ears)) => ears.send(Sound::Heard(samples)).is_ok(),
                 (Arrived::Sound(_), None) => {
-                    if !std::mem::replace(&mut told, true) {
+                    if !std::mem::replace(told, true) {
                         println!("the client is sending sound, and this engine was started without --ears, so nobody is listening");
                     }
                     true
                 }
-            };
-            if !passed {
+            }
+        };
+        if let Some(first) = first_arrived {
+            if !dispatch(first, &mut ahead, &mut told) {
+                left.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+        while let Ok(arrived) = receiver.arrived(&mut from_client) {
+            if !dispatch(arrived, &mut ahead, &mut told) {
                 break;
             }
         }
@@ -733,7 +770,7 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice.is_some() || voice_mode, canvas: canvas_mode });
+    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas });
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",
@@ -745,7 +782,8 @@ fn serve<M: Mind>(
             "quiet_when_idle": set.quiet_when_idle,
             "peek_words": set.peek_words,
             "silent_sentinel": set.silent_sentinel,
-            "canvas": canvas_mode,
+            "voice": effective_voice,
+            "canvas": effective_canvas,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;

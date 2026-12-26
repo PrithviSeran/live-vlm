@@ -205,13 +205,13 @@ fn main() -> Result<()> {
     if receive::<Out>(&mut incoming)?.0 != Out::Hello {
         bail!("the engine did not start by saying it is ready");
     }
-    send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
     if line.local_voice.is_some() {
         send(&mut *line.stream.lock().unwrap(), &ToEngine::VoiceMode { enabled: true }, &[])?;
     }
     if enable_canvas {
         send(&mut *line.stream.lock().unwrap(), &ToEngine::CanvasMode { enabled: true }, &[])?;
     }
+    send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
 
     let disconnected = Arc::new(AtomicBool::new(false));
     let l = line.clone();

@@ -22,6 +22,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     private var interactiveRects: [CGRect] = []
     private var hudRect: CGRect = .zero
     private var passthroughLocked: Bool = false
+    private var textInputFocused: Bool = false
     private var hitTimer: Timer?
     private let displayIndex: Int
     private let headless: Bool
@@ -132,9 +133,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
         } else {
             if !panel.ignoresMouseEvents {
                 panel.ignoresMouseEvents = true
-                panel.allowKeyWindow = false
-                if panel.isKeyWindow {
-                    panel.resignKey()
+                if !textInputFocused {
+                    panel.allowKeyWindow = false
+                    if panel.isKeyWindow {
+                        panel.resignKey()
+                    }
                 }
             }
         }
@@ -215,6 +218,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
             if !headless {
                 panel.allowKeyWindow = true
                 panel.makeKey()
+            }
+        case "input_focus":
+            textInputFocused = (body["focused"] as? Bool) ?? false
+            if !textInputFocused && panel.ignoresMouseEvents {
+                panel.allowKeyWindow = false
+                if panel.isKeyWindow {
+                    panel.resignKey()
+                }
             }
         default:
             break
@@ -726,6 +737,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     backdrop.style.backdropFilter = "none";
     backdrop.style.webkitBackdropFilter = "none";
     hasBackdrop = false;
+    post({ type: "input_focus", focused: false });
     syncHUDAndRects();
   }
 
@@ -925,6 +937,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     const ctx = c.getContext("2d");
     const strokes = [];
     let current = null;
+    let strokeEmitTimer = null;
+    const debounceMs = opts.emitDebounceMs !== undefined ? Number(opts.emitDebounceMs) : 1200;
+
+    function cancelPendingStrokeEmit() {
+      if (strokeEmitTimer !== null) {
+        clearTimeout(strokeEmitTimer);
+        strokeEmitTimer = null;
+      }
+    }
 
     function resize() {
       const rect = c.getBoundingClientRect();
@@ -954,6 +975,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
       }
     }
     c.addEventListener("pointerdown", (e) => {
+      cancelPendingStrokeEmit();
       const rect = c.getBoundingClientRect();
       current = { color: erasing ? "#020617" : penColor, width: erasing ? 14 : penWidth, pts: [[e.clientX - rect.left, e.clientY - rect.top]] };
       strokes.push(current);
@@ -970,11 +992,19 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
       current = null;
       try { c.releasePointerCapture(e.pointerId); } catch (_) {}
       if (opts.emitOnStroke !== false) {
-        emit(padId, "stroke_end", { strokes: strokes.length });
+        cancelPendingStrokeEmit();
+        if (debounceMs <= 0) {
+          emit(padId, "stroke_end", { strokes: strokes.length });
+        } else {
+          strokeEmitTimer = setTimeout(() => {
+            strokeEmitTimer = null;
+            emit(padId, "stroke_end", { strokes: strokes.length });
+          }, debounceMs);
+        }
       }
     });
-    undoBtn.onclick = () => { strokes.pop(); redraw(); };
-    clearBtn.onclick = () => { strokes.length = 0; redraw(); emit(padId, "sketchpad_cleared", {}); };
+    undoBtn.onclick = () => { cancelPendingStrokeEmit(); strokes.pop(); redraw(); };
+    clearBtn.onclick = () => { cancelPendingStrokeEmit(); strokes.length = 0; redraw(); emit(padId, "sketchpad_cleared", {}); };
     requestAnimationFrame(resize);
     new ResizeObserver(resize).observe(wrap);
     return { canvas: c, ctx, strokes, clear: () => { strokes.length = 0; redraw(); } };
@@ -1190,6 +1220,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
     dims.logH = window.innerHeight;
     syncHUDAndRects();
   });
+
+  const isTextField = (el) =>
+    !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+  document.addEventListener("focusin", (e) => {
+    if (isTextField(e.target)) post({ type: "input_focus", focused: true });
+  });
+  document.addEventListener("focusout", (e) => {
+    if (isTextField(e.target)) {
+      setTimeout(() => {
+        post({ type: "input_focus", focused: isTextField(document.activeElement) });
+      }, 0);
+    }
+  });
+  window.addEventListener("blur", () => post({ type: "input_focus", focused: false }));
 
   function waitTwoFrames() {
     return new Promise((resolve) => {
