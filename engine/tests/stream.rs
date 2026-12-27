@@ -2086,3 +2086,73 @@ fn canvas_large_call_output_events_and_deterministic_replay() {
     assert!(lines > 10);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies `Settings::with_live()` defaults (generous 64K/96K compaction, 12-crop refresh cadence,
+/// concise `Adaptive { followup_max: 96 }` thinking) and that the repeat-loop guard catches both
+/// incrementing-ID `canvas_draw`/`remove #draw-N` cycles and jittered near-identical click loops.
+#[test]
+fn live_defaults_and_normalized_repeat_loop_guard() {
+    use engine::action::CanvasDraw;
+    use engine::stream::ThinkMode;
+
+    let live = Settings::default().with_live();
+    assert_eq!(live.compact_idle_tokens, 64_000);
+    assert_eq!(live.compact_hard_tokens, 96_000);
+    assert_eq!(live.full_refresh_every, 12);
+    assert_eq!(live.think_mode, ThinkMode::Adaptive { followup_max: 96 });
+
+    // 1. Incrementing-ID `canvas_draw text` <-> `canvas_draw remove #draw-N` loop must be caught!
+    let c = Clock::default();
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let k = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let act = if k % 2 == 0 {
+            Action::CanvasDraw(CanvasDraw {
+                shape: "text".into(),
+                coordinate: Some((500, 500)),
+                text: Some("Searching...".into()),
+                ..Default::default()
+            })
+        } else {
+            Action::CanvasDraw(CanvasDraw {
+                shape: "remove".into(),
+                id: Some(format!("draw-{}", (k / 2) + 1)),
+                ..Default::default()
+            })
+        };
+        format!("{pre}{}<|im_end|>", act.written())
+    });
+    let mut set = Settings::default().with_live();
+    set.think_mode = ThinkMode::Off;
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Search for wallpaper")], None, set);
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, .. } => vec![(now + 0.02, Event::Performed { id: *id, at: now + 0.02 })],
+        _ => vec![],
+    });
+    r.until(8.0);
+    // Max 2 cycles (= 4 actions) before the repeat guard nudges on step 5 and stops on step 6!
+    assert_eq!(r.acts().len(), 4, "expected incrementing-ID canvas_draw loop to stop after 2 cycles, got {:?}", r.acts());
+    assert!(r.stream.mind.transcript().contains("2-step loop"), "expected 2-step loop nudge");
+
+    // 2. Near-identical jittered clicks (within ±8 units) must also be caught as a period-1 loop!
+    let c2 = Clock::default();
+    let click_n = std::sync::atomic::AtomicUsize::new(0);
+    let coords = [(495u16, 570u16), (498, 574), (496, 571), (495, 570)];
+    let mind2 = scripted(&c2, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let k = click_n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pt = coords[k.min(coords.len() - 1)];
+        format!("{pre}{}<|im_end|>", Action::Click(pt).written())
+    });
+    let mut set2 = Settings::default().with_live();
+    set2.think_mode = ThinkMode::Off;
+    let mut r2 = Run::set(mind2, &c2, vec![frame(0.0, &[]), typed(0.2, "Click button")], None, set2);
+    r2.world = Box::new(|now, o| match o {
+        Out::Act { id, .. } => vec![(now + 0.02, Event::Performed { id: *id, at: now + 0.02 })],
+        _ => vec![],
+    });
+    r2.until(8.0);
+    assert_eq!(r2.acts().len(), 2, "expected jittered click loop to stop after 2 repeats, got {:?}", r2.acts());
+    assert!(r2.stream.mind.transcript().contains("already ran click"), "expected period-1 repeat nudge");
+}

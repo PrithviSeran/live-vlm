@@ -295,8 +295,8 @@ impl Default for Settings {
 
 impl Settings {
     /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
-    /// periodic full-screen refreshes, bounded two-tier context compaction (hard ceiling <= 32k tokens), and follow-up
-    /// thinking so the model can inspect whether each action landed.
+    /// periodic full-screen refreshes, generous two-tier context compaction (64K idle / 96K hard to preserve multi-minute
+    /// visual frame memory on 262K-context models), and concise follow-up thinking so the model can verify each action.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
         self.target_change = 24.0;
@@ -304,10 +304,10 @@ impl Settings {
         self.hold_frames_while_hearing = true;
         self.quiet_when_idle = true;
         self.max_repeats = 2;
-        self.compact_idle_tokens = 16_000;
-        self.compact_hard_tokens = 28_000;
-        self.think_mode = ThinkMode::Adaptive { followup_max: 256 };
-        self.full_refresh_every = 3;
+        self.compact_idle_tokens = 64_000;
+        self.compact_hard_tokens = 96_000;
+        self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
+        self.full_refresh_every = 12;
         self.silent_sentinel = true;
         self
     }
@@ -813,14 +813,14 @@ impl<M: Mind> Stream<M> {
 
     fn push_conversation(&mut self, entry: String) {
         self.conversation.push_back(entry);
-        while self.conversation.len() > 8 {
+        while self.conversation.len() > 16 {
             self.conversation.pop_front();
         }
     }
 
     fn push_action(&mut self, entry: String) {
         self.action_history.push_back(entry);
-        while self.action_history.len() > 6 {
+        while self.action_history.len() > 12 {
             self.action_history.pop_front();
         }
     }
@@ -1416,7 +1416,7 @@ impl<M: Mind> Stream<M> {
                             return Ok(());
                         }
                         Ok(action) => {
-                            if self.set.max_repeats > 0 && self.repeat_cycle.contains(&action) {
+                            if self.set.max_repeats > 0 && self.repeat_cycle.iter().any(|c| same_action_for_repeat(c, &action)) {
                                 self.back(mark)?;
                                 out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
                                 turn.repeat_stopped = true;
@@ -1603,20 +1603,22 @@ impl<M: Mind> Stream<M> {
     }
 
     /// Detects whether appending `next` continues a repeating single-action (`period = 1`) or multi-step
-    /// (`period = 2..=5`) action cycle beyond `max_repeats`.
+    /// (`period = 2..=5`) action cycle beyond `max_repeats` (normalizing auto-incremented canvas IDs and
+    /// near-identical jittered clicks).
     fn detect_repeat_loop(&self, next: &Action) -> Option<(Vec<Action>, usize, String)> {
         let n = self.recent_actions.len();
-        // Period 1: identical consecutive action (`Scroll`/`Key` get 3x, `HoldKey` gets 4x, `SetKeys` gets 10x).
+        // Period 1: identical (or normalized-equivalent) consecutive action (`Scroll`/`Key` get 3x, `HoldKey` 4x, `SetKeys` 10x).
         let single_limit = match next {
             Action::SetKeys(..) => self.set.max_repeats.saturating_mul(10),
             Action::HoldKey(..) => self.set.max_repeats.saturating_mul(4),
             Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
             _ => self.set.max_repeats,
         };
-        if n >= single_limit && (0..single_limit).all(|i| &self.recent_actions[n - 1 - i] == next) {
+        if n >= single_limit && (0..single_limit).all(|i| same_action_for_repeat(&self.recent_actions[n - 1 - i], next)) {
             return Some((vec![next.clone()], single_limit, next.short()));
         }
-        // Periods 2..=5: catches alternating loops such as `click -> escape -> click -> escape` or Spotlight retries.
+        // Periods 2..=5: catches alternating loops such as `click -> escape -> click -> escape`,
+        // `canvas_draw text -> canvas_draw remove #draw-N`, or Spotlight retries.
         // Pure keyboard cycles (e.g. game movement `d -> w+d -> d` or 2048 arrow cycles) get 3x headroom.
         let is_key = |a: &Action| matches!(a, Action::Key(..) | Action::HoldKey(..) | Action::SetKeys(..));
         for p in 2..=5usize {
@@ -1630,15 +1632,15 @@ impl<M: Mind> Stream<M> {
                     return None;
                 }
                 let base = n - need;
-                if &self.recent_actions[base] != next {
+                if !same_action_for_repeat(&self.recent_actions[base], next) {
                     return None;
                 }
-                let all_match = (p..need).all(|k| self.recent_actions[base + k] == self.recent_actions[base + k - p]);
+                let all_match = (p..need).all(|k| same_action_for_repeat(&self.recent_actions[base + k], &self.recent_actions[base + k - p]));
                 if !all_match {
                     return None;
                 }
                 let cycle: Vec<Action> = (0..p).map(|k| self.recent_actions[base + k].clone()).collect();
-                if cycle.iter().all(|a| a == &cycle[0]) {
+                if cycle.iter().all(|a| same_action_for_repeat(a, &cycle[0])) {
                     return None;
                 }
                 if cycle_limit == base_limit && cycle.iter().all(is_key) {
@@ -1711,6 +1713,34 @@ impl<M: Mind> Stream<M> {
             }
         }
         Ok(())
+    }
+}
+
+/// Strips trailing ASCII digits from auto-generated element IDs (e.g. `"draw-16"` -> `"draw-"`) so
+/// repeating `canvas_draw` / `remove #draw-N` loops cannot bypass repeat-loop detection.
+fn normalize_auto_id(id: Option<&str>) -> Option<&str> {
+    id.map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// Equivalence for repeat-loop detection: treats near-identical jittered clicks (within ±8 normalized units,
+/// ~0.8% of screen) and incrementing-ID canvas draw/remove cycles as the same repeated action.
+fn same_action_for_repeat(a: &Action, b: &Action) -> bool {
+    const CLICK_JITTER: u16 = 8;
+    let close = |p1: Point, p2: Point| p1.0.abs_diff(p2.0) <= CLICK_JITTER && p1.1.abs_diff(p2.1) <= CLICK_JITTER;
+    match (a, b) {
+        (Action::Click(p1), Action::Click(p2))
+        | (Action::Double(p1), Action::Double(p2))
+        | (Action::Right(p1), Action::Right(p2)) => close(*p1, *p2),
+        (Action::CanvasDraw(d1), Action::CanvasDraw(d2)) => {
+            d1.shape == d2.shape
+                && normalize_auto_id(d1.id.as_deref()) == normalize_auto_id(d2.id.as_deref())
+                && d1.text == d2.text
+        }
+        (Action::Canvas(c1), Action::Canvas(c2)) => {
+            c1.action == c2.action
+                && normalize_auto_id(c1.id.as_deref()) == normalize_auto_id(c2.id.as_deref())
+        }
+        _ => a == b,
     }
 }
 
