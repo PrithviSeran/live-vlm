@@ -123,48 +123,59 @@ ENGINE_BIN="$ROOT/engine/target/release/engine"
 PLAY_BIN="$ROOT/engine/target/release/play"
 
 echo ""
-echo "[2/5] Exporting exact RegionsLocal training trajectories + bit-exact parity gate..."
+echo "[2/5] Exporting exact RegionsLocal training trajectories..."
 SAMPLES="$OUT_DIR/train-v2-regions.json"
 VALUES="$OUT_DIR/train-v2-regions.values.safetensors"
-"$REAL_BIN" export \
-  --model "$MODEL_DIR" \
-  --device "$DEVICE" \
-  --dtype "$DTYPE" \
-  --cases "$TRAIN_DIR" \
-  --out "$SAMPLES" \
-  --mode regions \
-  --max-width 1280 \
-  --think adaptive:0 \
-  --prompt-variant macos \
-  --values 3
-
-"$PYTHON" "$ROOT/engine/reference/tune.py" check \
-  --model "$MODEL_DIR" \
-  --device "$DEVICE" \
-  --dtype "$DTYPE" \
-  --samples "$SAMPLES" \
-  --screens "$TRAIN_DIR" \
-  --values "$VALUES" \
-  --pictures 0.08
+if [[ -f "$SAMPLES" && -f "$VALUES" ]]; then
+  echo "Reusing existing export: $SAMPLES"
+else
+  "$REAL_BIN" export \
+    --model "$MODEL_DIR" \
+    --device "$DEVICE" \
+    --dtype "$DTYPE" \
+    --cases "$TRAIN_DIR" \
+    --out "$SAMPLES" \
+    --mode regions \
+    --max-width 1280 \
+    --think adaptive:0 \
+    --prompt-variant macos \
+    --values 3
+fi
 
 echo ""
-echo "[3/5] Training FP32 rank-$RANK LoRA via direct multi-turn SFT..."
+echo "[3/5] Single-load bit-exact parity gate + FP32 rank-$RANK LoRA SFT..."
 ADAPTER="$OUT_DIR/adapter-e4.safetensors"
-"$PYTHON" "$ROOT/engine/reference/tune.py" sft \
+JOBS_JSON="$OUT_DIR/e4-jobs.json"
+cat > "$JOBS_JSON" <<EOF
+[
+  {
+    "what": "check",
+    "samples": "$SAMPLES",
+    "screens": "$TRAIN_DIR",
+    "values": "$VALUES",
+    "pictures": 0.08
+  },
+  {
+    "what": "sft",
+    "samples": "$SAMPLES",
+    "screens": "$TRAIN_DIR",
+    "passes": $PASSES,
+    "accum": $ACCUM,
+    "rate": $LR,
+    "warm": $WARM,
+    "quiet_weight": $QUIET_WEIGHT,
+    "most_tokens": $MOST_TOKENS,
+    "every": 50,
+    "out": "$ADAPTER"
+  }
+]
+EOF
+"$PYTHON" "$ROOT/engine/reference/tune.py" many \
   --model "$MODEL_DIR" \
   --device "$DEVICE" \
   --dtype "$DTYPE" \
-  --samples "$SAMPLES" \
-  --screens "$TRAIN_DIR" \
   --rank "$RANK" \
-  --passes "$PASSES" \
-  --accum "$ACCUM" \
-  --rate "$LR" \
-  --warm "$WARM" \
-  --quiet-weight "$QUIET_WEIGHT" \
-  --most-tokens "$MOST_TOKENS" \
-  --every 50 \
-  --out "$ADAPTER"
+  --jobs "$JOBS_JSON"
 
 echo ""
 echo "[4/5] Running full frozen promotion gates with in-memory folded BF16 LoRA (--adapter)..."
