@@ -57,6 +57,7 @@ fn main() -> Result<()> {
     let mut every = 4.0;
     let (mut sound, mut sound_at): (Option<String>, f64) = (None, 2.0);
     let mut execute = false;
+    let mut allow_stdin = false;
     let mut enable_canvas = false;
     let mut speak = false;
     let mut no_aec = false;
@@ -68,6 +69,10 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         if a == "--act" {
             execute = true;
+            continue;
+        }
+        if a == "--stdin" {
+            allow_stdin = true;
             continue;
         }
         if a == "--canvas" {
@@ -230,14 +235,18 @@ fn main() -> Result<()> {
         eprintln!("\n[mac-client] disconnected from engine");
         disc.store(true, Ordering::Release);
     });
-    let l = line.clone();
-    std::thread::spawn(move || {
-        for text in std::io::stdin().lock().lines().map_while(|t| t.ok()).filter(|t| !t.trim().is_empty()) {
-            if l.say(text.trim()).is_err() {
-                break;
+    if !execute || allow_stdin {
+        let l = line.clone();
+        std::thread::spawn(move || {
+            for text in std::io::stdin().lock().lines().map_while(|t| t.ok()).filter(|t| !t.trim().is_empty()) {
+                if l.say(text.trim()).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    } else {
+        println!("terminal stdin chat disabled while --act is active (pass --stdin to enable) to prevent self-typing");
+    }
 
     if let Some(words) = say {
         line.say(&words)?;

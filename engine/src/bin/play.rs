@@ -219,15 +219,21 @@ fn play(loaded: &LoadedCase, folder: &Path, sound: bool, limit: f64, wait: f64, 
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            if n == 0 || had_pre || screens[n] != screens[shown] {
+                sender.frame(&mut frame, line.now(), &screens[n])?;
+                shown = n;
+            }
         } else {
+            // Send the new screen before `Refused`: while the previous action is still pending, `Stream` holds the
+            // frame in `slot` without opening early, then `Refused` releases `pending` so `Stream` flushes
+            // `<|im_start|>tool` + `<frame>` together into one turn instead of racing on `Refused` alone over TCP.
+            if n == 0 || screens[n] != screens[shown] {
+                sender.frame(&mut frame, line.now(), &screens[n])?;
+                shown = n;
+            }
             for (id, why) in refusals {
                 send(&mut frame, &ToEngine::Refused { id, why }, &[])?;
             }
-        }
-        // The screen as it is at this moment, if it is not what the engine already has.
-        if n == 0 || had_pre || screens[n] != screens[shown] {
-            sender.frame(&mut frame, line.now(), &screens[n])?;
-            shown = n;
         }
         let typed = if n == 0 { Some(&case.task).filter(|t| !t.is_empty()) } else { step.typed.as_ref() };
         // When the user has finished, and whether the picture is still to be sent: it goes out once the first word
