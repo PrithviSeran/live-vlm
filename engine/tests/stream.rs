@@ -1983,8 +1983,15 @@ fn canvas_large_call_output_events_and_deterministic_replay() {
     let sys_canvas = engine::prompt::system_with_options(
         PromptMode::RegionsLocal,
         engine::prompt::EFFORT,
-        PromptOptions { voice: false, canvas: true },
+        PromptOptions { voice: false, canvas: true, macos: false },
     );
+    let sys_macos = engine::prompt::system_with_options(
+        PromptMode::RegionsLocal,
+        engine::prompt::EFFORT,
+        PromptOptions { voice: false, canvas: false, macos: true },
+    );
+    assert!(sys_macos.contains("Global Menu Bar"));
+    assert!(sys_macos.contains("cmd+space"));
     assert!(sys_canvas.contains("\"name\": \"canvas_draw\""));
     assert!(sys_canvas.contains("\"name\": \"canvas\""));
     assert!(sys_canvas.contains("window.canvas"));

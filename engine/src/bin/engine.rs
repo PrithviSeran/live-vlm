@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
-    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode) = (None, None, None, false, false);
+    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt) = (None, None, None, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think, mut peek_words) = (None, None, None, None, None, None);
     while let Some(a) = args.next() {
@@ -66,6 +66,10 @@ fn main() -> Result<()> {
         }
         if a == "--canvas" {
             canvas_mode = true;
+            continue;
+        }
+        if a == "--macos-prompt" {
+            macos_prompt = true;
             continue;
         }
         if a == "--tts-greedy" {
@@ -127,7 +131,7 @@ fn main() -> Result<()> {
     if let Some(folder) = again {
         let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
         let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-        let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice_mode, canvas: canvas_mode });
+        let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt });
         println!("identical: {} log lines", replay(&folder, tok.clone(), &system, set)?);
         return Ok(());
     }
@@ -149,6 +153,7 @@ fn main() -> Result<()> {
         let cases = answers.as_deref().map(engine::behave::load).transpose()?;
         let speeds = Speeds::TARGET.times(speed);
         println!("stand-in model at {speed} x the target speed, waiting on port {port}");
+        let _ = std::io::stdout().flush();
         for visit in 1.. {
             let known: Script = match &cases {
                 Some(cases) => {
@@ -160,7 +165,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -178,6 +183,7 @@ fn main() -> Result<()> {
             println!("{} loaded in {:.1} s, {mlx_dtype:?} on MLX", dir.display(), loading.elapsed().as_secs_f64());
             for visit in 1.. {
                 println!("\nwaiting on port {port}");
+        let _ = std::io::stdout().flush();
                 let inner = engine::mlx::MlxMind::from_loaded(
                     mlx_model.clone(),
                     mlx_vision.clone(),
@@ -187,7 +193,7 @@ fn main() -> Result<()> {
                 )?;
                 let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
                 let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
+                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
                     println!("\nthat session ended with an error: {e:#}");
                 }
                 if once {
@@ -207,10 +213,11 @@ fn main() -> Result<()> {
     // The model stays loaded. Each client that connects gets a conversation of its own, from the start.
     for visit in 1.. {
         println!("\nwaiting on port {port}");
+        let _ = std::io::stdout().flush();
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
             println!("\nthat session ended with an error: {e:#}");
         }
         if once {
@@ -640,6 +647,7 @@ fn serve<M: Mind>(
     voice: Option<&VoiceHandle>,
     voice_mode: bool,
     canvas_mode: bool,
+    macos_prompt: bool,
 ) -> Result<()> {
     let (client, _) = listener.accept()?;
     client.set_nodelay(true)?;
@@ -770,7 +778,7 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas });
+    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas, macos: macos_prompt });
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",
@@ -784,6 +792,7 @@ fn serve<M: Mind>(
             "silent_sentinel": set.silent_sentinel,
             "voice": effective_voice,
             "canvas": effective_canvas,
+            "macos_prompt": macos_prompt,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;
