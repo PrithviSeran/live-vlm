@@ -935,6 +935,8 @@ pub enum Item {
     Token(u32),
     /// Which of the case's screens, and which of its squares, counted row by row.
     Picture { screen: usize, squares: Vec<usize> },
+    /// A rectangular changed-region crop extracted from `screen` at square ranges `(cols, rows)`.
+    Crop { screen: usize, cols: std::ops::Range<usize>, rows: std::ops::Range<usize> },
 }
 
 #[derive(Default)]
@@ -976,7 +978,7 @@ pub const LONGEST: usize = 128;
 
 impl<M: Given> Mind for Forced<M> {
     type Mark = M::Mark;
-    type Picture = (M::Picture, usize, Vec<usize>);
+    type Picture = (M::Picture, Item);
 
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
         let all: Vec<usize> = (0..(image.width / UNIT) * (image.height / UNIT)).collect();
@@ -992,7 +994,7 @@ impl<M: Given> Mind for Forced<M> {
         self.inner.sync_picture(&picture)?;
         self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
         let screen = self.screens.iter().position(|s| **s == *image).context("the model was shown a picture that is not one of the case's screens")?;
-        Ok((picture, screen, given))
+        Ok((picture, Item::Picture { screen, squares: given }))
     }
 
     fn encode_full(&mut self, image: &Image) -> Result<Self::Picture> {
@@ -1002,7 +1004,22 @@ impl<M: Given> Mind for Forced<M> {
         self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
         let n = (image.width / UNIT) * (image.height / UNIT);
         let screen = self.screens.iter().position(|s| **s == *image).unwrap_or(0);
-        Ok((picture, screen, (0..n).collect()))
+        Ok((picture, Item::Picture { screen, squares: (0..n).collect() }))
+    }
+
+    fn encode_crop(
+        &mut self,
+        full: &Image,
+        crop: &Image,
+        cols: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Self::Picture> {
+        let start = Instant::now();
+        let picture = self.inner.encode_full(crop)?;
+        self.inner.sync_picture(&picture)?;
+        self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
+        let screen = self.screens.iter().position(|s| **s == *full).context("the model was shown a crop from an unknown screen")?;
+        Ok((picture, Item::Crop { screen, cols, rows }))
     }
 
     fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()> {
@@ -1011,7 +1028,7 @@ impl<M: Given> Mind for Forced<M> {
             .iter()
             .map(|p| match p {
                 Part::Text(ids) => Part::Text(ids.clone()),
-                Part::Picture((pic, _, _)) => Part::Picture(pic),
+                Part::Picture((pic, _)) => Part::Picture(pic),
             })
             .collect();
         self.inner.read(&inner_parts)?;
@@ -1036,9 +1053,14 @@ impl<M: Given> Mind for Forced<M> {
                         self.thinking = false;
                     }
                 }
-                Part::Picture((_, screen, squares)) => {
-                    notes.next.squares += squares.len();
-                    notes.log.push(Item::Picture { screen: *screen, squares: squares.clone() });
+                Part::Picture((_, item)) => {
+                    let count = match item {
+                        Item::Picture { squares, .. } => squares.len(),
+                        Item::Crop { cols, rows, .. } => cols.len() * rows.len(),
+                        Item::Token(_) => 0,
+                    };
+                    notes.next.squares += count;
+                    notes.log.push(item.clone());
                 }
             }
         }
@@ -1331,6 +1353,11 @@ fn run_inner<M: Given>(
                 transcript.push_str(&format!("[{} squares]", squares.len()));
                 ids.clear();
             }
+            Item::Crop { cols, rows, .. } => {
+                transcript.push_str(&tok.decode(&ids));
+                transcript.push_str(&format!("[crop {}x{}]", cols.len(), rows.len()));
+                ids.clear();
+            }
         }
     }
     transcript.push_str(&tok.decode(&ids));
@@ -1355,6 +1382,9 @@ pub fn lay(items: &[Item], image_token: u32, rows: usize, cols: usize) -> Laid {
         let (ids, (positions, next)) = match item {
             Item::Token(t) => (vec![*t], (text_positions(laid.next, 1), laid.next + 1)),
             Item::Picture { squares, .. } => (vec![image_token; squares.len()], some_positions(laid.next, rows, cols, squares)),
+            Item::Crop { cols: c, rows: r, .. } => {
+                (vec![image_token; c.len() * r.len()], crate::vision::image_positions(laid.next, r.len(), c.len()))
+            }
         };
         laid.ids.extend(ids);
         (0..3).for_each(|a| laid.positions[a].extend(&positions[a]));

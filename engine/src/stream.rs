@@ -164,6 +164,17 @@ pub trait Mind {
         let all: Vec<usize> = (0..(image.width / UNIT) * (image.height / UNIT)).collect();
         self.encode(image, &all)
     }
+    /// Encodes a rectangular changed-region crop extracted from `full` at square ranges `(cols, rows)`.
+    /// Defaults to [`Mind::encode_full`] on `crop`; instrumentation wrappers override this to record crop geometry.
+    fn encode_crop(
+        &mut self,
+        _full: &Image,
+        crop: &Image,
+        _cols: std::ops::Range<usize>,
+        _rows: std::ops::Range<usize>,
+    ) -> Result<Self::Picture> {
+        self.encode_full(crop)
+    }
     /// Waits for asynchronous device work producing `picture` to finish (used for accurate GPU ViT timing).
     fn sync_picture(&self, _picture: &Self::Picture) -> Result<()> {
         Ok(())
@@ -1158,7 +1169,7 @@ impl<M: Mind> Stream<M> {
                             let mut out = Vec::with_capacity(crops.len());
                             for reg in crops {
                                 let crop = frame.image.crop(reg.cols.clone(), reg.rows.clone(), UNIT)?;
-                                let picture = self.mind.encode_full(&crop)?;
+                                let picture = self.mind.encode_crop(&frame.image, &crop, reg.cols.clone(), reg.rows.clone())?;
                                 after.sync_region(&frame.image, reg.cols.clone(), reg.rows.clone());
                                 out.push(ReadyItem { region: Some((false, reg.rect)), squares: reg.squares(), picture });
                             }

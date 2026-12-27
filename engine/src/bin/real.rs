@@ -132,7 +132,18 @@ fn main() -> Result<()> {
             )
         }
         "around" => around(&model, Path::new(&or("vision", &get("model")?)), Path::new(&get("frames")?), &or("rings", "0,1,2,4"), &or("device", "cpu"), &or("dtype", "f32")),
-        "export" => export(&model, Path::new(&get("cases")?), Path::new(&get("out")?), or("values", "0").parse()?, &or("device", "cpu"), &or("dtype", "f32")),
+        "export" => export(
+            &model,
+            Path::new(&get("cases")?),
+            Path::new(&get("out")?),
+            or("values", "0").parse()?,
+            &or("device", "cpu"),
+            &or("dtype", "f32"),
+            &or("mode", "squares"),
+            or("max-width", "0").parse()?,
+            &or("think", "auto"),
+            &or("prompt-variant", "stock"),
+        ),
         "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
         "speed" => {
             let dev = or("device", "cpu");
@@ -1154,6 +1165,13 @@ fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image
                 }
                 out.push(Own::Image(session.encode(&l.vision.prepare_only(&screens[*screen], squares)?)?));
             }
+            Item::Crop { screen, cols, rows } => {
+                if !ids.is_empty() {
+                    out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
+                }
+                let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT)?;
+                out.push(Own::Image(session.encode(&l.vision.prepare(&crop)?)?));
+            }
         }
     }
     if !ids.is_empty() {
@@ -1296,26 +1314,97 @@ fn parted(l: &Loaded, cases: &Path, gold: &Path, moments: &str) -> Result<()> {
 /// everything after it along by its length. Nothing here needs the model. With `--values N` the model is loaded too,
 /// and for the first N cases the engine's own picture values and next-token scores at each moment are written beside
 /// the file, as the answer key for other code that reads the same pieces.
-fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, dtype: &str) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn export(
+    model: &Path,
+    cases: &Path,
+    out: &Path,
+    values: usize,
+    device: &str,
+    dtype: &str,
+    mode: &str,
+    max_width: usize,
+    think_str: &str,
+    prompt_variant: &str,
+) -> Result<()> {
     use serde_json::json;
     let config = Config::load(model)?;
     let tok = Arc::new(load_tokenizer(model)?);
     let loaded = if values > 0 { Some(load(model, device, dtype)?) } else { None };
-    let (system, image_token) = (prompt::tokens(&tok), config.image_token_id);
-    let (mut all, mut key, mut moments) = (vec![], HashMap::new(), 0);
-    for (n, (case, screens)) in behave::load(cases)?.into_iter().enumerate() {
+    let image_token = config.image_token_id;
+    let close_id = tok.control("</think>")?;
+    let end_id = tok.control("<|im_end|>")?;
+    let (_, think_mode) = parse_think_mode(think_str)?;
+    let (_, pv_opts) = parse_prompt_variant(prompt_variant)?;
+    let effort = if think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+    let is_regions = match mode {
+        "squares" => false,
+        "regions" => true,
+        other => bail!("unknown export --mode {other:?} (use squares or regions)"),
+    };
+    let system = if is_regions {
+        prompt::tokens_with_options(&tok, PromptMode::RegionsLocal, effort, pv_opts)
+    } else {
+        prompt::tokens_with_options(&tok, PromptMode::Squares, effort, pv_opts)
+    };
+    let set = Settings { think_mode, ..Settings::default() };
+
+    let (mut all, mut key, mut moments) = (vec![], HashMap::new(), 0usize);
+    for (n, raw) in behave::load_suite(cases)?.into_iter().enumerate() {
+        let scaled = behave::scale_case(&raw, max_width)?;
+        let (case, screens) = (&scaled.case, &scaled.screens);
         let (width, height) = (screens[0].width, screens[0].height);
         let (rows, cols) = (height / engine::patches::UNIT, width / engine::patches::UNIT);
-        let mut one = json!({ "name": case.name, "task": case.task, "width": width, "height": height, "screens": case.steps.iter().map(|s| s.screen.clone()).collect::<Vec<_>>() });
-        let ways = [("whole", played(&tok, &system, &case, &screens, Shown::Whole)?), ("squares", played(&tok, &system, &case, &screens, Shown::Squares)?)];
-        // Whether the place to click is in the squares the engine gave last, where those were not a whole screen.
-        let inside: Vec<Option<bool>> = ways[1].1.answers.iter().zip(&case.steps).map(|(answer, step)| {
+        // Match `behave::run_inner`'s screen indexing: step screens first, then `pre_frames` groups in order.
+        let mut screen_names: Vec<String> = case.steps.iter().map(|s| s.screen.clone()).collect();
+        let mut all_screens: Vec<Arc<Image>> = screens.clone();
+        for (step, group) in case.steps.iter().zip(&scaled.pre_frames) {
+            screen_names.extend(step.pre_frames.iter().cloned());
+            all_screens.extend(group.iter().cloned());
+        }
+        let mut one = json!({
+            "name": case.name,
+            "axis": case.axis,
+            "tags": case.tags,
+            "task": case.task,
+            "width": width,
+            "height": height,
+            "max_width": max_width,
+            "screens": screen_names,
+        });
+        let ways: Vec<(&str, behave::Outcome)> = if is_regions {
+            let instant_close: engine::standin::Script = Box::new(|ctx: &str| {
+                if ctx.ends_with("<|im_start|>assistant\n<think></think>") {
+                    "<|im_end|>".into()
+                } else {
+                    "</think><|im_end|>".into()
+                }
+            });
+            let mind = Scripted::new(tok.clone(), instant_close, Speeds::TARGET, Box::new(|_| {}))?;
+            let o = behave::run_loaded(mind, tok.clone(), &system, set.clone(), &scaled, Shown::Regions)?;
+            ensure!(o.stopped.is_none(), "{} (regions) stopped early: {}", case.name, o.stopped.clone().unwrap_or_default());
+            vec![("regions", o)]
+        } else {
+            vec![
+                ("whole", played(&tok, &system, case, screens, Shown::Whole)?),
+                ("squares", played(&tok, &system, case, screens, Shown::Squares)?),
+            ]
+        };
+        // Whether the place to click is in the squares/crops the engine gave last, where those were not a whole screen.
+        let inside_src = if is_regions { &ways[0].1 } else { &ways[1].1 };
+        let inside: Vec<Option<bool>> = inside_src.answers.iter().zip(&case.steps).map(|(answer, step)| {
             let newest = answer.before.iter().rev().find_map(|i| match i {
-                Item::Picture { squares, .. } => Some(squares),
+                Item::Picture { squares, .. } => Some((squares.clone(), squares.len() < rows * cols)),
+                Item::Crop { cols: c, rows: r, .. } => {
+                    let sq: Vec<usize> = r.clone().flat_map(|ry| c.clone().map(move |cx| ry * cols + cx)).collect();
+                    Some((sq, true))
+                }
                 _ => None,
             });
             match (&step.expect, newest) {
-                (behave::Expect::Click([x0, y0, x1, y1]), Some(squares)) if squares.len() < rows * cols => Some(squares.contains(&((y0 + y1) / 2 / engine::patches::UNIT * cols + (x0 + x1) / 2 / engine::patches::UNIT))),
+                (behave::Expect::Click([x0, y0, x1, y1]), Some((squares, true))) => {
+                    Some(squares.contains(&((y0 + y1) / 2 / engine::patches::UNIT * cols + (x0 + x1) / 2 / engine::patches::UNIT)))
+                }
                 _ => None,
             }
         }).collect();
@@ -1323,12 +1412,17 @@ fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, d
             let mut list = vec![];
             for (k, (answer, step)) in o.answers.iter().zip(&case.steps).enumerate() {
                 let (before, laid) = (&answer.before, behave::lay(&answer.before, image_token, rows, cols));
+                let already_closed = before.last() == Some(&Item::Token(close_id));
                 // An earlier turn that is still there: what the model had then is how this begins.
-                let thoughts: Vec<(usize, usize)> = (0..k).filter(|&j| before.starts_with(&o.answers[j].before)).map(|j| (o.answers[j].before.len(), j)).collect();
+                let thoughts: Vec<(usize, usize)> = if is_regions {
+                    vec![]
+                } else {
+                    (0..k).filter(|&j| before.starts_with(&o.answers[j].before)).map(|j| (o.answers[j].before.len(), j)).collect()
+                };
                 let (mut pieces, mut text) = (vec![], (vec![], 0));
                 for (i, item) in before.iter().enumerate() {
                     let thought = thoughts.iter().find(|t| t.0 == i);
-                    if (thought.is_some() || matches!(item, Item::Picture { .. })) && !text.0.is_empty() {
+                    if (thought.is_some() || matches!(item, Item::Picture { .. } | Item::Crop { .. })) && !text.0.is_empty() {
                         pieces.push(json!({ "t": std::mem::take(&mut text.0), "at": text.1 }));
                     }
                     if let Some((_, j)) = thought {
@@ -1345,16 +1439,34 @@ fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, d
                             let some = if squares.len() == rows * cols { json!(null) } else { json!(squares) };
                             pieces.push(json!({ "p": screen, "s": some, "at": laid.starts[i] }));
                         }
+                        Item::Crop { screen, cols: c, rows: r } => {
+                            let u = engine::patches::UNIT;
+                            pieces.push(json!({
+                                "p": screen,
+                                "rect": [c.start * u, r.start * u, c.end * u, r.end * u],
+                                "at": laid.starts[i],
+                            }));
+                        }
                     }
                 }
-                pieces.push(json!({ "t": text.0, "at": text.1 }));
-                list.push(json!({ "step": k, "expect": step.expect, "kind": step.expect.kind(), "inside": inside[k], "right": step.expect.tokens(&tok, width, height), "pieces": pieces, "next": laid.next }));
+                if !text.0.is_empty() {
+                    pieces.push(json!({ "t": text.0, "at": text.1 }));
+                }
+                let right_tokens = step.expect.tokens_in(&tok, width, height, &answer.regions, is_regions);
+                list.push(json!({
+                    "step": k,
+                    "expect": step.expect,
+                    "kind": step.expect.kind(),
+                    "inside": inside[k],
+                    "already_closed": already_closed,
+                    "right": right_tokens,
+                    "pieces": pieces,
+                    "next": laid.next,
+                }));
                 moments += 1;
                 if let Some(l) = loaded.as_ref().filter(|_| n < values) {
-                    // The engine itself, through its session: pictures encoded as the loop encodes them, and every
-                    // run of text and every picture read by itself, as a stream arrives.
                     let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), image_token, 0)?;
-                    let (own, mut pictures) = (pieces_of(l, &session, before, &screens)?, 0);
+                    let (own, mut pictures) = (pieces_of(l, &session, before, &all_screens)?, 0);
                     for piece in &own {
                         if let Own::Image(picture) = piece {
                             key.insert(format!("{}.{way}.{k}.picture.{pictures}", case.name), picture.tokens.to_dtype(DType::F32)?.to_device(&Device::Cpu)?);
@@ -1363,7 +1475,6 @@ fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, d
                         session.add(&[piece.piece()])?;
                     }
                     key.insert(format!("{}.{way}.{k}.scores", case.name), session.logits()?.to_device(&Device::Cpu)?);
-                    // The same in one reading, which is how the official code is given it.
                     let mut session = Session::new(l.model.clone(), Some(l.vision.clone()), image_token, 0)?;
                     session.add(&own.iter().map(Own::piece).collect::<Vec<_>>())?;
                     key.insert(format!("{}.{way}.{k}.once", case.name), session.logits()?.to_device(&Device::Cpu)?);
@@ -1373,9 +1484,20 @@ fn export(model: &Path, cases: &Path, out: &Path, values: usize, device: &str, d
         }
         all.push(one);
     }
-    let marks = json!({ "image": image_token, "close": tok.control("</think>")?, "end": tok.control("<|im_end|>")?, "unit": engine::patches::UNIT, "longest": behave::LONGEST, "max_thought": Settings::default().max_thought });
+    let marks = json!({
+        "image": image_token,
+        "close": close_id,
+        "end": end_id,
+        "unit": engine::patches::UNIT,
+        "longest": behave::LONGEST,
+        "max_thought": Settings::default().max_thought,
+        "mode": mode,
+        "max_width": max_width,
+        "think": think_str,
+        "prompt_variant": prompt_variant,
+    });
     std::fs::write(out, serde_json::to_string(&json!({ "marks": marks, "cases": all }))?)?;
-    println!("{} cases, {} moments each way -> {}", all.len(), moments / 2, out.display());
+    println!("{} cases, {} moments ({mode}) -> {}", all.len(), if is_regions { moments } else { moments / 2 }, out.display());
     if !key.is_empty() {
         let beside = out.with_extension("values.safetensors");
         candle_core::safetensors::save(&key, &beside)?;

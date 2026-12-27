@@ -434,6 +434,10 @@ fn a_laid_out_record_reads_as_the_session_read_it() {
             .map(|item| match item {
                 Item::Token(t) => model.embed(&[fold(*t)]).unwrap(),
                 Item::Picture { screen, squares } => vision.encode(&vision.prepare_only(&screens[*screen], squares).unwrap()).unwrap(),
+                Item::Crop { screen, cols, rows } => {
+                    let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT).unwrap();
+                    vision.encode(&vision.prepare(&crop).unwrap()).unwrap()
+                }
             })
             .collect();
         let x = candle_core::Tensor::cat(&parts, 0).unwrap();

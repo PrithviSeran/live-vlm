@@ -51,7 +51,9 @@ import argparse
 import contextlib
 import functools
 import json
+import math
 import random
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -60,9 +62,52 @@ import numpy as np
 import torch
 from make_real import DTYPES, settle_ties
 from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import nn
 from transformers import DynamicCache, Qwen4MoeForConditionalGeneration, cache_utils, vision_utils
+
+
+def _downscale_max_width_u8(arr: np.ndarray, max_width: int, unit: int) -> np.ndarray:
+    """Bit-exact NumPy match to Rust `Image::downscale_max_width` (separable box filter + zero-pad to `unit`)."""
+    h, w, _ = arr.shape
+    if max_width == 0 or w <= max_width:
+        cap_w, cap_h = w, h
+    else:
+        cap_w = max_width
+        cap_h = max(1, int(math.floor(h * max_width / w + 0.5)))
+    pic_w = ((cap_w + unit - 1) // unit) * unit
+    pic_h = ((cap_h + unit - 1) // unit) * unit
+    if (cap_w, cap_h) == (w, h) and (pic_w, pic_h) == (w, h):
+        return arr
+    if (cap_w, cap_h) == (w, h):
+        out = np.zeros((pic_h, pic_w, 3), dtype=np.uint8)
+        out[:h, :w] = arr
+        return out
+
+    def build_matrix(src: int, dst: int) -> np.ndarray:
+        scale = src / dst
+        mat = np.zeros((dst, src), dtype=np.float32)
+        for d in range(dst):
+            lo, hi = d * scale, (d + 1) * scale
+            start = int(math.floor(lo))
+            end = min(int(math.ceil(hi)), src)
+            ws = [max(0.0, min(hi, s + 1.0) - max(lo, float(s))) for s in range(start, end)]
+            inv = np.float32(1.0 / max(sum(ws), 1e-12))
+            for k, val in enumerate(ws):
+                mat[d, start + k] = np.float32(val) * inv
+        return mat
+
+    wx = build_matrix(w, cap_w)  # (cap_w, w)
+    wy = build_matrix(h, cap_h)  # (cap_h, h)
+    # Horizontal pass (h, cap_w, 3) in float32, then vertical pass (cap_h, cap_w, 3) in float32.
+    horiz = np.einsum("dw,hwc->hdc", wx, arr.astype(np.float32), optimize=True)
+    vert = np.einsum("dh,hwc->dwc", wy, horiz, optimize=True)
+    # Match Rust `f32::round()` (half away from zero) + clamp to 0..255.
+    rounded = np.floor(np.clip(vert, 0.0, 255.0) + np.float32(0.5)).astype(np.uint8)
+    out = np.zeros((pic_h, pic_w, 3), dtype=np.uint8)
+    out[:cap_h, :cap_w] = rounded
+    return out
 
 # ---------------------------------------------------------------- the low-rank strips
 
@@ -190,6 +235,7 @@ class Reader:
         """Which of the engine's files to read, and where its screens are."""
         samples = json.loads(Path(samples).read_text())
         self.marks, self.cases, self.screens = samples["marks"], samples["cases"], Path(screens)
+        self.rgb.cache_clear()
         self.patches.cache_clear()
         self.whole.cache_clear()
         if self.max_thought:
@@ -237,16 +283,27 @@ class Reader:
     def fold(self, ids):
         return [t if t < self.vocab else 2 + t % (self.vocab - 100) for t in ids]
 
+    @functools.lru_cache(maxsize=64)
+    def rgb(self, name):
+        """Loads screen `name` as uint8 RGB, applying the suite's `max_width` box downscale + UNIT padding."""
+        arr = np.asarray(Image.open(self.screens / name).convert("RGB"), dtype=np.uint8)
+        mw = int(self.marks.get("max_width") or 0)
+        unit = int(self.marks.get("unit") or 32)
+        return _downscale_max_width_u8(arr, mw, unit)
+
+    def _pack_patches(self, arr_u8):
+        v = self.model.config.vision_config
+        p, m, frames = v.patch_size, v.spatial_merge_size, v.temporal_patch_size
+        a = (arr_u8.astype(np.float32) / 255.0 - 0.5) / 0.5
+        rows, cols = a.shape[0] // p, a.shape[1] // p
+        a = a.reshape(rows // m, m, p, cols // m, m, p, 3).transpose(0, 3, 1, 4, 6, 2, 5).reshape(-1, 3, 1, p, p)
+        return torch.from_numpy(np.ascontiguousarray(a.repeat(frames, axis=2).reshape(a.shape[0], -1))), rows, cols
+
     @functools.lru_cache(maxsize=16)
     def patches(self, name):
         """A screen cut into patches as the engine cuts it: in blocks of four, each a colour at a time, the picture
         standing in both of the encoder's two frames."""
-        v = self.model.config.vision_config
-        p, m, frames = v.patch_size, v.spatial_merge_size, v.temporal_patch_size
-        a = (np.asarray(Image.open(self.screens / name).convert("RGB"), dtype=np.float32) / 255.0 - 0.5) / 0.5
-        rows, cols = a.shape[0] // p, a.shape[1] // p
-        a = a.reshape(rows // m, m, p, cols // m, m, p, 3).transpose(0, 3, 1, 4, 6, 2, 5).reshape(-1, 3, 1, p, p)
-        return torch.from_numpy(np.ascontiguousarray(a.repeat(frames, axis=2).reshape(a.shape[0], -1))), rows, cols
+        return self._pack_patches(self.rgb(name))
 
     @functools.lru_cache(maxsize=128)
     @torch.no_grad()
@@ -254,6 +311,17 @@ class Reader:
         """The encoder's values for every square of a screen, the encoder given the whole screen."""
         visual = self.model.model.visual
         pixels, rows, cols = self.patches(name)
+        return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
+
+    @torch.no_grad()
+    def see_crop(self, name, rect):
+        """Encodes a rectangular crop `[x0, y0, x1, y1]` (pixels on the scaled screen) as a standalone ViT image."""
+        if rect is None:
+            return self.whole(name)
+        x0, y0, x1, y1 = rect
+        crop_u8 = self.rgb(name)[y0:y1, x0:x1]
+        pixels, rows, cols = self._pack_patches(crop_u8)
+        visual = self.model.model.visual
         return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
 
     @torch.no_grad()
@@ -303,6 +371,15 @@ class Reader:
             assert piece["at"] + moved == at, f"{case['name']} moment {moment['step']}: a piece starts at {piece['at'] + moved}, after pieces that end at {at}"
             if "t" in piece:
                 text(piece["t"])
+            elif "rect" in piece:
+                x0, y0, x1, y1 = piece["rect"]
+                unit = self.marks["unit"]
+                c_sq, r_sq = (x1 - x0) // unit, (y1 - y0) // unit
+                last = len(ids)
+                ids.extend([self.marks["image"]] * (r_sq * c_sq))
+                places.extend([at, at + r, at + c] for r in range(r_sq) for c in range(c_sq))
+                values.append(self.see_crop(case["screens"][piece["p"]], piece["rect"]).to(embed.weight.dtype))
+                at += max(r_sq, c_sq)
             else:
                 # The engine gives part of a picture as a picture is read, row by row.
                 some = piece["s"]
@@ -412,7 +489,8 @@ def check(r, a):
     key = load_file(a.values)
     worst_picture, worst_scores, same, itself, moments = 0.0, 0.0, 0, 0, 0
     for case in r.cases:
-        for way in ("whole", "squares"):
+        ways = ("regions",) if "regions" in case else ("whole", "squares")
+        for way in ways:
             for moment in case[way]:
                 name = f"{case['name']}.{way}.{moment['step']}"
                 if f"{name}.scores" not in key:
@@ -420,7 +498,10 @@ def check(r, a):
                 pictures = [p for p in moment["pieces"] if "p" in p]
                 for n, piece in enumerate(pictures):
                     want = key[f"{name}.picture.{n}"]
-                    got = r.see(case["screens"][piece["p"]], piece["s"]).float().cpu()
+                    if "rect" in piece:
+                        got = r.see_crop(case["screens"][piece["p"]], piece["rect"]).float().cpu()
+                    else:
+                        got = r.see(case["screens"][piece["p"]], piece["s"]).float().cpu()
                     worst_picture = max(worst_picture, ((got - want).norm() / want.norm()).item())
                 laid = r.lay(case, moment, [[]] * moment["step"])
                 with torch.no_grad():
@@ -876,6 +957,227 @@ def train(r, a):
         raise SystemExit(f"STOP: a lesson took {seconds[-1]:.1f} s, and {a.most_seconds:.0f} s is the most that fits the budget")
 
 
+def sft_target(r, moment):
+    """Ground-truth supervised assistant target tokens for a `regions` moment (includes `</think>` if open)."""
+    right = list(moment["right"])
+    if moment.get("already_closed"):
+        return right
+    return [r.marks["close"]] + right
+
+
+def sft_piece_tokens(piece, unit, total_squares):
+    if "t" in piece:
+        return len(piece["t"])
+    if "rect" in piece:
+        x0, y0, x1, y1 = piece["rect"]
+        return ((x1 - x0) // unit) * ((y1 - y0) // unit)
+    return len(piece["s"]) if piece["s"] is not None else total_squares
+
+
+def sft_learned_from(moment, target, unit, total_squares):
+    pieces = moment["pieces"]
+    newest = max(i for i, p in enumerate(pieces) if "p" in p)
+    return sum(sft_piece_tokens(p, unit, total_squares) for p in pieces[newest:]) + len(target)
+
+
+def sft_loss_of(r, case, moment, target, learn=True):
+    """Direct SFT cross-entropy loss on assistant target tokens only; prefix before newest image is no_grad cached."""
+    laid = r.lay(case, moment, [[]] * moment["step"], more=target)
+    cache = DynamicCache(config=r.model.config)
+    with torch.no_grad():
+        if laid.last > 0:
+            r.read(laid, cache, 0, laid.last)
+    with torch.set_grad_enabled(learn):
+        scores = r.read(laid, cache, laid.last)
+        s_logits = scores[-len(target) - 1 : -1].float()
+        want = torch.tensor(r.fold(target), device=r.device)
+        return nn.functional.cross_entropy(s_logits, want)
+
+
+def sft(r, a):
+    """Direct ground-truth multi-turn SFT across every exported `regions` moment (silence, crop grounding, actions, QA)."""
+    if Path(a.out).exists():
+        print(f"{a.out} is there already: not trained again", flush=True)
+        return
+    assert a.accum >= 1, f"--accum must be >= 1, got {a.accum}"
+    assert a.warm >= 1, f"--warm must be >= 1, got {a.warm}"
+    r.use(a.samples, a.screens)
+    if a.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    torch.manual_seed(a.seed)
+    unit = r.marks["unit"]
+    all_lessons = []
+    for case in r.cases:
+        way = "regions" if "regions" in case else "squares"
+        for moment in case[way]:
+            target = sft_target(r, moment)
+            if not target:
+                continue
+            all_lessons.append((case, moment, target))
+    lesson_len = lambda x: sft_learned_from(x[1], x[2], unit, (x[0]["width"] // unit) * (x[0]["height"] // unit))
+    fit = [x for x in all_lessons if lesson_len(x) <= a.most_tokens]
+    print(f"sft: {len(all_lessons)} total moments; {len(all_lessons) - len(fit)} skipped as > {a.most_tokens} tokens", flush=True)
+    rng = random.Random(a.seed)
+    rng.shuffle(fit)
+    if a.largest_first:
+        fit.sort(key=lambda x: -lesson_len(x))
+    base = fit[: a.limit]
+    if a.least is not None and len(base) < a.least:
+        raise SystemExit(f"STOP: {len(base)} distinct moments, and {a.least:.0f} were needed")
+    todo = []
+    for p_idx in range(a.passes):
+        extra = list(base)
+        if p_idx > 0 and not a.largest_first:
+            rng.shuffle(extra)
+        todo.extend(extra)
+    stops = [int(n) for n in a.at.split(",")] if a.at else []
+    # Auto-save at end of every intermediate epoch when passes > 1.
+    epoch_stops = {len(base) * p_idx for p_idx in range(1, a.passes)}
+    values = list(r.values().values())
+    for s in r.strips.values():
+        s.start()
+        s.on = True
+    for v in values:
+        v.requires_grad_(True)
+    quiet_count = sum(1 for _, m, _ in base if m.get("kind") == "keep quiet")
+    print(
+        f"sft: {len(todo)} steps ({len(base)} x {a.passes}, quiet={quiet_count}/{len(base)}), "
+        f"{sum(v.numel() for v in values) / 1e6:.1f}M params, lr={a.rate}, accum={a.accum}, quiet_weight={a.quiet_weight}",
+        flush=True,
+    )
+    optimiser = torch.optim.AdamW(values, lr=a.rate, weight_decay=0.0)
+    start, recent, recent_q, recent_a, log, lost, micro = time.time(), [], [], [], [], 0, 0
+    numbered = lambda n: Path(a.out).with_suffix(f".at-{n}.safetensors")
+    try:
+        for n, (case, moment, target) in enumerate(todo, 1):
+            began = time.time()
+            cost_val = None
+            is_quiet = moment.get("kind") == "keep quiet"
+            scale_w = a.quiet_weight if is_quiet else 1.0
+            try:
+                cost = sft_loss_of(r, case, moment, target, learn=True)
+                if not torch.isfinite(cost):
+                    write_json(Path(a.out).with_suffix(".log.json"), log)
+                    raise SystemExit(f"STOP: non-finite loss at step {n} ({case['name']}[{moment['step']}])")
+                cost_val = cost.item()
+                (cost * scale_w).backward()
+                cost = None
+            except torch.OutOfMemoryError:
+                cost = None
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+                if a.device == "cuda":
+                    torch.cuda.empty_cache()
+                lost += 1
+                print(f"sft step {n} ({case['name']}[{moment['step']}]) OOM: {lost} skipped", flush=True)
+                if lost > a.most_lost:
+                    raise SystemExit(f"STOP: {lost} OOM steps exceeded --most-lost {a.most_lost}")
+            if cost_val is not None:
+                micro += 1
+                recent.append(cost_val)
+                (recent_q if is_quiet else recent_a).append(cost_val)
+                log.append({
+                    "step": n, "case": case["name"], "moment": moment["step"], "kind": moment.get("kind"),
+                    "loss": cost_val, "target_tokens": len(target), "seconds": time.time() - began,
+                })
+            if micro > 0 and (micro >= a.accum or n == len(todo) or n in stops or n in epoch_stops):
+                if micro > 1:
+                    for v in values:
+                        if v.grad is not None:
+                            v.grad.div_(micro)
+                lr = a.rate * min(1.0, n / a.warm) * max(0.05, 1.0 - (n - 1) / max(1, len(todo)))
+                for group in optimiser.param_groups:
+                    group["lr"] = lr
+                torch.nn.utils.clip_grad_norm_(values, 1.0)
+                optimiser.step()
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+            if recent and (n % a.every == 0 or n == len(todo)):
+                mem = f", {torch.cuda.max_memory_allocated() / 2**30:.0f} GB peak" if a.device == "cuda" else ""
+                q_str = f"{sum(recent_q)/len(recent_q):.3f}" if recent_q else "-"
+                a_str = f"{sum(recent_a)/len(recent_a):.3f}" if recent_a else "-"
+                print(
+                    f"sft {n}/{len(todo)}: loss {sum(recent)/len(recent):.3f} (quiet={q_str}, active={a_str}), "
+                    f"{(time.time() - start)/n:.2f}s/step{mem}",
+                    flush=True,
+                )
+                recent, recent_q, recent_a = [], [], []
+            if n % 100 == 0 or n in stops or n in epoch_stops:
+                r.save_strips(Path(a.out).with_suffix(".part.safetensors"))
+                write_json(Path(a.out).with_suffix(".log.json"), log)
+            if n in stops or n in epoch_stops:
+                r.save_strips(numbered(n))
+                print(f"saved intermediate adapter -> {numbered(n)}", flush=True)
+    finally:
+        optimiser.zero_grad(set_to_none=True)
+        for v in values:
+            v.requires_grad_(False)
+            v.grad = None
+    r.save_strips(a.out)
+    write_json(Path(a.out).with_suffix(".log.json"), log)
+    print(f"sft done: {len(log)} steps in {time.time() - start:.0f}s ({lost} OOM) -> {a.out}", flush=True)
+
+
+def _strip_to_weight_key(where: str) -> str:
+    """Maps a `tune.py` strip prefix (e.g. `layers.0.shared_expert.gate_proj`) to its safetensors weight key."""
+    if ".shared_expert." in where:
+        where = where.replace(".shared_expert.", ".mlp.shared_expert.")
+    return f"model.language_model.{where}.weight"
+
+
+def merge_checkpoint(a):
+    """Folds a trained FP32 LoRA adapter permanently into a copy of the base safetensors checkpoint (shard-by-shard)."""
+    src = Path(a.model)
+    dst = Path(a.out_model)
+    adapter = load_file(a.adapter)
+    prefixes = sorted({k.rsplit(".", 1)[0] for k in adapter})
+    deltas_by_key = {}
+    for pref in prefixes:
+        wkey = _strip_to_weight_key(pref)
+        deltas_by_key[wkey] = (adapter[f"{pref}.into"], adapter[f"{pref}.out"])
+    dst.mkdir(parents=True, exist_ok=True)
+    # Copy all non-weight files (config, tokenizer, index, python modules, etc.)
+    for item in src.iterdir():
+        if item.name.endswith(".safetensors") or item.name.startswith("."):
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(item, target)
+        else:
+            shutil.copy2(item, target)
+    shards = sorted(src.glob("model*.safetensors")) or sorted(src.glob("*.safetensors"))
+    assert shards, f"no .safetensors shards found in {src}"
+    dev = a.device if a.device != "cpu" else "cpu"
+    matched, err_sq, dw_sq, t0 = 0, 0.0, 0.0, time.time()
+    for i, shard in enumerate(shards, 1):
+        out_tensors = {}
+        shard_merged = 0
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            metadata = f.metadata()
+            for k in f.keys():
+                t = f.get_tensor(k)
+                if k in deltas_by_key:
+                    into, out = deltas_by_key[k]
+                    orig_dtype = t.dtype
+                    delta = out.to(dev, torch.float32) @ into.to(dev, torch.float32)
+                    merged = (t.to(dev, torch.float32) + delta).to(orig_dtype)
+                    err = (merged.float() - (t.to(dev, torch.float32) + delta)).double()
+                    err_sq += (err * err).sum().item()
+                    dw_sq += (delta.double() ** 2).sum().item()
+                    out_tensors[k] = merged.cpu().contiguous()
+                    matched += 1
+                    shard_merged += 1
+                else:
+                    out_tensors[k] = t
+        save_file(out_tensors, dst / shard.name, metadata=metadata)
+        print(f"merge shard {i}/{len(shards)} ({shard.name}): folded {shard_merged} strips ({time.time() - t0:.1f}s)", flush=True)
+    assert matched == len(deltas_by_key), f"matched {matched}/{len(deltas_by_key)} adapter strips in {src}"
+    rel = (err_sq / dw_sq) ** 0.5 if dw_sq > 0 else 0.0
+    print(f"merged {matched} strips -> {dst} in {time.time() - t0:.1f}s (relative dtype rounding err {100 * rel:.2f}%)", flush=True)
+
+
 # ---------------------------------------------------------------- probe
 
 
@@ -1039,7 +1341,7 @@ def probe(r, a):
 # ---------------------------------------------------------------- main
 
 
-WHAT = ["check", "score", "train", "right", "judge", "loss", "gate", "probe"]
+WHAT = ["check", "score", "train", "sft", "merge-checkpoint", "right", "judge", "loss", "gate", "probe"]
 
 
 def main():
@@ -1058,6 +1360,8 @@ def main():
     p.add_argument("--only", help="score, loss, gate, probe: only cases with this in their name")
     p.add_argument("--every", type=int, default=20, help="how often to say how far it has got")
     p.add_argument("--out")
+    p.add_argument("--out-model", help="merge-checkpoint: output directory for permanently merged safetensors checkpoint")
+    p.add_argument("--quiet-weight", type=float, default=1.0, help="sft: loss weight multiplier for keep-quiet turns")
     p.add_argument("--values", help="check: the engine's values, written beside the samples")
     p.add_argument("--way", choices=["whole", "squares"], help="score, loss, probe: what the model is shown")
     p.add_argument("--placed", action="store_true", help="score, loss: part of a picture has the values the encoder gives it in the whole picture")
@@ -1112,11 +1416,11 @@ def main():
             print("left out", flush=True)
             continue
         try:
-            if one.what in ("right", "judge", "gate"):
-                {"right": right, "judge": judge, "gate": gate}[one.what](one)
+            if one.what in ("right", "judge", "gate", "merge-checkpoint"):
+                {"right": right, "judge": judge, "gate": gate, "merge-checkpoint": merge_checkpoint}[one.what](one)
             else:
                 reader = reader or Reader(a)
-                {"check": check, "score": score, "train": train, "loss": loss, "probe": probe}[one.what](reader, one)
+                {"check": check, "score": score, "train": train, "sft": sft, "loss": loss, "probe": probe}[one.what](reader, one)
         except SystemExit as stop:
             if not one.spares:
                 raise
