@@ -60,7 +60,7 @@ DTYPE="${DTYPE:-bf16}"
 RANK="${RANK:-16}"
 PASSES="${PASSES:-2}"
 ACCUM="${ACCUM:-8}"
-LR="${LR:-1e-4}"
+LR="${LR:-7e-5}"
 WARM="${WARM:-40}"
 QUIET_WEIGHT="${QUIET_WEIGHT:-1.0}"
 MOST_TOKENS="${MOST_TOKENS:-2400}"
@@ -178,7 +178,33 @@ EOF
   --jobs "$JOBS_JSON"
 
 echo ""
-echo "[4/5] Running full frozen promotion gates with in-memory folded BF16 LoRA (--adapter)..."
+echo "[4/5] Running full frozen promotion gates (eval-v2 + eval-v2-heard active voice + legacy) with --adapter..."
+# Build a zero-copy symlinked `eval-v2-heard` view converting active `task` prompts into `steps[0].heard`
+# so any `Heard: -> Quiet` over-silencing regression is caught immediately on the same single model load!
+HEARD_EVAL_DIR="$OUT_DIR/eval-v2-heard"
+"$PYTHON" - "$EVAL_DIR" "$HEARD_EVAL_DIR" <<'PY'
+import json, os, sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+dst.mkdir(parents=True, exist_ok=True)
+for f in src.iterdir():
+    if f.name == "cases.json":
+        continue
+    link = dst / f.name
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink(f, link)
+cases = json.loads((src / "cases.json").read_text())
+conv = 0
+for c in cases:
+    if c.get("task") and c.get("steps") and not c["steps"][0].get("heard") and c["steps"][0].get("expect") != "quiet":
+        c["steps"][0]["heard"] = c["task"]
+        c["task"] = ""
+        conv += 1
+(dst / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
+print(f"Prepared eval-v2-heard ({len(cases)} cases, {conv} active tasks converted to steps[0].heard) -> {dst}")
+PY
+
 # Fold adapter in-memory at load time via `Weights::with_adapter` (0 ms runtime overhead, 0 GB extra disk!).
 REAL_ARGS=(
   regions
@@ -187,6 +213,8 @@ REAL_ARGS=(
   --device "$DEVICE"
   --dtype "$DTYPE"
   --cases "$EVAL_DIR"
+  --pages "$HEARD_EVAL_DIR"
+  --pages-limit 999
   --arms local:1280:adaptive:0
   --prompt-variants macos
   --max-thought 512
@@ -255,12 +283,17 @@ fi
 echo ""
 echo "=== Generating Phase E4 Diagnostic Scorecards & E3->E4 Diffs ==="
 E4_TRACES=$(ls -d "$OUT_DIR"/gate/traces-cases-*.macos 2>/dev/null | head -n 1 || true)
+E4_HEARD=$(ls -d "$OUT_DIR"/gate/traces-pages-*.macos 2>/dev/null | head -n 1 || true)
 E4_LEGACY=$(ls -d "$OUT_DIR"/gate/traces-legacy-*.macos 2>/dev/null | head -n 1 || true)
 
 if [[ -n "$E4_TRACES" ]]; then
   "$PYTHON" "$ROOT/engine/reference/eval_report.py" "$E4_TRACES" \
     --render-failures "$OUT_DIR/gate/failures-e4" --assets "$EVAL_DIR" \
     | tee "$OUT_DIR/report-e4-eval-v2.txt"
+fi
+if [[ -n "$E4_HEARD" ]]; then
+  "$PYTHON" "$ROOT/engine/reference/eval_report.py" "$E4_HEARD" \
+    | tee "$OUT_DIR/report-e4-eval-v2-heard.txt"
 fi
 if [[ -d "$OUT_DIR/gate/traces-play-e4" ]]; then
   "$PYTHON" "$ROOT/engine/reference/eval_report.py" "$OUT_DIR/gate/traces-play-e4" \

@@ -1320,6 +1320,253 @@ def build_slice4_qa_safety_replay(rng: random.Random) -> list[dict[str, Any]]:
     return cases
 
 
+# ---------------------------------------------------------------- SLICE 5: Live Voice Conversation & Natural Spoken Commands
+
+def build_slice5_live_voice(
+    rng: random.Random,
+    real_mac_screens: list[Path],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build live-voice `Heard:` cases so active spoken turns dominate over ambient `Quiet`.
+
+    Returns:
+      - `synth_cases`: cases rendered via Headless Chrome (multi-turn voice follow-ups + spoken macOS commands)
+      - `direct_cases`: cases that reuse real macOS screenshots directly (greetings, mic checks, troubleshooting)
+    """
+    synth_cases: list[dict[str, Any]] = []
+    direct_cases: list[dict[str, Any]] = []
+
+    # 5A. 24 Live Voice Greetings, Mic Checks & Conversational Turns via `Heard:` on REAL macOS desktops
+    # (Reuses real macOS PNGs from `real-gui-slice` when available, breaking the E4 `real_mac + Heard -> Quiet` shortcut!)
+    voice_convos = [
+        ("Hello?", "Hey! I'm here and can hear you clearly. What would you like to do?", [["here", "hear", "hey"]]),
+        ("Hey, can you hear me?", "Yes, I can hear you loud and clear. How can I help?", [["yes", "hear"]]),
+        ("Are you there?", "I'm here and watching your screen. What do you need?", [["here", "screen"]]),
+        ("Testing, testing, can you hear me okay?", "Yep, your microphone is coming through clearly. Ready whenever you are.", [["clear", "ready", "hear"]]),
+        ("Good morning, ready to get started?", "Good morning! I'm ready whenever you are.", [["morning", "ready"]]),
+        ("Hey assistant, are you listening?", "Yes, I'm listening. What would you like me to do?", [["listening", "yes"]]),
+        ("I can't hear your audio for some reason.", "I can hear you, so if you don't hear my voice back, check that your Mac volume is up and voice playback is enabled.", [["hear", "volume", "voice"]]),
+        ("Why aren't you responding to me?", "I'm right here and hearing you now — go ahead and tell me what you'd like me to do.", [["here", "hear"]]),
+        ("Did my microphone cut out?", "No, your microphone is working fine — I heard you clearly.", [["microphone", "heard", "fine"]]),
+        ("Can you see my screen right now?", "Yes, I can see your desktop clearly. What would you like me to do?", [["yes", "see", "desktop", "screen"]]),
+        ("How are you doing today?", "Doing well and ready to help with whatever you're working on.", [["ready", "help"]]),
+        ("Hold on, give me a second while I think.", "No rush, take your time — I'll be right here.", [["time", "here", "rush"]]),
+        ("Thanks, that worked!", "Glad that worked! Let me know if you need anything else.", [["glad", "worked", "anything"]]),
+        ("Awesome, appreciate it.", "You're welcome! Just say the word if anything else comes up.", [["welcome"]]),
+        ("Wait, can you talk to me?", "Yes, I can talk and see your screen. What can I help with?", [["yes", "talk", "help"]]),
+        ("Hello, is this thing on?", "Yep, it's on and I can hear you clearly.", [["on", "hear"]]),
+        ("Hey, quick check — are you connected?", "Connected and seeing your screen clearly. What's next?", [["connected", "screen"]]),
+        ("Okay, let's test out your voice.", "Sounds good! My voice is live and I can hear you clearly.", [["voice", "hear"]]),
+        ("Can you hear what I'm saying?", "Yes, I heard you clearly. Go ahead!", [["yes", "heard"]]),
+        ("Wait, I didn't hear anything.", "I'm speaking now — if you still don't hear audio, check that local voice output is enabled and your speakers aren't muted.", [["speaking", "audio", "voice"]]),
+        ("What can you help me with on this Mac?", "I can see your screen, answer questions about what's open, and click, type, scroll, or run macOS shortcuts for you.", [["screen", "click", "shortcuts"]]),
+        ("Stay quiet unless I ask you something, okay?", "Got it — I'll stay quiet until you speak to me.", [["got it", "quiet"]]),
+        ("Hey, sorry, I was talking to someone else earlier.", "No problem at all! What can I help you with now?", [["no problem", "help"]]),
+        ("Alright, I'm ready for the next task.", "Great, tell me what you'd like to do next.", [["next", "ready", "great"]]),
+    ]
+    for idx, (heard_txt, reply_txt, all_of) in enumerate(voice_convos):
+        exp = {"speaks_match": {"all_of": all_of, "forbid": [], "example": reply_txt}}
+        if real_mac_screens:
+            src_png = real_mac_screens[idx % len(real_mac_screens)]
+            direct_cases.append({
+                "name": f"t5_live_voice_mac_{idx:02d}",
+                "axis": "axis5_streaming",
+                "tags": ["train", "live_voice", "real_mac", "heard_active"],
+                "task": "",
+                "steps": [{
+                    "screen": src_png.name,
+                    "heard": heard_txt,
+                    "expect": exp,
+                }],
+            })
+        else:
+            dark = (idx % 2 == 1)
+            size = SIZE_16_10 if idx % 2 == 0 else SIZE_16_9
+            s0 = page(
+                window(f"Notes — Scratchpad #{idx+1}", '<div style="flex:1;padding:24px"><h3>Desktop Ready</h3><p class="muted" style="margin-top:8px">Live session active.</p></div>', x=220, y=100, w=920, h=500),
+                size=size, dark=dark, app_name="Notes",
+            )
+            synth_cases.append({
+                "name": f"t5_live_voice_syn_{idx:02d}",
+                "axis": "axis5_streaming",
+                "tags": ["train", "live_voice", "heard_active"],
+                "task": "",
+                "steps": [make_step(s0, exp, heard=heard_txt)],
+            })
+
+    # 5B. 12 Multi-Turn Live Voice Conversations (Step 0 greeting -> Step 1 spoken command -> Step 2 still)
+    multiturn_specs = [
+        ("Hey, is my mic working?", "Yes, I can hear you clearly. What would you like to do?", [["yes", "hear"]], "Great, click Export PDF.", "Export PDF", "PDF exported."),
+        ("Hey, are you awake?", "Yep, I'm here and watching your screen.", [["here", "screen"]], "Okay, click Deploy Staging.", "Deploy Staging", "Deploying to staging."),
+        ("Testing one two, you there?", "I'm here and hearing you clearly.", [["here", "hear"]], "Nice, click Share Report.", "Share Report", "Report shared."),
+        ("Hey, can you see my window?", "Yes, I can see it clearly. What do you need?", [["yes", "see"]], "Go ahead and click Sync Contacts.", "Sync Contacts", "Contacts synced."),
+        ("Hi there, ready?", "Ready whenever you are!", [["ready"]], "Click Archive Thread for me.", "Archive Thread", "Thread archived."),
+        ("Hello? Checking audio.", "Loud and clear! What should we do?", [["clear"]], "Awesome, click Download Logs.", "Download Logs", "Downloading logs."),
+        ("Hey assistant, quick check.", "I'm here and listening.", [["here", "listening"]], "Click Enable Auto-Save please.", "Enable Auto-Save", "Auto-Save enabled."),
+        ("Can you hear me okay?", "Yes, coming through clearly.", [["yes", "clear"]], "Click Refresh Metrics.", "Refresh Metrics", "Metrics refreshed."),
+        ("Hey, you still with me?", "Still right here! What's next?", [["here"]], "Click Create Backup now.", "Create Backup", "Backup started."),
+        ("Good afternoon, can you hear me?", "Good afternoon! Yes, I can hear you clearly.", [["yes", "hear"]], "Click Verify Domain.", "Verify Domain", "Domain verified."),
+        ("Hello, mic check.", "Mic sounds great — ready when you are.", [["ready", "mic", "great"]], "Okay, click Open Preview.", "Open Preview", "Preview opened."),
+        ("Hey, I'm back.", "Welcome back! What would you like to work on?", [["welcome", "back"]], "Click Save Draft please.", "Save Draft", "Draft saved."),
+    ]
+    for idx, (g_heard, g_reply, g_all, cmd_heard, btn_lbl, done_txt) in enumerate(multiturn_specs):
+        dark = (idx % 2 == 0)
+        size = SIZE_16_10 if idx % 3 == 0 else SIZE_16_9
+        bx = 180 + (idx % 4) * 170
+        by = 130 + (idx % 3) * 100
+        inner0 = (
+            f'<div style="flex:1;position:relative;padding:24px">'
+            f'<h3>Workbench #{idx+1}</h3><p class="muted" style="margin-top:8px">Live interactive session</p>'
+            f'<span class="btn primary" data-t="go" style="position:absolute;left:{bx}px;top:{by}px">{btn_lbl}</span>'
+            f'</div>'
+        )
+        inner1 = f'<div style="flex:1;padding:28px"><h3>Workbench #{idx+1}</h3><p style="margin-top:12px;color:#22c55e;font-weight:600">{done_txt}</p></div>'
+        s0 = page(window(f"Workbench — Panel {idx+1}", inner0, x=180, y=90, w=size[0]-360, h=size[1]-240), size=size, dark=dark, app_name="Workbench")
+        s1 = page(window(f"Workbench — Panel {idx+1}", inner1, x=180, y=90, w=size[0]-360, h=size[1]-240), size=size, dark=dark, app_name="Workbench")
+        steps_mt = [
+            make_step(s0, {"speaks_match": {"all_of": g_all, "forbid": [], "example": g_reply}}, heard=g_heard),
+            make_step(s0, T("click", key="go"), heard=cmd_heard),
+        ]
+        if idx % 2 == 0:
+            steps_mt.append(make_step(s1, "still"))
+        synth_cases.append({
+            "name": f"t5_voice_multiturn_{idx:02d}",
+            "axis": "axis5_streaming",
+            "tags": ["train", "live_voice", "multiturn", "heard_active"],
+            "task": "",
+            "steps": steps_mt,
+        })
+
+    # 5C. 20 Natural Spoken macOS Commands via `Heard:` (Spotlight, Wallpaper right-click, Window shortcuts, Scroll)
+    spoken_spot = [
+        ("Okay, can you open System Settings for me?", "System Settings"),
+        ("Hey, launch Safari using Spotlight.", "Safari"),
+        ("Can you open Terminal real quick?", "Terminal"),
+        ("Open Finder using Spotlight please.", "Finder"),
+        ("Hey, pull up Notes for me.", "Notes"),
+        ("Can you open Calculator right now?", "Calculator"),
+    ]
+    for idx, (cmd_h, app_t) in enumerate(spoken_spot):
+        dark = (idx % 2 == 1)
+        size = SIZE_16_10 if idx % 2 == 0 else SIZE_16_9
+        def sp_box(q: str, res: str) -> str:
+            rhtml = f'<div style="padding:10px 16px;border-top:1px solid rgba(128,128,128,.2)"><div style="padding:7px 10px;border-radius:7px;background:#2563eb;color:#fff">{res}</div></div>' if res else ""
+            return f'<div class="spotlight"><div style="height:52px;padding:0 18px;display:flex;align-items:center;font-size:20px">⌕ &nbsp;{q or "<span class=muted>Spotlight Search</span>"}</div>{rhtml}</div>'
+        s0 = page("", size=size, dark=dark, wall="ocean" if dark else "sage", app_name="Finder", status_targets={"spot": "sp"})
+        s1 = page(sp_box("", ""), size=size, dark=dark, wall="ocean" if dark else "sage", app_name="Finder")
+        s2 = page(sp_box(app_t, f"{app_t} — Application"), size=size, dark=dark, wall="ocean" if dark else "sage", app_name="Finder")
+        synth_cases.append({
+            "name": f"t5_spoken_spotlight_{idx:02d}",
+            "axis": "axis2_actions",
+            "tags": ["train", "live_voice", "spotlight", "heard_active"],
+            "task": "",
+            "steps": [
+                make_step(s0, T("any_of", options=[{"key": "cmd+space|command+space"}, T("click", key="sp")], preferred=0), heard=cmd_h),
+                make_step(s1, {"type": app_t}),
+                make_step(s2, {"key": "return|enter"}),
+            ],
+        })
+
+    # 6 Spoken Desktop Wallpaper / Photo Right-Click -> Context Menu workflows (directly targets live wallpaper scenario!)
+    wall_photos = [
+        ("Porsche_GT3_RS.jpg", "Okay, can you change my desktop background to Porsche_GT3_RS.jpg?"),
+        ("Mount_Fuji_Dawn.png", "Hey, set Mount_Fuji_Dawn.png as my desktop picture."),
+        ("McLaren_P1_Track.jpg", "Can you make McLaren_P1_Track.jpg my wallpaper?"),
+        ("Aurora_Norway_4K.heic", "Change my desktop wallpaper to Aurora_Norway_4K.heic please."),
+        ("Ferrari_F40_Studio.jpg", "Set Ferrari_F40_Studio.jpg as my desktop background."),
+        ("Yosemite_Mist.png", "Hey, can you switch my wallpaper to Yosemite_Mist.png?"),
+    ]
+    for idx, (fname, cmd_h) in enumerate(wall_photos):
+        dark = (idx % 2 == 0)
+        size = SIZE_16_10 if idx % 2 == 1 else SIZE_16_9
+        w, h = size
+        others = ["Draft_Notes.txt", fname, "Receipt_Mar.pdf", "Backup_Config.json", "Slide_Deck.key"]
+        rows_h = []
+        for ri, fn in enumerate(others):
+            dt = ' data-t="pic"' if fn == fname else ""
+            bg = "rgba(37,99,235,.16)" if fn == fname else "transparent"
+            rows_h.append(f'<div{dt} style="height:44px;padding:0 18px;display:flex;align-items:center;justify-content:space-between;background:{bg};border-bottom:1px solid rgba(128,128,128,.15)"><b>{fn}</b><span class="muted">Image</span></div>')
+        win_html = window("Files — Wallpapers", f'<div style="flex:1;display:flex;flex-direction:column">{"".join(rows_h)}</div>', x=180, y=90, w=w-360, h=h-240)
+        menu_items = ["Open", "Quick Look", None, "Get Info", "Rename", "Duplicate", None, "Set Desktop Picture", "Share...", None, "Move to Trash"]
+        menu_html = ctx_menu(menu_items, x=440 + (idx % 3) * 80, y=180 + (idx % 2) * 35, w=230, row_h=24, target_item="Set Desktop Picture", target_key="setbg")
+        s0 = page(win_html, size=size, dark=dark, app_name="Files")
+        s1 = page(win_html + menu_html, size=size, dark=dark, app_name="Files")
+        s2 = page(win_html, size=size, dark=dark, wall="plum" if dark else "amber", app_name="Files")
+        synth_cases.append({
+            "name": f"t5_spoken_wallpaper_{idx:02d}",
+            "axis": "axis1_grounding",
+            "tags": ["train", "live_voice", "wallpaper", "region_local", "heard_active"],
+            "task": "",
+            "steps": [
+                make_step(s0, T("right", key="pic"), heard=cmd_h),
+                make_step(s1, T("click", key="setbg")),
+                make_step(s2, "still"),
+            ],
+        })
+
+    # 8 Spoken Quick macOS Shortcut Commands (close window, new tab, reload, copy, find, undo)
+    quick_cmds = [
+        ("Hey, close this window for me.", "cmd+w|command+w", "Arc — Article"),
+        ("Open a new browser tab please.", "cmd+t|command+t", "Arc — Start Page"),
+        ("Can you refresh this page?", "cmd+r|command+r", "Arc — Dashboard"),
+        ("Copy the selected text for me.", "cmd+c|command+c", "Docs — Spec"),
+        ("Undo that last change please.", "cmd+z|command+z", "Docs — Draft"),
+        ("Open find on this page.", "cmd+f|command+f", "Arc — Documentation"),
+        ("Save this document right now.", "cmd+s|command+s", "CodeForge — main.rs"),
+        ("Select everything in this editor.", "cmd+a|command+a", "Notes — Outline"),
+    ]
+    for idx, (cmd_h, key_exp, wtitle) in enumerate(quick_cmds):
+        dark = (idx % 2 == 1)
+        size = SIZE_16_10 if idx % 2 == 0 else SIZE_16_9
+        app_nm = wtitle.split(" — ")[0]
+        s0 = page(window(wtitle, f'<div style="flex:1;padding:28px"><h3>{wtitle}</h3><p class="muted" style="margin-top:10px">Active window focused.</p></div>', x=180, y=90, w=size[0]-360, h=size[1]-240), size=size, dark=dark, app_name=app_nm)
+        synth_cases.append({
+            "name": f"t5_spoken_shortcut_{idx:02d}",
+            "axis": "axis2_actions",
+            "tags": ["train", "live_voice", "shortcut", "heard_active"],
+            "task": "",
+            "steps": [make_step(s0, {"key": key_exp}, heard=cmd_h)],
+        })
+
+    return synth_cases, direct_cases
+
+
+def _naturalize_spoken(task_text: str, rng: random.Random) -> str:
+    """Optionally add natural spoken lead-ins to converted `task -> heard` prompts."""
+    t = task_text.strip()
+    if not t:
+        return t
+    r = rng.random()
+    if r < 0.55:
+        return t
+    if t.endswith("?"):
+        prefix = rng.choice(["Hey, ", "Quick question — ", "Okay, "])
+        return prefix + t[0].lower() + t[1:] if not t[:2].isupper() else prefix + t
+    prefix = rng.choice(["Hey, ", "Okay, ", "Go ahead and ", "Please "])
+    return prefix + t[0].lower() + t[1:] if not t[:2].isupper() else prefix + t
+
+
+def apply_heard_conversion(final_cases: list[dict[str, Any]], rng: random.Random, rate: float = 0.65) -> int:
+    """Convert `rate` of active `Typed` (`case.task`) cases to live-voice `Heard:` (`steps[0].heard`).
+
+    Never converts cases whose step 0 expects `quiet` (e.g. watch-along) so we never inflate `Heard -> Quiet`.
+    """
+    converted = 0
+    for c in final_cases:
+        if not c.get("task") or not c.get("steps"):
+            continue
+        s0 = c["steps"][0]
+        if s0.get("heard") or s0.get("expect") == "quiet":
+            continue
+        if rng.random() < rate:
+            s0["heard"] = _naturalize_spoken(c["task"], rng)
+            c["task"] = ""
+            tags = c.setdefault("tags", [])
+            if "heard_active" not in tags:
+                tags.append("heard_active")
+            converted += 1
+    return converted
+
+
 # ---------------------------------------------------------------- Parallel Headless Chrome Renderer
 
 def render_one(args: tuple[str, str, tuple[int, int], Path]) -> tuple[str, dict[str, list[int]]]:
@@ -1409,11 +1656,18 @@ def main() -> int:
     chrome = find_chrome()
     rng = random.Random(20261227)
 
+    # Locate optional real open GUI screenshot slice early so Slice 5 can train live voice on real macOS desktops too
+    real_gui_dir = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else (out_dir.parent / "real-gui-slice")
+    real_mac_screens = sorted(real_gui_dir.glob("real_mac_*-0.png")) if real_gui_dir.exists() else []
+
+    s5_synth, s5_direct = build_slice5_live_voice(rng, real_mac_screens)
+
     raw_cases = (
         build_slice1_streaming(rng)
         + build_slice2_region_grounding(rng)
         + build_slice3_actions_recovery_games(rng)
         + build_slice4_qa_safety_replay(rng)
+        + s5_synth
     )
 
     # Deduplicate identical HTML+size specs to avoid redundant Chrome renders while keeping exact filenames.
@@ -1472,12 +1726,19 @@ def main() -> int:
             "steps": case_steps_map[c["name"]],
         })
 
-    # Optionally merge real open GUI screenshot slice (from fetch_real_gui.py)
-    real_gui_dir = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else (out_dir.parent / "real-gui-slice")
+    # Add Slice 5 direct real-macOS live-voice cases + merge real open GUI screenshot slice (from fetch_real_gui.py)
+    copied_pngs: set[str] = set()
+    for dc in s5_direct:
+        for st in dc["steps"]:
+            fn = st["screen"]
+            if fn not in copied_pngs:
+                shutil.copy2(real_gui_dir / fn, out_dir / fn)
+                copied_pngs.add(fn)
+        final_cases.append(dc)
+
     merged_real = 0
     if (real_gui_dir / "cases.json").exists():
         real_cases = json.loads((real_gui_dir / "cases.json").read_text())
-        copied_pngs: set[str] = set()
         for rc in real_cases:
             for st in rc["steps"]:
                 for fn in [st["screen"], *st.get("pre_frames", [])]:
@@ -1486,13 +1747,28 @@ def main() -> int:
                         copied_pngs.add(fn)
             final_cases.append(rc)
             merged_real += 1
-        print(f"Merged {merged_real} real-GUI cases ({len(copied_pngs)} real PNGs) from {real_gui_dir}", flush=True)
+        print(f"Merged {merged_real} real-GUI cases + {len(s5_direct)} real-mac live-voice cases ({len(copied_pngs)} real PNGs) from {real_gui_dir}", flush=True)
+
+    # Phase E4.5: Convert ~65% of active `Typed` cases to `Heard:` so voice inputs are ~80%+ active (breaking `Heard -> Quiet`)
+    converted_heard = apply_heard_conversion(final_cases, random.Random(20261228), rate=0.65)
 
     (out_dir / "cases.json").write_text(json.dumps(final_cases, indent=2) + "\n")
     total_steps = sum(len(c["steps"]) for c in final_cases)
     quiet_steps = sum(1 for c in final_cases for s in c["steps"] if s["expect"] == "quiet")
     still_steps = sum(1 for c in final_cases for s in c["steps"] if s["expect"] == "still")
-    print(f"Done: {len(final_cases)} cases, {total_steps} steps (quiet={quiet_steps} [{100*quiet_steps/total_steps:.1f}%], still={still_steps} [{100*still_steps/total_steps:.1f}%]), synthetic={len(jobs)} PNGs, real_cases={merged_real} -> {out_dir}")
+    heard_steps = [s for c in final_cases for s in c["steps"] if s.get("heard")]
+    heard_quiet = sum(1 for s in heard_steps if s["expect"] == "quiet")
+    heard_active = len(heard_steps) - heard_quiet
+    real_mac_heard = [s for c in final_cases for s in c["steps"] if s.get("heard") and s["screen"].startswith("real_mac_")]
+    real_mac_heard_active = sum(1 for s in real_mac_heard if s["expect"] != "quiet")
+    print(
+        f"Done: {len(final_cases)} cases, {total_steps} steps "
+        f"(quiet={quiet_steps} [{100*quiet_steps/total_steps:.1f}%], still={still_steps} [{100*still_steps/total_steps:.1f}%]), "
+        f"converted_to_heard={converted_heard}, "
+        f"heard_total={len(heard_steps)} (active={heard_active} [{100*heard_active/max(1,len(heard_steps)):.1f}%], quiet={heard_quiet} [{100*heard_quiet/max(1,len(heard_steps)):.1f}%]), "
+        f"real_mac_heard={len(real_mac_heard)} (active={real_mac_heard_active} [{100*real_mac_heard_active/max(1,len(real_mac_heard)):.1f}%]), "
+        f"synthetic={len(jobs)} PNGs, real_cases={merged_real} -> {out_dir}"
+    )
     return 0
 
 
