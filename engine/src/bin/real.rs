@@ -901,7 +901,11 @@ fn regions_bench(
             prompt::tokens_with_options(&l.tok, pmode, effort, pv_opts),
             prompt::system_with_options(pmode, effort, pv_opts).len(),
         );
-        let set = Settings { think_mode, ..base_set.clone() };
+        let set = Settings {
+            think_mode,
+            silent_sentinel: base_set.silent_sentinel || pv_opts.voice,
+            ..base_set.clone()
+        };
         let (mut rows, mut total_ok, mut total_n, mut inside_ok, mut inside_n, mut outside_ok, mut outside_n) = (vec![], 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut quiet_ok, mut quiet_n, mut quiet_chances, mut active_chances, mut still_chances) = (0usize, 0usize, vec![], vec![], vec![]);
         let (mut vit_f0_ms, mut thought_toks) = (vec![], vec![]);

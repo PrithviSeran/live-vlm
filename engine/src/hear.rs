@@ -201,9 +201,12 @@ impl Ears {
             out.extend(words.into_iter().map(Event::Word));
             if finished && self.talking {
                 self.pause_steps += 1;
-                if self.pause_steps >= 3 {
-                    // The last words are still on their way. Silence brings them out.
-                    for _ in 0..self.behind {
+                if self.pause_steps >= 6 {
+                    // `pause_steps` chunks (480 ms) of real silence have already flowed through Kyutai's
+                    // `audio_delay_seconds` lookahead; only flush the small remaining tail so we don't
+                    // inject 560 ms of synthetic zeros into the recurrent state right before the next utterance.
+                    let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
+                    for _ in 0..flush_chunks {
                         out.extend(self.step(&[0.0; CHUNK])?.0.into_iter().map(Event::Word));
                     }
                     self.talking = false;

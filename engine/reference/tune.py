@@ -957,12 +957,19 @@ def train(r, a):
         raise SystemExit(f"STOP: a lesson took {seconds[-1]:.1f} s, and {a.most_seconds:.0f} s is the most that fits the budget")
 
 
-def sft_target(r, moment):
-    """Ground-truth supervised assistant target tokens for a `regions` moment (includes `</think>` if open)."""
+def sft_target(r, moment, preserve_think=False):
+    """Ground-truth supervised assistant target tokens for a `regions` moment.
+
+    When `preserve_think=True` and the prompt ends at an open `<think>`, `</think>` is placed in the
+    input prefix (with zero CE loss on `</think>`) so SFT never trains the model to suppress thinking.
+    Returns `(prefix_tokens, loss_target_tokens)`.
+    """
     right = list(moment["right"])
     if moment.get("already_closed"):
-        return right
-    return [r.marks["close"]] + right
+        return [], right
+    if preserve_think:
+        return [r.marks["close"]], right
+    return [], [r.marks["close"]] + right
 
 
 def sft_piece_tokens(piece, unit, total_squares):
@@ -974,15 +981,40 @@ def sft_piece_tokens(piece, unit, total_squares):
     return len(piece["s"]) if piece["s"] is not None else total_squares
 
 
-def sft_learned_from(moment, target, unit, total_squares):
+def sft_learned_from(moment, total_more, unit, total_squares):
     pieces = moment["pieces"]
     newest = max(i for i, p in enumerate(pieces) if "p" in p)
-    return sum(sft_piece_tokens(p, unit, total_squares) for p in pieces[newest:]) + len(target)
+    return sum(sft_piece_tokens(p, unit, total_squares) for p in pieces[newest:]) + total_more
 
 
-def sft_loss_of(r, case, moment, target, learn=True):
-    """Direct SFT cross-entropy loss on assistant target tokens only; prefix before newest image is no_grad cached."""
-    laid = r.lay(case, moment, [[]] * moment["step"], more=target)
+def sft_loss_of(r, case, moment, prefix_toks, target, learn=True, think_kl=0.0):
+    """Direct SFT cross-entropy loss on `target` tokens only; prefix before newest image is no_grad cached.
+
+    When `prefix_toks` contains `</think>` (from `--preserve-think`) and `think_kl > 0`, adds forward KL
+    regularization at the open `<think>` position against frozen base weights (`s.on = False`) so Qwen4's
+    native thinking distribution is mathematically preserved.
+    Returns `(total_loss, diag_dict)`.
+    """
+    more = prefix_toks + target
+    laid = r.lay(case, moment, [[]] * moment["step"], more=more)
+    do_think_kl = bool(prefix_toks) and think_kl > 0.0
+
+    base_think_logits = None
+    if do_think_kl:
+        think_idx = len(laid.ids) - len(more)
+        was = [s.on for s in r.strips.values()]
+        for s in r.strips.values():
+            s.on = False
+        try:
+            with torch.no_grad():
+                base_cache = DynamicCache(config=r.model.config)
+                base_scores = r.read(laid, base_cache, 0, think_idx)
+                base_think_logits = base_scores[-1].float().detach()
+                del base_cache, base_scores
+        finally:
+            for s, on in zip(r.strips.values(), was):
+                s.on = on
+
     cache = DynamicCache(config=r.model.config)
     with torch.no_grad():
         if laid.last > 0:
@@ -991,11 +1023,33 @@ def sft_loss_of(r, case, moment, target, learn=True):
         scores = r.read(laid, cache, laid.last)
         s_logits = scores[-len(target) - 1 : -1].float()
         want = torch.tensor(r.fold(target), device=r.device)
-        return nn.functional.cross_entropy(s_logits, want)
+        ce = nn.functional.cross_entropy(s_logits, want)
+        diag = {
+            "ce": ce.item(),
+            "end_p": torch.softmax(s_logits[0].detach(), dim=-1)[r.fold([r.marks["end"]])[0]].item(),
+            "think_kl": None,
+            "base_close_p": None,
+            "stud_close_p": None,
+        }
+        total = ce
+        if do_think_kl and base_think_logits is not None:
+            stud_think_logits = scores[-len(more) - 1].float()
+            kl_val = nn.functional.kl_div(
+                nn.functional.log_softmax(stud_think_logits, dim=-1),
+                nn.functional.log_softmax(base_think_logits, dim=-1),
+                reduction="sum",
+                log_target=True,
+            )
+            close_id = r.fold([r.marks["close"]])[0]
+            diag["think_kl"] = kl_val.item()
+            diag["base_close_p"] = torch.softmax(base_think_logits, dim=-1)[close_id].item()
+            diag["stud_close_p"] = torch.softmax(stud_think_logits.detach(), dim=-1)[close_id].item()
+            total = ce + think_kl * kl_val
+        return total, diag
 
 
 def sft(r, a):
-    """Direct ground-truth multi-turn SFT across every exported `regions` moment (silence, crop grounding, actions, QA)."""
+    """Direct ground-truth multi-turn SFT across exported `regions` moments."""
     if Path(a.out).exists():
         print(f"{a.out} is there already: not trained again", flush=True)
         return
@@ -1007,16 +1061,24 @@ def sft(r, a):
     torch.manual_seed(a.seed)
     unit = r.marks["unit"]
     all_lessons = []
+    skipped_quiet = 0
     for case in r.cases:
         way = "regions" if "regions" in case else "squares"
         for moment in case[way]:
-            target = sft_target(r, moment)
+            kind = moment.get("kind")
+            if a.no_quiet and kind in ("keep quiet", "no action"):
+                skipped_quiet += 1
+                continue
+            prefix_toks, target = sft_target(r, moment, preserve_think=a.preserve_think)
             if not target:
                 continue
-            all_lessons.append((case, moment, target))
-    lesson_len = lambda x: sft_learned_from(x[1], x[2], unit, (x[0]["width"] // unit) * (x[0]["height"] // unit))
+            all_lessons.append((case, moment, prefix_toks, target))
+    lesson_len = lambda x: sft_learned_from(x[1], len(x[2]) + len(x[3]), unit, (x[0]["width"] // unit) * (x[0]["height"] // unit))
     fit = [x for x in all_lessons if lesson_len(x) <= a.most_tokens]
-    print(f"sft: {len(all_lessons)} total moments; {len(all_lessons) - len(fit)} skipped as > {a.most_tokens} tokens", flush=True)
+    print(
+        f"sft: {len(all_lessons)} kept moments (skipped_quiet={skipped_quiet}, skipped_len={len(all_lessons) - len(fit)} > {a.most_tokens})",
+        flush=True,
+    )
     rng = random.Random(a.seed)
     rng.shuffle(fit)
     if a.largest_first:
@@ -1039,23 +1101,28 @@ def sft(r, a):
         s.on = True
     for v in values:
         v.requires_grad_(True)
-    quiet_count = sum(1 for _, m, _ in base if m.get("kind") == "keep quiet")
+    quiet_count = sum(1 for _, m, _, _ in base if m.get("kind") == "keep quiet")
+    think_count = sum(1 for _, _, pt, _ in base if pt)
     print(
-        f"sft: {len(todo)} steps ({len(base)} x {a.passes}, quiet={quiet_count}/{len(base)}), "
-        f"{sum(v.numel() for v in values) / 1e6:.1f}M params, lr={a.rate}, accum={a.accum}, quiet_weight={a.quiet_weight}",
+        f"sft: {len(todo)} steps ({len(base)} x {a.passes}, quiet={quiet_count}/{len(base)}, think_anchored={think_count}/{len(base)}), "
+        f"{sum(v.numel() for v in values) / 1e6:.1f}M params, lr={a.rate}, accum={a.accum}, quiet_weight={a.quiet_weight}, "
+        f"preserve_think={a.preserve_think}, think_kl={a.think_kl}, no_quiet={a.no_quiet}",
         flush=True,
     )
     optimiser = torch.optim.AdamW(values, lr=a.rate, weight_decay=0.0)
-    start, recent, recent_q, recent_a, log, lost, micro = time.time(), [], [], [], [], 0, 0
+    start, recent, recent_q, recent_a, recent_kl, recent_bc, recent_sc, recent_ep, log, lost, micro = (
+        time.time(), [], [], [], [], [], [], [], [], 0, 0
+    )
     numbered = lambda n: Path(a.out).with_suffix(f".at-{n}.safetensors")
     try:
-        for n, (case, moment, target) in enumerate(todo, 1):
+        for n, (case, moment, prefix_toks, target) in enumerate(todo, 1):
             began = time.time()
             cost_val = None
+            diag = None
             is_quiet = moment.get("kind") == "keep quiet"
             scale_w = a.quiet_weight if is_quiet else 1.0
             try:
-                cost = sft_loss_of(r, case, moment, target, learn=True)
+                cost, diag = sft_loss_of(r, case, moment, prefix_toks, target, learn=True, think_kl=a.think_kl)
                 if not torch.isfinite(cost):
                     write_json(Path(a.out).with_suffix(".log.json"), log)
                     raise SystemExit(f"STOP: non-finite loss at step {n} ({case['name']}[{moment['step']}])")
@@ -1074,11 +1141,18 @@ def sft(r, a):
                     raise SystemExit(f"STOP: {lost} OOM steps exceeded --most-lost {a.most_lost}")
             if cost_val is not None:
                 micro += 1
-                recent.append(cost_val)
-                (recent_q if is_quiet else recent_a).append(cost_val)
+                recent.append(diag["ce"])
+                (recent_q if is_quiet else recent_a).append(diag["ce"])
+                recent_ep.append(diag["end_p"])
+                if diag["think_kl"] is not None:
+                    recent_kl.append(diag["think_kl"])
+                    recent_bc.append(diag["base_close_p"])
+                    recent_sc.append(diag["stud_close_p"])
                 log.append({
                     "step": n, "case": case["name"], "moment": moment["step"], "kind": moment.get("kind"),
-                    "loss": cost_val, "target_tokens": len(target), "seconds": time.time() - began,
+                    "loss": cost_val, "ce": diag["ce"], "end_p": diag["end_p"],
+                    "think_kl": diag["think_kl"], "base_close_p": diag["base_close_p"], "stud_close_p": diag["stud_close_p"],
+                    "target_tokens": len(target), "seconds": time.time() - began,
                 })
             if micro > 0 and (micro >= a.accum or n == len(todo) or n in stops or n in epoch_stops):
                 if micro > 1:
@@ -1096,12 +1170,19 @@ def sft(r, a):
                 mem = f", {torch.cuda.max_memory_allocated() / 2**30:.0f} GB peak" if a.device == "cuda" else ""
                 q_str = f"{sum(recent_q)/len(recent_q):.3f}" if recent_q else "-"
                 a_str = f"{sum(recent_a)/len(recent_a):.3f}" if recent_a else "-"
+                ep_str = f"{sum(recent_ep)/len(recent_ep):.4f}"
+                kl_extra = ""
+                if recent_kl:
+                    kl_extra = (
+                        f", think_kl={sum(recent_kl)/len(recent_kl):.4f}"
+                        f" close_p={sum(recent_bc)/len(recent_bc):.3f}->{sum(recent_sc)/len(recent_sc):.3f}"
+                    )
                 print(
-                    f"sft {n}/{len(todo)}: loss {sum(recent)/len(recent):.3f} (quiet={q_str}, active={a_str}), "
+                    f"sft {n}/{len(todo)}: ce {sum(recent)/len(recent):.3f} (quiet={q_str}, active={a_str}, end_p={ep_str}{kl_extra}), "
                     f"{(time.time() - start)/n:.2f}s/step{mem}",
                     flush=True,
                 )
-                recent, recent_q, recent_a = [], [], []
+                recent, recent_q, recent_a, recent_kl, recent_bc, recent_sc, recent_ep = [], [], [], [], [], [], []
             if n % 100 == 0 or n in stops or n in epoch_stops:
                 r.save_strips(Path(a.out).with_suffix(".part.safetensors"))
                 write_json(Path(a.out).with_suffix(".log.json"), log)
@@ -1362,6 +1443,9 @@ def main():
     p.add_argument("--out")
     p.add_argument("--out-model", help="merge-checkpoint: output directory for permanently merged safetensors checkpoint")
     p.add_argument("--quiet-weight", type=float, default=1.0, help="sft: loss weight multiplier for keep-quiet turns")
+    p.add_argument("--no-quiet", action="store_true", help="sft: exclude keep-quiet and still (`<|im_end|>`) moments so silence bias never forms")
+    p.add_argument("--preserve-think", action="store_true", help="sft: place `</think>` in prefix (no CE loss on closing thought) so `<think>` stays intact")
+    p.add_argument("--think-kl", type=float, default=0.0, help="sft: forward KL weight at open `<think>` against frozen base model")
     p.add_argument("--values", help="check: the engine's values, written beside the samples")
     p.add_argument("--way", choices=["whole", "squares"], help="score, loss, probe: what the model is shown")
     p.add_argument("--placed", action="store_true", help="score, loss: part of a picture has the values the encoder gives it in the whole picture")
