@@ -62,15 +62,20 @@ fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
     Tokenizer::load(from)
 }
 
-fn load(dir: &Path, device: &str, dtype: &str) -> Result<Loaded> {
+fn load(dir: &Path, adapter: Option<&Path>, device: &str, dtype: &str) -> Result<Loaded> {
     let start = Instant::now();
     let (device, dtype) = place(device, dtype)?;
     let config = Config::load(dir)?;
-    let weights = Weights::open(dir, &device, dtype)?;
+    let mut weights = Weights::open(dir, &device, dtype)?;
+    if let Some(ap) = adapter {
+        weights = weights.with_adapter(ap)?;
+    }
     let model = Arc::new(Model::load(&config, &weights, default_ops(&device))?);
+    weights.verify_adapter_applied()?;
     let vision = Arc::new(Vision::load(&config, &weights)?);
     let tok = Arc::new(load_tokenizer(dir)?);
-    println!("loaded {} in {:.0} s: {} layers, {:?} on {:?}", dir.display(), start.elapsed().as_secs_f64(), config.text_config.num_hidden_layers, dtype, device);
+    let tag = adapter.map(|p| format!(" + adapter {}", p.display())).unwrap_or_default();
+    println!("loaded {}{tag} in {:.0} s: {} layers, {:?} on {:?}", dir.display(), start.elapsed().as_secs_f64(), config.text_config.num_hidden_layers, dtype, device);
     Ok(Loaded { config, model, vision, tok, device })
 }
 
@@ -95,18 +100,19 @@ fn main() -> Result<()> {
         return bench_kernels(&or("device", "cuda"), &or("dtype", "bf16"), or("iters", "200").parse()?);
     }
     let model = PathBuf::from(get("model")?);
+    let adapter = o.get("adapter").map(PathBuf::from);
     match what.as_str() {
         "inputs" => inputs(&model, Path::new(&get("screen")?), Path::new(&get("out")?)),
-        "match" => matches(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("inputs")?), Path::new(&get("gold")?)),
+        "match" => matches(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("inputs")?), Path::new(&get("gold")?)),
         "behave" => {
             let set = Settings { max_thought: or("max-thought", "2048").parse()?, ..Settings::default() };
-            behaviour(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
+            behaviour(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
         }
         "regions" => {
             let set = Settings { max_thought: or("max-thought", "512").parse()?, ..Settings::default() };
             let pages_limit: usize = or("pages-limit", "20").parse()?;
             regions_bench(
-                &load(&model, &or("device", "cpu"), &or("dtype", "f32"))?,
+                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
                 Path::new(&get("cases")?),
                 o.get("extra-cases").map(|p| Path::new(p.as_str())),
                 o.get("pages").map(|p| (Path::new(p.as_str()), pages_limit)),
@@ -122,7 +128,7 @@ fn main() -> Result<()> {
         }
         "compact-test" => {
             compact_stress(
-                &load(&model, &or("device", "cpu"), &or("dtype", "f32"))?,
+                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
                 Path::new(&get("cases")?),
                 or("max-width", "1280").parse()?,
                 or("compact-idle", "3500").parse()?,
@@ -134,6 +140,7 @@ fn main() -> Result<()> {
         "around" => around(&model, Path::new(&or("vision", &get("model")?)), Path::new(&get("frames")?), &or("rings", "0,1,2,4"), &or("device", "cpu"), &or("dtype", "f32")),
         "export" => export(
             &model,
+            adapter.as_deref(),
             Path::new(&get("cases")?),
             Path::new(&get("out")?),
             or("values", "0").parse()?,
@@ -152,10 +159,10 @@ fn main() -> Result<()> {
             if dev == "mlx" {
                 speed_mlx(&model, &dt, toks)
             } else {
-                speed(&load(&model, &dev, &dt)?, toks)
+                speed(&load(&model, adapter.as_deref(), &dev, &dt)?, toks)
             }
         }
-        "where" => parted(&load(&model, &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
+        "where" => parted(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
         other => bail!("unknown command {other}: inputs, match, behave, regions, compact-test, export, judge, around, where, speed or bench-kernels"),
     }
 }
@@ -1317,6 +1324,7 @@ fn parted(l: &Loaded, cases: &Path, gold: &Path, moments: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn export(
     model: &Path,
+    adapter: Option<&Path>,
     cases: &Path,
     out: &Path,
     values: usize,
@@ -1330,7 +1338,7 @@ fn export(
     use serde_json::json;
     let config = Config::load(model)?;
     let tok = Arc::new(load_tokenizer(model)?);
-    let loaded = if values > 0 { Some(load(model, device, dtype)?) } else { None };
+    let loaded = if values > 0 { Some(load(model, adapter, device, dtype)?) } else { None };
     let image_token = config.image_token_id;
     let close_id = tok.control("</think>")?;
     let end_id = tok.control("<|im_end|>")?;

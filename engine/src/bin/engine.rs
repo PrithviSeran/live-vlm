@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
-    let (mut model, mut device, mut dtype) = (None, "cpu".to_string(), "f32".to_string());
+    let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
     let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt) = (None, None, None, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
@@ -84,6 +84,7 @@ fn main() -> Result<()> {
             "--port" => port = value()?.parse()?,
             "replay" => again = Some(PathBuf::from(value()?)),
             "--model" => model = Some(PathBuf::from(value()?)),
+            "--adapter" => adapter = Some(PathBuf::from(value()?)),
             "--ears" => ears = Some(PathBuf::from(value()?)),
             "--voice" => voice_dir = Some(PathBuf::from(value()?)),
             "--voice-device" => voice_device = Some(value()?),
@@ -207,9 +208,14 @@ fn main() -> Result<()> {
     }
     let (device, dtype) = place(&device, &dtype)?;
     let config = Config::load(&dir)?;
-    let weights = Weights::open(&dir, &device, dtype)?;
+    let mut weights = Weights::open(&dir, &device, dtype)?;
+    if let Some(ap) = adapter.as_deref() {
+        weights = weights.with_adapter(ap)?;
+    }
     let (model, vision) = (Arc::new(Model::load(&config, &weights, default_ops(&device))?), Arc::new(Vision::load(&config, &weights)?));
-    println!("{} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
+    weights.verify_adapter_applied()?;
+    let atag = adapter.as_ref().map(|p| format!(" + adapter {}", p.display())).unwrap_or_default();
+    println!("{}{atag} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
     // The model stays loaded. Each client that connects gets a conversation of its own, from the start.
     for visit in 1.. {
         println!("\nwaiting on port {port}");

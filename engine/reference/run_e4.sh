@@ -167,18 +167,12 @@ ADAPTER="$OUT_DIR/adapter-e4.safetensors"
   --out "$ADAPTER"
 
 echo ""
-echo "[4/5] Folding trained LoRA permanently into BF16 checkpoint -> $MERGED_DIR ..."
-"$PYTHON" "$ROOT/engine/reference/tune.py" merge-checkpoint \
-  --model "$MODEL_DIR" \
-  --device "$DEVICE" \
-  --adapter "$ADAPTER" \
-  --out-model "$MERGED_DIR"
-
-echo ""
-echo "[5/5] Running full frozen promotion gates on merged BF16 model..."
+echo "[4/5] Running full frozen promotion gates with in-memory folded BF16 LoRA (--adapter)..."
+# Fold adapter in-memory at load time via `Weights::with_adapter` (0 ms runtime overhead, 0 GB extra disk!).
 REAL_ARGS=(
   regions
-  --model "$MERGED_DIR"
+  --model "$MODEL_DIR"
+  --adapter "$ADAPTER"
   --device "$DEVICE"
   --dtype "$DTYPE"
   --cases "$EVAL_DIR"
@@ -194,9 +188,10 @@ fi
 
 if [[ "$SKIP_PLAY" != "1" ]]; then
   echo ""
-  echo "[5b/5] Running unforced autonomous TCP play + Kyutai STT on merged model..."
+  echo "[5/5] Running unforced autonomous TCP play + Kyutai STT with folded LoRA (--adapter)..."
   ENGINE_ARGS=(
-    --model "$MERGED_DIR"
+    --model "$MODEL_DIR"
+    --adapter "$ADAPTER"
     --device "$DEVICE"
     --dtype "$DTYPE"
     --regions
