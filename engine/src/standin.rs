@@ -39,6 +39,8 @@ pub struct Scripted {
     cum_tokens: Vec<usize>,
     /// Saved `log.len()` after system prompt for `restart()`.
     base: Option<usize>,
+    /// Saved `log.len()` after committed Upper Sash episodes for `restart_episode()`.
+    episode: Option<usize>,
     /// Where the model's current turn starts writing.
     turn: usize,
     reply: Option<Vec<u32>>,
@@ -47,7 +49,7 @@ pub struct Scripted {
 
 impl Scripted {
     pub fn new(tok: Arc<Tokenizer>, script: Script, speeds: Speeds, pass: Box<dyn FnMut(f64) + Send>) -> Result<Self> {
-        Ok(Self { end: tok.control("<|im_end|>")?, tok, script, speeds, pass, log: vec![], cum_tokens: vec![0], base: None, turn: 0, reply: None })
+        Ok(Self { end: tok.control("<|im_end|>")?, tok, script, speeds, pass, log: vec![], cum_tokens: vec![0], base: None, episode: None, turn: 0, reply: None })
     }
 
     pub fn transcript(&self) -> String {
@@ -145,8 +147,13 @@ impl Mind for Scripted {
         self.cum_tokens.last().copied().unwrap_or(0)
     }
 
+    fn episode_tokens(&self) -> usize {
+        self.episode.or(self.base).and_then(|ep| self.cum_tokens.get(ep).copied()).unwrap_or(0)
+    }
+
     fn set_base(&mut self) -> Result<()> {
         self.base = Some(self.log.len());
+        self.episode = self.base;
         Ok(())
     }
 
@@ -154,7 +161,21 @@ impl Mind for Scripted {
         let base = self.base.ok_or_else(|| anyhow::anyhow!("no starting point was set"))?;
         self.log.truncate(base);
         self.cum_tokens.truncate(base + 1);
+        self.episode = Some(base);
         (self.turn, self.reply) = (base, None);
+        Ok(())
+    }
+
+    fn set_episode(&mut self) -> Result<()> {
+        self.episode = Some(self.log.len());
+        Ok(())
+    }
+
+    fn restart_episode(&mut self) -> Result<()> {
+        let ep = self.episode.or(self.base).ok_or_else(|| anyhow::anyhow!("no starting point was set"))?;
+        self.log.truncate(ep);
+        self.cum_tokens.truncate(ep + 1);
+        (self.turn, self.reply) = (ep, None);
         Ok(())
     }
 }
@@ -216,11 +237,23 @@ impl Mind for Real {
         self.session.tokens()
     }
 
+    fn episode_tokens(&self) -> usize {
+        self.session.episode_tokens()
+    }
+
     fn set_base(&mut self) -> Result<()> {
         self.session.set_base()
     }
 
     fn restart(&mut self) -> Result<()> {
         self.session.restart()
+    }
+
+    fn set_episode(&mut self) -> Result<()> {
+        self.session.set_episode()
+    }
+
+    fn restart_episode(&mut self) -> Result<()> {
+        self.session.restart_episode()
     }
 }

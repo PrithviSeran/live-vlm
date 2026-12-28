@@ -883,7 +883,7 @@ pub struct MlxStateSnapshot {
 /// Saved prefix of the live KV/index slabs right after the system prompt (`set_base` / `restart`).
 #[derive(Clone)]
 pub struct MlxBaseState {
-    snap: MlxStateSnapshot,
+    pub(crate) snap: MlxStateSnapshot,
     base_keys: Vec<Array>,   // [base_kv_len, kv_heads, dim]
     base_values: Vec<Array>, // [base_kv_len, kv_heads, dim]
     base_index: Vec<Array>,  // [base_complete, search_dim]

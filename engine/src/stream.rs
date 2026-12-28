@@ -189,6 +189,10 @@ pub trait Mind {
     fn context_tokens(&self) -> usize {
         0
     }
+    /// Total tokens held up through the moving episodic ("Upper Sash") checkpoint (`0` if unset/untracked).
+    fn episode_tokens(&self) -> usize {
+        0
+    }
     /// Marks the current state (right after the system prompt) as the immutable compaction base.
     fn set_base(&mut self) -> Result<()> {
         Ok(())
@@ -196,6 +200,15 @@ pub trait Mind {
     /// Resets model state back to the saved base (post-system-prompt).
     fn restart(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// Advances the moving episodic ("Upper Sash") checkpoint to the current state.
+    fn set_episode(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Resets model state back to the moving episodic checkpoint (dropping Lower Sash frames while preserving
+    /// committed Upper Sash text episodes).
+    fn restart_episode(&mut self) -> Result<()> {
+        self.restart()
     }
 }
 
@@ -250,10 +263,14 @@ pub struct Settings {
     pub quiet_when_idle: bool,
     /// Maximum consecutive identical actions before nudging and stopping a repeat loop (`0` disables).
     pub max_repeats: usize,
-    /// Soft context token limit: compact back to system base + text recap at the next idle boundary (`0` disables).
+    /// Soft context token limit: sawtooth-compact Lower Sash visual frames into a text-only Upper Sash episode at the
+    /// next idle boundary (`0` disables).
     pub compact_idle_tokens: usize,
-    /// Hard context token limit: compact mid-task at the next safe step boundary (`0` disables).
+    /// Hard context token limit: sawtooth-compact mid-task at the next safe step boundary (`0` disables).
     pub compact_hard_tokens: usize,
+    /// Upper Sash (text-only episodic history) token ceiling before rolling up back to the post-system-prompt `base`
+    /// checkpoint (`0` auto-derives a safe ceiling below the active compaction trigger).
+    pub compact_upper_tokens: usize,
     /// Controls whether turns think freely, skip thinking (`Off`), or adapt based on user vs follow-up turns.
     pub think_mode: ThinkMode,
     /// In `Regions` mode, force a fresh full-screen frame after this many consecutive crop-only updates, on a new user
@@ -285,6 +302,7 @@ impl Default for Settings {
             max_repeats: 0,
             compact_idle_tokens: 0,
             compact_hard_tokens: 0,
+            compact_upper_tokens: 0,
             think_mode: ThinkMode::Auto,
             full_refresh_every: 0,
             peek_words: 0,
@@ -295,8 +313,9 @@ impl Default for Settings {
 
 impl Settings {
     /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
-    /// periodic full-screen refreshes, generous two-tier context compaction (64K idle / 96K hard to preserve multi-minute
-    /// visual frame memory on 262K-context models), and concise follow-up thinking so the model can verify each action.
+    /// periodic full-screen refreshes, advancing sawtooth compaction (16K idle / 26K hard / 12K Upper Sash — safely
+    /// bounded inside the 32,768-token static CUDA/MLX KV slabs while preserving multi-minute visual memory and
+    /// long-horizon text episodes natively), and concise follow-up thinking so the model can verify each action.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
         self.target_change = 24.0;
@@ -304,8 +323,9 @@ impl Settings {
         self.hold_frames_while_hearing = true;
         self.quiet_when_idle = true;
         self.max_repeats = 2;
-        self.compact_idle_tokens = 64_000;
-        self.compact_hard_tokens = 96_000;
+        self.compact_idle_tokens = 16_000;
+        self.compact_hard_tokens = 26_000;
+        self.compact_upper_tokens = 12_000;
         self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
         self.full_refresh_every = 12;
         self.silent_sentinel = true;
@@ -369,6 +389,18 @@ struct Turn<K> {
     silent_resolved: bool,
 }
 
+/// One structured text entry captured during the current Lower Sash episode, promoted into the Upper Sash on
+/// sawtooth compaction (with zero screenshots).
+#[derive(Clone, Debug)]
+enum EpisodeEntry {
+    User(String),
+    UserSpoken(String),
+    UserCanvas(String),
+    Assistant(String),
+    ToolOutput(String),
+    Refused(String),
+}
+
 /// The user's words as they arrive, typed and spoken, in the order they came.
 enum Said {
     Typed(String),
@@ -422,10 +454,20 @@ pub struct Stream<M: Mind> {
     call: Vec<u8>,
     /// Spoken text emitted during the current turn (captured for rolling compaction history).
     turn_said: String,
-    /// Rolling text-only history of recent User/Assistant dialogue (never evicted by tool actions).
+    /// Structured text entries accumulated since the last episodic checkpoint (promoted on sawtooth compaction).
+    ep_dialogue: Vec<EpisodeEntry>,
+    /// Actions emitted since the last episodic checkpoint (collapsed into a concise summary on promotion).
+    ep_actions: Vec<String>,
+    /// Monotonic count of committed Upper Sash episodes.
+    episode_seq: usize,
+    /// Post-system-prompt token count recorded right after `set_base()`.
+    base_tokens: usize,
+    /// Rolling text-only history of recent User/Assistant dialogue (fallback rollup when Upper Sash overflows).
     conversation: VecDeque<String>,
     /// Rolling text-only history of recent actions / tool refusals (kept separate from dialogue).
     action_history: VecDeque<String>,
+    /// Distinct refused/looped approaches so the agent avoids repeating dead ends across compactions.
+    failed_approaches: VecDeque<String>,
     /// Current in-progress spoken utterance buffer (flushed to `conversation` on `Pause`).
     heard_buf: String,
     /// Most recent substantive user request (retained across mid-task compaction).
@@ -479,8 +521,12 @@ pub struct Stream<M: Mind> {
     last_action_nonblocking: bool,
     /// Spoken words arrived since the last mid-sentence speculative peek.
     words_since_peek: usize,
-    /// Number of context compactions performed in this session.
+    /// Total context compactions performed in this session (`episode_compactions + full_compactions`).
     pub compactions: usize,
+    /// Number of advancing sawtooth episode compactions (rewound to `episode_slot`, keeping Upper Sash intact).
+    pub episode_compactions: usize,
+    /// Number of full Upper Sash overflow rollups back to `base_slot`.
+    pub full_compactions: usize,
     /// Every opening so far, for the report.
     pub openings: Vec<Opening>,
 }
@@ -492,6 +538,7 @@ impl<M: Mind> Stream<M> {
         if set.compact_idle_tokens > 0 || set.compact_hard_tokens > 0 {
             mind.set_base()?;
         }
+        let base_tokens = mind.context_tokens();
         Ok(Self {
             mind,
             // In Regions mode, region clustering + fallback_ratio replaces per-square budget slicing.
@@ -510,8 +557,13 @@ impl<M: Mind> Stream<M> {
             partial: vec![],
             call: vec![],
             turn_said: String::new(),
+            ep_dialogue: vec![],
+            ep_actions: vec![],
+            episode_seq: 0,
+            base_tokens,
             conversation: VecDeque::new(),
             action_history: VecDeque::new(),
+            failed_approaches: VecDeque::new(),
             heard_buf: String::new(),
             current_goal: None,
             crops_since_full: 0,
@@ -542,6 +594,8 @@ impl<M: Mind> Stream<M> {
             last_action_nonblocking: false,
             words_since_peek: 0,
             compactions: 0,
+            episode_compactions: 0,
+            full_compactions: 0,
             openings: vec![],
             tok,
         })
@@ -593,6 +647,11 @@ impl<M: Mind> Stream<M> {
                 if self.reported(id) {
                     self.acted_at = at;
                     let clipped = clip(&output, 1000);
+                    if !clipped.is_empty() {
+                        let note = clip(&clipped, 400);
+                        self.ep_dialogue.push(EpisodeEntry::ToolOutput(note.clone()));
+                        self.push_conversation(format!("Tool output: {note}"));
+                    }
                     self.results.push_back((!clipped.is_empty()).then_some(clipped));
                     let wait = if self.last_action_nonblocking { self.set.patience.min(0.12) } else { self.set.patience };
                     self.settle = Some(now + wait);
@@ -600,7 +659,10 @@ impl<M: Mind> Stream<M> {
             }
             Event::Refused { id, why } => {
                 if self.reported(id) {
-                    self.push_action(format!("Tool refused: {}", clip(&why, 160)));
+                    let note = clip(&why, 200);
+                    self.push_action(format!("Tool refused: {note}"));
+                    self.push_failed(format!("Tool refused: {note}"));
+                    self.ep_dialogue.push(EpisodeEntry::Refused(note));
                     self.results.push_back(Some(format!("Not carried out: {why}")));
                 }
             }
@@ -727,9 +789,11 @@ impl<M: Mind> Stream<M> {
                 let spoken = std::mem::take(&mut self.heard_buf);
                 let spoken = spoken.trim();
                 if !spoken.is_empty() {
-                    let clipped = clip(spoken, 240);
-                    self.maybe_set_goal(&clipped);
-                    self.push_conversation(format!("User (spoken): {clipped}"));
+                    let ep_clipped = clip(spoken, 600);
+                    let conv_clipped = clip(spoken, 360);
+                    self.maybe_set_goal(&conv_clipped);
+                    self.ep_dialogue.push(EpisodeEntry::UserSpoken(ep_clipped));
+                    self.push_conversation(format!("User (spoken): {conv_clipped}"));
                 }
                 self.asked = true;
                 self.active = true;
@@ -825,11 +889,34 @@ impl<M: Mind> Stream<M> {
         }
     }
 
+    fn push_failed(&mut self, entry: String) {
+        if self.failed_approaches.back().is_some_and(|last| last == &entry) {
+            return;
+        }
+        self.failed_approaches.push_back(entry);
+        while self.failed_approaches.len() > 6 {
+            self.failed_approaches.pop_front();
+        }
+    }
+
     /// Updates `current_goal` only for substantive utterances (4+ words) or when no goal is set yet, so brief
     /// acknowledgements or STT fragments (e.g. "Okay, cool.", "Blow the screen.") do not wipe out the active task.
     fn maybe_set_goal(&mut self, text: &str) {
         if self.current_goal.is_none() || text.split_whitespace().count() >= 4 {
             self.current_goal = Some(text.to_string());
+        }
+    }
+
+    /// Computes the safe Upper Sash token ceiling for the active compaction trigger so rewinding to `episode_slot`
+    /// always leaves headroom for fresh Lower Sash visual frames and turns below `trigger_limit`.
+    fn effective_upper_limit(&self, trigger_limit: usize) -> usize {
+        let span = trigger_limit.saturating_sub(self.base_tokens);
+        let headroom = (span / 3).max(1);
+        let max_safe = trigger_limit.saturating_sub(headroom);
+        if self.set.compact_upper_tokens > 0 {
+            self.set.compact_upper_tokens.min(max_safe)
+        } else {
+            max_safe
         }
     }
 
@@ -848,8 +935,14 @@ impl<M: Mind> Stream<M> {
         }
     }
 
-    /// Resets KV/recurrent state back to the saved post-system-prompt base, injects a compact text recap of recent
-    /// exchanges/actions, and preserves the newest screen frame so the next step establishes a fresh `Region 0`.
+    /// Advancing Sawtooth Compaction ("Upper Sash" + "Lower Sash"):
+    /// - Normally rewinds KV/recurrent state to the moving `episode_slot`, promotes the completed Lower Sash text
+    ///   (user requests, tool outputs, collapsed actions, and real assistant replies — zero screenshots) into the
+    ///   Upper Sash, and advances `episode_slot`.
+    /// - When the text-only Upper Sash itself hits `effective_upper_limit`, rolls back to `base_slot`, injects a
+    ///   structured session handoff (goal, active app, conversation, failed approaches, recent actions), and resets
+    ///   `episode_slot` right after it.
+    /// - Always preserves the newest screen frame in `self.slot` so the next step establishes a fresh `Region 0`.
     fn compact(&mut self, mid_task: bool, now: f64) -> Result<()> {
         if self.slot.is_none() {
             if let Some(ready) = self.encoded.take() {
@@ -864,7 +957,23 @@ impl<M: Mind> Stream<M> {
         if let Some(r) = &mut self.recorder {
             r.line(json!({ "compact": mid_task }))?;
         }
-        self.mind.restart()?;
+
+        let trigger_limit = if mid_task { self.set.compact_hard_tokens } else { self.set.compact_idle_tokens };
+        let upper_limit = self.effective_upper_limit(trigger_limit);
+        let ep_tokens = self.mind.episode_tokens();
+        let full_reset = ep_tokens > self.base_tokens && ep_tokens >= upper_limit;
+
+        let ep_dialogue = std::mem::take(&mut self.ep_dialogue);
+        let ep_actions = std::mem::take(&mut self.ep_actions);
+
+        if full_reset {
+            self.mind.restart()?;
+            self.full_compactions += 1;
+        } else {
+            self.mind.restart_episode()?;
+            self.episode_compactions += 1;
+        }
+
         self.stood = Stood { input: false, text: false, owed: "" };
         self.regions = vec![Some(Rect::FULL)];
         self.shown = Diff::new(UNIT, self.set.diff_threshold, if self.set.frame_mode == FrameMode::Regions { usize::MAX } else { self.set.budget }).without_moves();
@@ -884,28 +993,115 @@ impl<M: Mind> Stream<M> {
         self.suppress_idle_open = !mid_task;
         self.news = mid_task;
 
-        let mut lines: Vec<String> = vec![];
-        if mid_task {
-            lines.push("Context compacted mid-task (older screenshots cleared). Continue the current task using the fresh screen below.".into());
+        // 1. Commit the promoted episode (or structured session rollup on full_reset) into the Upper Sash,
+        // ending cleanly on `<|im_end|>\n` so `set_episode()` snapshots a closed turn boundary.
+        let mut upper_ids: Vec<u32> = vec![];
+        if full_reset {
+            let mut lines: Vec<String> = vec!["Context compacted (older screenshots cleared). Session handoff:".into()];
             if let Some(goal) = &self.current_goal {
-                lines.push(format!("Current goal: {goal}"));
+                lines.push(format!("Current goal: {}", sanitize_chat_tags(goal)));
             }
-        } else {
-            lines.push("Context compacted (older screenshots cleared). Recent conversation:".into());
-        }
-        if let Some(app) = &self.active_app {
-            lines.push(format!("Active app: {app}"));
-        }
-        for item in &self.conversation {
-            lines.push(format!("- {item}"));
-        }
-        if !self.action_history.is_empty() {
-            lines.push("Recent actions:".into());
-            for item in &self.action_history {
-                lines.push(format!("- {item}"));
+            if let Some(app) = &self.active_app {
+                lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
             }
+            if !self.conversation.is_empty() {
+                lines.push("Recent conversation:".into());
+                for item in &self.conversation {
+                    lines.push(format!("- {}", sanitize_chat_tags(item)));
+                }
+            }
+            if !self.failed_approaches.is_empty() {
+                lines.push("Failed / refused approaches (avoid repeating):".into());
+                for item in &self.failed_approaches {
+                    lines.push(format!("- {}", sanitize_chat_tags(item)));
+                }
+            }
+            if !self.action_history.is_empty() {
+                lines.push("Recent actions:".into());
+                for item in &self.action_history {
+                    lines.push(format!("- {}", sanitize_chat_tags(item)));
+                }
+            }
+            if lines.len() > 1 {
+                upper_ids.extend(self.tok.scaffold(&format!("{START}user\n")));
+                upper_ids.extend(self.tok.text(&lines.join("\n")));
+                upper_ids.extend(self.tok.scaffold(END));
+            }
+        } else if !ep_dialogue.is_empty() || !ep_actions.is_empty() {
+            self.episode_seq += 1;
+            let mut user_lines: Vec<String> = vec![format!("Context compacted (older screenshots cleared). Episode {}:", self.episode_seq)];
+            if let Some(app) = &self.active_app {
+                user_lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
+            }
+            let flush_user = |ids: &mut Vec<u32>, lines: &mut Vec<String>, tok: &Tokenizer| {
+                if !lines.is_empty() {
+                    ids.extend(tok.scaffold(&format!("{START}user\n")));
+                    ids.extend(tok.text(&lines.join("\n")));
+                    ids.extend(tok.scaffold(END));
+                    lines.clear();
+                }
+            };
+            let mut actions_pending = collapse_actions(&ep_actions);
+            for entry in ep_dialogue {
+                match entry {
+                    EpisodeEntry::User(s) => user_lines.push(format!("- User: {}", sanitize_chat_tags(&s))),
+                    EpisodeEntry::UserSpoken(s) => user_lines.push(format!("- User (spoken): {}", sanitize_chat_tags(&s))),
+                    EpisodeEntry::UserCanvas(s) => user_lines.push(format!("- User (canvas): {}", sanitize_chat_tags(&s))),
+                    EpisodeEntry::ToolOutput(s) => user_lines.push(format!("- Tool output: {}", sanitize_chat_tags(&s))),
+                    EpisodeEntry::Refused(s) => user_lines.push(format!("- Refused: {}", sanitize_chat_tags(&s))),
+                    EpisodeEntry::Assistant(s) => {
+                        let clean = sanitize_chat_tags(&s);
+                        if !clean.trim().is_empty() {
+                            if let Some(acts) = actions_pending.take() {
+                                user_lines.push(format!("- Actions: {acts}"));
+                            }
+                            if user_lines.is_empty() {
+                                user_lines.push(format!("Episode {} continuation:", self.episode_seq));
+                            }
+                            flush_user(&mut upper_ids, &mut user_lines, &self.tok);
+                            upper_ids.extend(self.tok.scaffold(&format!("{START}assistant\n<think></think>")));
+                            upper_ids.extend(self.tok.text(clean.trim()));
+                            upper_ids.extend(self.tok.scaffold(END));
+                        }
+                    }
+                }
+            }
+            if let Some(acts) = actions_pending.take() {
+                user_lines.push(format!("- Actions: {acts}"));
+            }
+            flush_user(&mut upper_ids, &mut user_lines, &self.tok);
         }
-        if lines.len() > 1 || mid_task {
+
+        if !upper_ids.is_empty() {
+            self.read(&[Part::Text(upper_ids)])?;
+            self.mind.set_episode()?;
+        }
+
+        // 2. For mid-task compaction, open the fresh Lower Sash user turn with an ephemeral continuation cue
+        // (goal + immediate recent actions + failed approaches) right before the fresh `Region 0` screen. Because
+        // this sits after `episode_slot`, it will not accumulate across future sawtooth rewinds.
+        if mid_task {
+            let mut lines: Vec<String> = vec![
+                "Context compacted mid-task (older screenshots cleared). Continue the current task using the fresh screen below.".into(),
+            ];
+            if let Some(goal) = &self.current_goal {
+                lines.push(format!("Current goal: {}", sanitize_chat_tags(goal)));
+            }
+            if let Some(app) = &self.active_app {
+                lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
+            }
+            if !self.failed_approaches.is_empty() {
+                lines.push("Avoid repeating (previously failed/refused):".into());
+                for item in self.failed_approaches.iter().rev().take(3).rev() {
+                    lines.push(format!("- {}", sanitize_chat_tags(item)));
+                }
+            }
+            if !self.action_history.is_empty() {
+                lines.push("Recent actions:".into());
+                for item in self.action_history.iter().rev().take(4).rev() {
+                    lines.push(format!("- {}", sanitize_chat_tags(item)));
+                }
+            }
             let mut ids = vec![];
             self.input(&mut ids, true);
             ids.extend(self.tok.text(&lines.join("\n")));
@@ -936,12 +1132,16 @@ impl<M: Mind> Stream<M> {
             match self.said.pop_front() {
                 Some(Said::Typed(words)) => {
                     if !self.heard_buf.trim().is_empty() {
-                        let flushed = clip(self.heard_buf.trim(), 240);
+                        let ep_flushed = clip(self.heard_buf.trim(), 600);
+                        let flushed = clip(self.heard_buf.trim(), 360);
+                        self.ep_dialogue.push(EpisodeEntry::UserSpoken(ep_flushed));
                         self.push_conversation(format!("User (spoken): {flushed}"));
                         self.heard_buf.clear();
                     }
-                    let clipped = clip(&words, 240);
+                    let ep_clipped = clip(&words, 600);
+                    let clipped = clip(&words, 360);
                     self.maybe_set_goal(&clipped);
+                    self.ep_dialogue.push(EpisodeEntry::User(ep_clipped));
                     self.push_conversation(format!("User: {clipped}"));
                     self.input(&mut ids, true);
                     ids.extend(self.tok.text(&words));
@@ -959,7 +1159,9 @@ impl<M: Mind> Stream<M> {
                 }
                 Some(Said::CanvasEvent { id, event, data }) => {
                     if !self.heard_buf.trim().is_empty() {
-                        let flushed = clip(self.heard_buf.trim(), 240);
+                        let ep_flushed = clip(self.heard_buf.trim(), 600);
+                        let flushed = clip(self.heard_buf.trim(), 360);
+                        self.ep_dialogue.push(EpisodeEntry::UserSpoken(ep_flushed));
                         self.push_conversation(format!("User (spoken): {flushed}"));
                         self.heard_buf.clear();
                     }
@@ -968,7 +1170,8 @@ impl<M: Mind> Stream<M> {
                     } else {
                         format!("[Canvas #{id} event={event:?}]: {}", clip(&data, 600))
                     };
-                    self.push_conversation(format!("User (canvas): {}", clip(&msg, 240)));
+                    self.ep_dialogue.push(EpisodeEntry::UserCanvas(clip(&msg, 600)));
+                    self.push_conversation(format!("User (canvas): {}", clip(&msg, 360)));
                     self.input(&mut ids, true);
                     ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
@@ -1261,7 +1464,8 @@ impl<M: Mind> Stream<M> {
             turn.interjected = true;
             let partial = std::mem::take(&mut self.heard_buf);
             if !partial.trim().is_empty() {
-                self.push_conversation(format!("User (spoken, interrupted): {}", clip(partial.trim(), 240)));
+                self.ep_dialogue.push(EpisodeEntry::UserSpoken(clip(partial.trim(), 600)));
+                self.push_conversation(format!("User (spoken, interrupted): {}", clip(partial.trim(), 360)));
             }
             self.hearing = false;
             self.active = true;
@@ -1435,6 +1639,7 @@ impl<M: Mind> Stream<M> {
                                 self.repeat_cycle = cycle;
                                 turn.repeat_warned = true;
                                 out.push(Out::Cancelled(format!("repeated {}", action.short())));
+                                self.push_failed(format!("Repeated loop blocked: {desc}"));
                                 let msg = if period == 1 {
                                     format!(
                                         "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
@@ -1518,9 +1723,11 @@ impl<M: Mind> Stream<M> {
             self.stood = Stood { input: false, text: false, owed };
             let said = std::mem::take(&mut self.turn_said);
             if !said.trim().is_empty() {
-                self.push_conversation(format!("Assistant: {}", clip(said.trim(), 240)));
+                self.ep_dialogue.push(EpisodeEntry::Assistant(clip(said.trim(), 600)));
+                self.push_conversation(format!("Assistant: {}", clip(said.trim(), 360)));
             }
             for act in turn.actions.drain(..) {
+                self.ep_actions.push(act.clone());
                 self.push_action(format!("Action: {act}"));
             }
             out.push(Out::End);
@@ -1758,6 +1965,41 @@ fn clip(s: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// Neutralizes literal Qwen4 control tag substrings before re-injecting text into Upper Sash episodes so user or
+/// tool strings can never corrupt chat turn framing.
+fn sanitize_chat_tags(s: &str) -> String {
+    s.replace("<|im_start|>", "[im_start]")
+        .replace("<|im_end|>", "[im_end]")
+        .replace("<think>", "[think]")
+        .replace("</think>", "[/think]")
+        .replace("<tool_call>", "[tool_call]")
+        .replace("</tool_call>", "[/tool_call]")
+}
+
+/// Run-length collapses consecutive identical actions (e.g. `scroll 0 -3 (×4)`) and joins them into a compact
+/// single-line summary for Upper Sash episodes.
+fn collapse_actions(actions: &[String]) -> Option<String> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = vec![];
+    let mut i = 0;
+    while i < actions.len() {
+        let mut j = i + 1;
+        while j < actions.len() && actions[j] == actions[i] {
+            j += 1;
+        }
+        let n = j - i;
+        if n > 1 {
+            parts.push(format!("{} (x{n})", sanitize_chat_tags(&actions[i])));
+        } else {
+            parts.push(sanitize_chat_tags(&actions[i]));
+        }
+        i = j;
+    }
+    Some(clip(&parts.join("; "), 400))
 }
 
 /// Average difference, 0 to 255, in a small area around a point. The two pictures may differ in size.

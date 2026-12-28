@@ -400,7 +400,7 @@ impl CudaState {
     }
 }
 
-/// Free-list `keep + 1` GPU snapshot pool (8 rollback slots + 1 dedicated permanent `base` slot).
+/// Free-list `keep + 2` GPU snapshot pool (8 rollback slots + 1 permanent `base` slot + 1 moving `episode` slot).
 /// Never indexes by `id % keep`, preventing silent slot collisions across nested rollbacks and evictions.
 pub struct CudaSnapshotPool {
     dev: CudaDevice,
@@ -408,6 +408,7 @@ pub struct CudaSnapshotPool {
     slots: Vec<CudaSlice<u8>>,
     free_slots: Vec<usize>,
     base_slot: CudaSlice<u8>,
+    episode_slot: CudaSlice<u8>,
 }
 
 impl CudaSnapshotPool {
@@ -420,8 +421,9 @@ impl CudaSnapshotPool {
             slots.push(state.dev.alloc_zeros::<u8>(bytes)?);
         }
         let base_slot = state.dev.alloc_zeros::<u8>(bytes)?;
+        let episode_slot = state.dev.alloc_zeros::<u8>(bytes)?;
         let free_slots = (0..keep).rev().collect();
-        Ok(Self { dev: state.dev.clone(), bytes, slots, free_slots, base_slot })
+        Ok(Self { dev: state.dev.clone(), bytes, slots, free_slots, base_slot, episode_slot })
     }
 
     pub fn free_count(&self) -> usize {
@@ -464,6 +466,16 @@ impl CudaSnapshotPool {
     /// 1 single async D2D copy from `base_slot` back into `state.active_buf` (active pointer unchanged!).
     pub fn restore_base(&self, state: &mut CudaState) -> Result<()> {
         copy_d2d(&self.dev, &self.base_slot, &mut state.active_buf, self.bytes)
+    }
+
+    /// 1 single async D2D copy from `state.active_buf` into the dedicated moving `episode_slot`.
+    pub fn save_episode(&mut self, state: &CudaState) -> Result<()> {
+        copy_d2d(&self.dev, &state.active_buf, &mut self.episode_slot, self.bytes)
+    }
+
+    /// 1 single async D2D copy from `episode_slot` back into `state.active_buf` (active pointer unchanged!).
+    pub fn restore_episode(&self, state: &mut CudaState) -> Result<()> {
+        copy_d2d(&self.dev, &self.episode_slot, &mut state.active_buf, self.bytes)
     }
 }
 
