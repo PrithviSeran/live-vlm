@@ -119,7 +119,7 @@ cat > "$JOBS_JSON" <<EOF
     "samples": "$SAMPLES",
     "screens": "$TRAIN_DIR",
     "values": "$VALUES",
-    "pictures": 0.08
+    "pictures": 0.10
   },
   {
     "what": "sft",
