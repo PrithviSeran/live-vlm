@@ -1,4 +1,4 @@
-//! Static 32k KV slab, flat contiguous fixed-state buffer, and free-list `8+1` snapshot pool (Stage P2.5).
+//! Static KV slab (default 106,496 tokens on Qwen4), flat contiguous fixed-state buffer, and free-list `8+1` snapshot pool (Stage P2.5).
 //!
 //! All recurrent memories, conv histories, Layer-1 Ngram conv history, and attention tail rows live inside ONE
 //! contiguous `active_buf` (~64.6 MB on Qwen4) so every `Session::snapshot`, `rollback`, `set_base`, and `restart`

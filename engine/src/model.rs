@@ -1064,7 +1064,9 @@ impl Model {
 
     /// The state before anything has been read.
     pub fn start(&self) -> Result<State> {
-        let default_cap = if self.config.vocab_size > 10_000 { 32_768 } else { 4_096 };
+        // 106,496 tokens cleanly exceeds `Settings::with_live().compact_hard_tokens` (96,000) with >10K headroom
+        // (~2.4 GB BF16 across Qwen4-35B-A3B's 10 attention layers on H200; 30 recurrent layers are O(1)).
+        let default_cap = if self.config.vocab_size > 10_000 { 106_496 } else { 4_096 };
         self.start_with_cap(default_cap)
     }
 
