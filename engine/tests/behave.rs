@@ -834,3 +834,61 @@ fn behave_multi_turn_zoom_replays_zoom_and_grades_region_click() {
     assert!(trace.steps[0].grade.right, "expected post-zoom region=1 click to pass: {:?}", trace.steps[0]);
     assert_eq!(trace.steps[0].zoom_calls, 1);
 }
+
+#[test]
+fn expect_zoom_exports_two_step_teacher_forced_zoom_trajectory() {
+    // 2-step SFT trajectory: Step 0 Expect::Zoom -> Stream injects Zoomed region 1 -> Step 1 Expect::Click localizes to region=1!
+    let s0 = screen(&[(300, 200, 32, 32, 230)]);
+    let loaded = LoadedCase {
+        case: Case {
+            name: "sft-zoom-traj".into(),
+            axis: "e7_real_zoom".into(),
+            tags: vec!["e7".into(), "foveated_zoom".into()],
+            task: "Click the tiny bright box.".into(),
+            steps: vec![
+                Step {
+                    screen: "s0.png".into(),
+                    pre_frames: vec![],
+                    typed: None,
+                    heard: None,
+                    refuse_action: None,
+                    expect: Expect::Zoom([229, 255, 429, 455]),
+                },
+                Step {
+                    screen: "s0.png".into(),
+                    pre_frames: vec![],
+                    typed: None,
+                    heard: None,
+                    refuse_action: None,
+                    expect: Expect::Click([296, 196, 336, 236]),
+                },
+            ],
+        },
+        screens: vec![s0.clone(), s0.clone()],
+        pre_frames: vec![vec![], vec![]],
+        active_size: (s0.width, s0.height),
+        native_screens: None,
+    };
+    let mind = Scripted::new(
+        tok(),
+        Box::new(|_| "</think><|im_end|>".into()),
+        Speeds::TARGET,
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let set = Settings { allow_zoom: true, ..Settings::default() };
+    let out = run_loaded(mind, tok(), &prompt::tokens(&tok()), set, &loaded, Shown::Regions).unwrap();
+    assert_eq!(out.stopped, None);
+    assert_eq!(out.answers.len(), 2, "expected 2 recorded SFT steps (zoom + click)");
+    // Step 1's active regions must contain Zoomed region 1, and its `before` items must include Item::Zoom!
+    assert_eq!(out.answers[1].regions.len(), 2, "expected Region 0 + Zoomed region 1: {:?}", out.answers[1].regions);
+    assert!(out.answers[1].regions[1].unwrap().zoomed);
+    assert!(
+        out.answers[1].before.iter().any(|it| matches!(it, Item::Zoom { .. })),
+        "expected Item::Zoom in step 1's before record"
+    );
+    // And Expect::Click::tokens_in must localize Step 1 into region=1!
+    let step1_toks = loaded.case.steps[1].expect.tokens_in(&tok(), s0.width, s0.height, &out.answers[1].regions, true);
+    let step1_text = tok().decode(&step1_toks);
+    assert!(step1_text.contains("<parameter=region>\n1\n</parameter>"), "expected region=1 target, got:\n{step1_text}");
+}

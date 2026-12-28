@@ -235,12 +235,15 @@ class Reader:
 
     def use(self, samples, screens):
         """Which of the engine's files to read, and where its screens are."""
-        samples = json.loads(Path(samples).read_text())
+        samples_path = Path(samples)
+        samples = json.loads(samples_path.read_text())
         self.marks, self.cases, self.screens = samples["marks"], samples["cases"], Path(screens)
+        self.samples_dir = samples_path.parent
         self.rgb.cache_clear()
         self.patches.cache_clear()
         self.whole.cache_clear()
         self.see_crop.cache_clear()
+        self.see_zoom_png.cache_clear()
         if self.max_thought:
             self.marks["max_thought"] = self.max_thought
 
@@ -328,6 +331,15 @@ class Reader:
         visual = self.model.model.visual
         return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
 
+    @functools.lru_cache(maxsize=256)
+    @torch.no_grad()
+    def see_zoom_png(self, rel_path):
+        """Encodes an exported bit-exact zoomed crop PNG (`zoom_crops/...`) as a standalone ViT image."""
+        arr_u8 = np.asarray(Image.open(self.samples_dir / rel_path).convert("RGB"), dtype=np.uint8)
+        pixels, rows, cols = self._pack_patches(arr_u8)
+        visual = self.model.model.visual
+        return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
+
     @torch.no_grad()
     def see(self, name, squares):
         """The encoder's values for these squares of a screen, given those squares and nothing around them, each at
@@ -375,6 +387,13 @@ class Reader:
             assert piece["at"] + moved == at, f"{case['name']} moment {moment['step']}: a piece starts at {piece['at'] + moved}, after pieces that end at {at}"
             if "t" in piece:
                 text(piece["t"])
+            elif "zoom_png" in piece:
+                c_sq, r_sq = int(piece["cols"]), int(piece["rows"])
+                last = len(ids)
+                ids.extend([self.marks["image"]] * (r_sq * c_sq))
+                places.extend([at, at + r, at + c] for r in range(r_sq) for c in range(c_sq))
+                values.append(self.see_zoom_png(piece["zoom_png"]).to(embed.weight.dtype))
+                at += max(r_sq, c_sq)
             elif "rect" in piece:
                 x0, y0, x1, y1 = piece["rect"]
                 unit = self.marks["unit"]
@@ -499,10 +518,12 @@ def check(r, a):
                 name = f"{case['name']}.{way}.{moment['step']}"
                 if f"{name}.scores" not in key:
                     continue
-                pictures = [p for p in moment["pieces"] if "p" in p]
+                pictures = [p for p in moment["pieces"] if "p" in p or "zoom_png" in p]
                 for n, piece in enumerate(pictures):
                     want = key[f"{name}.picture.{n}"]
-                    if "rect" in piece:
+                    if "zoom_png" in piece:
+                        got = r.see_zoom_png(piece["zoom_png"]).float().cpu()
+                    elif "rect" in piece:
                         got = r.see_crop(case["screens"][piece["p"]], tuple(piece["rect"])).float().cpu()
                     else:
                         got = r.see(case["screens"][piece["p"]], piece["s"]).float().cpu()
@@ -979,6 +1000,8 @@ def sft_target(r, moment, preserve_think=False):
 def sft_piece_tokens(piece, unit, total_squares):
     if "t" in piece:
         return len(piece["t"])
+    if "zoom_png" in piece:
+        return int(piece["cols"]) * int(piece["rows"])
     if "rect" in piece:
         x0, y0, x1, y1 = piece["rect"]
         return ((x1 - x0) // unit) * ((y1 - y0) // unit)
@@ -987,7 +1010,7 @@ def sft_piece_tokens(piece, unit, total_squares):
 
 def sft_learned_from(moment, total_more, unit, total_squares):
     pieces = moment["pieces"]
-    newest = max(i for i, p in enumerate(pieces) if "p" in p)
+    newest = max(i for i, p in enumerate(pieces) if "p" in p or "zoom_png" in p)
     return sum(sft_piece_tokens(p, unit, total_squares) for p in pieces[newest:]) + total_more
 
 

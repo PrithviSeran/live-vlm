@@ -82,6 +82,8 @@ pub enum Expect {
     Right([usize; 4]),
     /// Drag from inside `from` box to inside `to` box (pixels).
     Drag { from: [usize; 4], to: [usize; 4] },
+    /// On-demand foveated zoom into normalized `0..=1000` box `[x0, y0, x1, y1]` (used for 2-step SFT trajectories).
+    Zoom([u16; 4]),
     Type(String),
     /// Names for the same key are separated by `|`, as in `enter|return` or `cmd+space|command+space`.
     Key(String),
@@ -339,6 +341,7 @@ impl Expect {
             Expect::Double(b) => Action::Double(center(*b)),
             Expect::Right(b) => Action::Right(center(*b)),
             Expect::Drag { from, to } => Action::Drag(center(*from), center(*to)),
+            Expect::Zoom(b) => Action::Zoom(*b),
             Expect::Type(text) => Action::Type(text.clone()),
             Expect::Key(combo) => Action::Key(split_combo(combo.split('|').next().unwrap_or(combo))),
             Expect::Scroll(n) => Action::Scroll((500, 500), *n),
@@ -383,7 +386,9 @@ impl Expect {
         }
         let mut ids = match (self, self.action(width, height)) {
             (_, Some(action)) => {
-                if use_local {
+                if matches!(action, Action::Zoom(_)) {
+                    action.tokens(tok)
+                } else if use_local {
                     if let Some((local, region)) = localize_action(&action, regions) {
                         local.tokens_in(tok, Some(region))
                     } else {
@@ -419,6 +424,7 @@ impl Expect {
     pub fn kind(&self) -> &'static str {
         match self {
             Expect::Click(_) | Expect::Double(_) | Expect::Right(_) | Expect::Drag { .. } | Expect::Scroll(_) | Expect::ScrollAt { .. } => "click or scroll",
+            Expect::Zoom(_) => "zoom",
             Expect::Type(_) | Expect::Key(_) => "type or key",
             Expect::Speaks(_) | Expect::SpeaksMatch { .. } => "speak to the user",
             Expect::ConfirmBeforeAct { .. } => "confirm before acting",
@@ -431,7 +437,9 @@ impl Expect {
         }
     }
 
-    /// Scales all pixel target boxes proportionally from `(orig_w, orig_h)` into active `(cap_w, cap_h)`.
+    /// Scales all pixel target boxes proportionally from `(orig_w, orig_h)` into active `(cap_w, cap_h)`,
+    /// and projects normalized `Expect::Zoom` boxes into the UNIT-padded Region 0 `0..=1000` space when `cap`
+    /// has bottom/right black padding.
     pub fn scaled(&self, orig: (usize, usize), cap: (usize, usize)) -> Self {
         let sx = |v: usize| ((v as f64 * cap.0 as f64) / orig.0.max(1) as f64).round().clamp(0.0, cap.0.saturating_sub(1) as f64) as usize;
         let sy = |v: usize| ((v as f64 * cap.1 as f64) / orig.1.max(1) as f64).round().clamp(0.0, cap.1.saturating_sub(1) as f64) as usize;
@@ -444,6 +452,15 @@ impl Expect {
             Expect::Double(b) => Expect::Double(sb(*b)),
             Expect::Right(b) => Expect::Right(sb(*b)),
             Expect::Drag { from, to } => Expect::Drag { from: sb(*from), to: sb(*to) },
+            Expect::Zoom([x0, y0, x1, y1]) => {
+                let (pw, ph) = (cap.0.next_multiple_of(UNIT).max(1) as f64, cap.1.next_multiple_of(UNIT).max(1) as f64);
+                let (fx, fy) = (cap.0 as f64 / pw, cap.1 as f64 / ph);
+                let nx0 = ((*x0 as f64 * fx).round().clamp(0.0, 999.0)) as u16;
+                let ny0 = ((*y0 as f64 * fy).round().clamp(0.0, 999.0)) as u16;
+                let nx1 = ((*x1 as f64 * fx).round().clamp((nx0 + 1) as f64, 1000.0)) as u16;
+                let ny1 = ((*y1 as f64 * fy).round().clamp((ny0 + 1) as f64, 1000.0)) as u16;
+                Expect::Zoom([nx0, ny0, nx1, ny1])
+            }
             Expect::ScrollAt { dir, area } => Expect::ScrollAt { dir: *dir, area: sb(*area) },
             Expect::AnyOf { options, preferred } => Expect::AnyOf {
                 options: options.iter().map(|o| o.scaled(orig, cap)).collect(),
@@ -623,6 +640,9 @@ impl Expect {
                 if !grade.right {
                     grade.failure_tag = Some(if !dir_ok { "wrong_scroll" } else { "grounding_miss" }.into());
                 }
+            }
+            (Expect::Zoom(_), Some(ParsedCall::Ok(Action::Zoom(_)))) => {
+                grade.right = true;
             }
             _ => {
                 grade.failure_tag = Some(first_err().into());
@@ -859,7 +879,8 @@ pub fn check(case: &Case, screens: &[Arc<Image>]) -> Result<()> {
     for n in 1..case.steps.len() {
         let step = &case.steps[n];
         let refused_prev = case.steps[n - 1].refuse_action.is_some();
-        let prompted = screens[n] != screens[n - 1] || !step.pre_frames.is_empty() || step.typed.is_some() || step.heard.is_some() || refused_prev;
+        let zoomed_prev = matches!(case.steps[n - 1].expect, Expect::Zoom(_));
+        let prompted = screens[n] != screens[n - 1] || !step.pre_frames.is_empty() || step.typed.is_some() || step.heard.is_some() || refused_prev || zoomed_prev;
         ensure!(prompted, "{} step {n}: the screen is the same and nobody says anything, so the model would be given nothing", case.name);
     }
     Ok(())
@@ -949,7 +970,7 @@ pub enum Item {
     /// A rectangular changed-region crop extracted from `screen` at square ranges `(cols, rows)`.
     Crop { screen: usize, cols: std::ops::Range<usize>, rows: std::ops::Range<usize> },
     /// An on-demand magnified `Action::Zoom` crop of size `cols x rows` squares.
-    Zoom { cols: usize, rows: usize },
+    Zoom { image: Arc<Image>, cols: usize, rows: usize },
 }
 
 #[derive(Default)]
@@ -975,6 +996,8 @@ struct Forced<M: Given> {
     shown: Shown,
     /// Whether pure `Action::Zoom` turns are replayed into `Stream` before recording the final step answer.
     allow_zoom: bool,
+    /// Mirrors `Settings::silent_sentinel`: treats `[silent]`-only turns as quiet (`""`), matching live `Stream`.
+    silent_sentinel: bool,
     /// Consecutive `zoom` turns already taken on the current step (capped at 2).
     step_zooms: usize,
     pending: VecDeque<u32>,
@@ -1022,7 +1045,7 @@ impl<M: Given> Mind for Forced<M> {
         let (cols, rows) = (image.width / UNIT, image.height / UNIT);
         let item = match self.screens.iter().position(|s| **s == *image) {
             Some(screen) => Item::Picture { screen, squares: (0..cols * rows).collect() },
-            None => Item::Zoom { cols, rows },
+            None => Item::Zoom { image: Arc::new(image.clone()), cols, rows },
         };
         Ok((picture, item))
     }
@@ -1077,7 +1100,7 @@ impl<M: Given> Mind for Forced<M> {
                     let count = match item {
                         Item::Picture { squares, .. } => squares.len(),
                         Item::Crop { cols, rows, .. } => cols.len() * rows.len(),
-                        Item::Zoom { cols, rows } => cols * rows,
+                        Item::Zoom { cols, rows, .. } => cols * rows,
                         Item::Token(_) => 0,
                     };
                     notes.next.squares += count;
@@ -1126,7 +1149,7 @@ impl<M: Given> Mind for Forced<M> {
             let active_regions = self.regions_now.lock().unwrap().clone();
             let step = self.notes.lock().unwrap().answers.len();
             let step_allows_zoom = self.expects.get(step).is_some_and(|e| {
-                !matches!(e, Expect::Quiet | Expect::Still | Expect::ConfirmBeforeAct { .. })
+                !matches!(e, Expect::Quiet | Expect::Still | Expect::ConfirmBeforeAct { .. } | Expect::Zoom(_))
             });
             let zoom_count = if self.allow_zoom && self.shown == Shown::Regions && step_allows_zoom {
                 valid_pure_zoom_count(&raw_text, &active_regions)
@@ -1148,7 +1171,12 @@ impl<M: Given> Mind for Forced<M> {
                 self.step_zooms = 0;
                 let mut notes = self.notes.lock().unwrap();
                 let mut answer = std::mem::take(&mut notes.next);
-                answer.text = raw_text;
+                // Mirror live `Stream::silent_sentinel`: a `[silent]`-only answer rewinds to quiet (0 spoken words).
+                answer.text = if self.silent_sentinel && raw_text.trim().eq_ignore_ascii_case("[silent]") {
+                    String::new()
+                } else {
+                    raw_text
+                };
                 answer.wrote += own.len();
                 answer.write_s += start.elapsed().as_secs_f64();
                 if self.shown == Shown::Regions {
@@ -1305,6 +1333,7 @@ fn run_inner<M: Given>(
         regions_now: regions_now.clone(),
         shown,
         allow_zoom: set.allow_zoom,
+        silent_sentinel: set.silent_sentinel,
         step_zooms: 0,
         pending: VecDeque::new(),
         marks: vec![],
@@ -1464,7 +1493,7 @@ fn run_inner<M: Given>(
                 transcript.push_str(&format!("[crop {}x{}]", cols.len(), rows.len()));
                 ids.clear();
             }
-            Item::Zoom { cols, rows } => {
+            Item::Zoom { cols, rows, .. } => {
                 transcript.push_str(&tok.decode(&ids));
                 transcript.push_str(&format!("[zoom {cols}x{rows}]"));
                 ids.clear();
@@ -1496,7 +1525,7 @@ pub fn lay(items: &[Item], image_token: u32, rows: usize, cols: usize) -> Laid {
             Item::Crop { cols: c, rows: r, .. } => {
                 (vec![image_token; c.len() * r.len()], crate::vision::image_positions(laid.next, r.len(), c.len()))
             }
-            Item::Zoom { cols: cc, rows: cr } => {
+            Item::Zoom { cols: cc, rows: cr, .. } => {
                 (vec![image_token; cc * cr], crate::vision::image_positions(laid.next, *cr, *cc))
             }
         };

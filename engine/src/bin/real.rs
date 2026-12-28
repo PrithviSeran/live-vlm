@@ -1205,7 +1205,12 @@ fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image
                 let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT)?;
                 out.push(Own::Image(session.encode(&l.vision.prepare(&crop)?)?));
             }
-            Item::Zoom { .. } => bail!("export/pieces_of does not support dynamic Item::Zoom"),
+            Item::Zoom { image, .. } => {
+                if !ids.is_empty() {
+                    out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
+                }
+                out.push(Own::Image(session.encode(&l.vision.prepare(image)?)?));
+            }
         }
     }
     if !ids.is_empty() {
@@ -1382,7 +1387,11 @@ fn export(
     } else {
         prompt::tokens_with_options(&tok, PromptMode::Squares, effort, pv_opts)
     };
-    let set = Settings { think_mode, ..Settings::default() };
+    let set = Settings { think_mode, allow_zoom: pv_opts.zoom && is_regions, ..Settings::default() };
+    let zoom_dir = out.parent().unwrap_or_else(|| Path::new(".")).join("zoom_crops");
+    if zoom_dir.exists() {
+        let _ = std::fs::remove_dir_all(&zoom_dir);
+    }
 
     let (mut all, mut key, mut moments) = (vec![], HashMap::new(), 0usize);
     for (n, raw) in behave::load_suite(cases)?.into_iter().enumerate() {
@@ -1482,7 +1491,18 @@ fn export(
                                 "at": laid.starts[i],
                             }));
                         }
-                        Item::Zoom { .. } => bail!("real export does not support dynamic Item::Zoom"),
+                        Item::Zoom { image, cols: cc, rows: cr } => {
+                            std::fs::create_dir_all(&zoom_dir)?;
+                            let rel = format!("zoom_crops/{}_{}_{}.png", case.name, k, i);
+                            let full_p = out.parent().unwrap_or_else(|| Path::new(".")).join(&rel);
+                            engine::recorder::save_png(&full_p, image)?;
+                            pieces.push(json!({
+                                "zoom_png": rel,
+                                "cols": cc,
+                                "rows": cr,
+                                "at": laid.starts[i],
+                            }));
+                        }
                     }
                 }
                 if !text.0.is_empty() {

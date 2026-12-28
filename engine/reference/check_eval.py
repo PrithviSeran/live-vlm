@@ -21,7 +21,7 @@ from typing import Any
 
 UNIT = 32
 EXPECT_KEYS = {
-    "click", "double", "right", "drag", "type", "key",
+    "click", "double", "right", "drag", "zoom", "type", "key",
     "scroll", "scroll_at", "speaks", "speaks_match",
     "confirm_before_act", "any_of",
 }
@@ -122,6 +122,11 @@ def validate_expect(expect: Any, w: int, h: int, ctx: str, errors: list[str]) ->
         return
     if k in ("click", "double", "right"):
         check_box(v, w, h, f"{ctx}.{k}", errors)
+    elif k == "zoom":
+        if not (isinstance(v, list) and len(v) == 4 and all(is_int(x) for x in v) and 0 <= v[0] < v[2] <= 1000 and 0 <= v[1] < v[3] <= 1000):
+            errors.append(f"{ctx}.zoom: must be [x0, y0, x1, y1] ints with x0<x1 and y0<y1 in 0..=1000, got {v!r}")
+        elif (v[2] - v[0]) >= 850 and (v[3] - v[1]) >= 850:
+            errors.append(f"{ctx}.zoom: degenerate full-screen zoom box {v!r}")
     elif k == "drag":
         if not isinstance(v, dict) or "from" not in v or "to" not in v:
             errors.append(f"{ctx}.drag: requires 'from' and 'to' boxes")
@@ -244,8 +249,9 @@ def validate_suite(folder: Path, require_wav: bool = False) -> tuple[list[dict[s
                 cur_px_hash = img_pixel_hashes[img_name]
 
             refused_prev = si > 0 and bool(steps[si - 1].get("refuse_action"))
-            if si > 0 and cur_px_hash is not None and cur_px_hash == prev_px_hash and not pre_frames and not step.get("typed") and not step.get("heard") and not refused_prev:
-                errors.append(f"{ctx}: screen unchanged and no pre_frames/typed/heard/refuse_action input")
+            zoomed_prev = si > 0 and isinstance(steps[si - 1].get("expect"), dict) and "zoom" in steps[si - 1]["expect"]
+            if si > 0 and cur_px_hash is not None and cur_px_hash == prev_px_hash and not pre_frames and not step.get("typed") and not step.get("heard") and not refused_prev and not zoomed_prev:
+                errors.append(f"{ctx}: screen unchanged and no pre_frames/typed/heard/refuse_action/zoom input")
             prev_px_hash = cur_px_hash
 
             if step.get("typed"):
