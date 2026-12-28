@@ -88,7 +88,7 @@ fn fold(ids: Vec<u32>, config: &Config) -> Vec<u32> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let what = args.next().context("say what to do: inputs, match, behave, regions, compact-test, export, judge, around, where, speed or bench-kernels")?;
+    let what = args.next().context("say what to do: inputs, match, behave, regions, compact-test, export, rollout, judge, around, where, speed or bench-kernels")?;
     let mut o: HashMap<String, String> = HashMap::new();
     while let Some(a) = args.next() {
         let name = a.strip_prefix("--").with_context(|| format!("unknown option {a}"))?.to_string();
@@ -152,6 +152,22 @@ fn main() -> Result<()> {
             &or("prompt-variant", "stock"),
         ),
         "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
+        "rollout" => rollout(
+            &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
+            adapter.as_deref(),
+            Path::new(&get("samples")?),
+            Path::new(&get("screens")?),
+            Path::new(&get("out")?),
+            or("group", "4").parse()?,
+            or("temperature", "0.7").parse()?,
+            or("top-p", "0.95").parse()?,
+            or("max-tokens", "192").parse()?,
+            or("max-thought", "112").parse()?,
+            or("seed", "1").parse()?,
+            or("offset", "0").parse()?,
+            o.get("limit").map(|v| v.parse()).transpose()?,
+            or("only-last", "0") == "1",
+        ),
         "speed" => {
             let dev = or("device", "cpu");
             let dt = or("dtype", "f32");
@@ -163,7 +179,7 @@ fn main() -> Result<()> {
             }
         }
         "where" => parted(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
-        other => bail!("unknown command {other}: inputs, match, behave, regions, compact-test, export, judge, around, where, speed or bench-kernels"),
+        other => bail!("unknown command {other}: inputs, match, behave, regions, compact-test, export, rollout, judge, around, where, speed or bench-kernels"),
     }
 }
 
@@ -1465,12 +1481,15 @@ fn export(
                     pieces.push(json!({ "t": text.0, "at": text.1 }));
                 }
                 let right_tokens = step.expect.tokens_in(&tok, width, height, &answer.regions, is_regions);
+                let regions_json: Vec<Option<[u16; 4]>> = answer.regions.iter().map(|r| r.map(|x| x.box_1000)).collect();
                 list.push(json!({
                     "step": k,
                     "expect": step.expect,
                     "kind": step.expect.kind(),
                     "inside": inside[k],
                     "already_closed": already_closed,
+                    "regions": regions_json,
+                    "refuse_action": step.refuse_action,
                     "right": right_tokens,
                     "pieces": pieces,
                     "next": laid.next,
@@ -1515,6 +1534,265 @@ fn export(
         candle_core::safetensors::save(&key, &beside)?;
         println!("the engine's values for the first {values} cases -> {}", beside.display());
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- rollout (GRPO group sampler)
+
+/// Fast KV-prefix-cached group rollout sampler for Verifiable GRPO (`real rollout`).
+///
+/// Prefills each exported `regions` moment ONCE into a `Session`, saves it via `set_base()`, and samples
+/// `group` independent completions (`Pick::Random`) via `restart()` + `reseed()`, reusing the encoded ViT
+/// features and prefilled KV/DeltaNet state across all `group` rollouts. Writes crash-safe atomic JSON.
+#[allow(clippy::too_many_arguments)]
+fn rollout(
+    l: &Loaded,
+    adapter_path: Option<&Path>,
+    samples_path: &Path,
+    screens_dir: &Path,
+    out_path: &Path,
+    group: usize,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: usize,
+    max_thought: usize,
+    seed: u64,
+    offset: usize,
+    limit: Option<usize>,
+    only_last: bool,
+) -> Result<()> {
+    use serde_json::Value;
+    ensure!(group >= 1, "--group must be >= 1");
+    ensure!(temperature > 0.0, "--temperature must be > 0");
+    ensure!(max_tokens >= 8, "--max-tokens must be >= 8");
+
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(samples_path)?)?;
+    let unit = doc["marks"]["unit"].as_u64().context("missing marks.unit")? as usize;
+    let max_width = doc["marks"]["max_width"].as_u64().unwrap_or(0) as usize;
+    let image_token = l.config.image_token_id;
+    let close_id = l.tok.control("</think>")?;
+    let end_id = l.tok.control("<|im_end|>")?;
+    let vocab = l.config.text_config.vocab_size as u32;
+    let fold_id = |t: u32| if t < vocab { t } else { 2 + t % (vocab - 100) };
+    let close_folded = fold_id(close_id);
+    let end_folded = fold_id(end_id);
+    let adapter_str = adapter_path.map(|p| p.display().to_string()).unwrap_or_default();
+    let samples_str = samples_path.display().to_string();
+
+    let cases = doc["cases"].as_array().context("missing cases array")?;
+    let slice_end = limit.map_or(cases.len(), |lim| (offset + lim).min(cases.len()));
+    ensure!(offset <= cases.len(), "--offset {offset} > cases {}", cases.len());
+
+    // Resume from any existing partial rollout file after verifying header/config compatibility.
+    let mut rows: Vec<Value> = vec![];
+    let mut done: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    if out_path.exists() {
+        let prev: Value = serde_json::from_str(&std::fs::read_to_string(out_path)?)
+            .with_context(|| format!("failed to parse existing rollout file {}; remove or rename it to start fresh", out_path.display()))?;
+        ensure!(
+            prev["samples"].as_str() == Some(samples_str.as_str())
+                && prev["adapter"].as_str().unwrap_or("") == adapter_str
+                && prev["group"].as_u64() == Some(group as u64)
+                && prev["max_tokens"].as_u64() == Some(max_tokens as u64)
+                && prev["max_thought"].as_u64() == Some(max_thought as u64)
+                && prev["seed"].as_u64() == Some(seed)
+                && prev["temperature"].as_f64().is_some_and(|v| (v - temperature as f64).abs() < 1e-4)
+                && prev["top_p"].as_f64().is_some_and(|v| (v - top_p as f64).abs() < 1e-4),
+            "existing rollout file {} was created with a different adapter or sampling config; delete or rename it first",
+            out_path.display()
+        );
+        if let Some(arr) = prev["rollouts"].as_array() {
+            for item in arr {
+                if let (Some(cn), Some(st)) = (item["case"].as_str(), item["step"].as_u64()) {
+                    done.insert((cn.to_string(), st as usize));
+                    rows.push(item.clone());
+                }
+            }
+        }
+    }
+
+    let write_atomic = |rows: &[Value]| -> Result<()> {
+        let payload = serde_json::json!({
+            "samples": samples_str,
+            "adapter": adapter_str,
+            "group": group,
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": max_tokens,
+            "max_thought": max_thought,
+            "seed": seed,
+            "rollouts": rows,
+        });
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = out_path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(&payload)?)?;
+        std::fs::rename(&tmp, out_path)?;
+        Ok(())
+    };
+
+    // Allocate ONE reusable Session with an 8,192-token KV slab (saves ~3 GB cudaMalloc per moment
+    // and preserves CudaDecodePlan across every moment): `base` holds the clean empty state,
+    // and each moment's prefilled prefix is cached in a snapshot slot for all `group` rollouts.
+    let rollout_cap = if l.config.text_config.vocab_size > 10_000 { 8_192 } else { 4_096 };
+    let mut session = Session::new_with_cap(l.model.clone(), Some(l.vision.clone()), image_token, 1, rollout_cap)?;
+    session.set_base()?;
+
+    let start = Instant::now();
+    let mut generated_tokens = 0usize;
+    let mut moments_done = 0usize;
+    let pick = Pick::Random { temperature, top_p };
+
+    for (c_idx, case) in cases[offset..slice_end].iter().enumerate() {
+        let cname = case["name"].as_str().context("missing case.name")?;
+        let way = if case.get("regions").is_some() { "regions" } else { "squares" };
+        let moments = case[way].as_array().context("missing moments array")?;
+        let screen_names: Vec<&str> = case["screens"]
+            .as_array()
+            .context("missing case.screens")?
+            .iter()
+            .map(|v| v.as_str().context("screen name must be string"))
+            .collect::<Result<_>>()?;
+
+        // Lazily load & scale screens only if at least one moment in this case is pending.
+        let mut target_indices: Vec<usize> = if only_last {
+            vec![moments.len().saturating_sub(1)]
+        } else {
+            (0..moments.len()).collect()
+        };
+        target_indices.retain(|&m_idx| {
+            let st = moments[m_idx]["step"].as_u64().unwrap_or(m_idx as u64) as usize;
+            let kind = moments[m_idx]["kind"].as_str().unwrap_or("");
+            kind != "keep quiet" && kind != "no action" && !done.contains(&(cname.to_string(), st))
+        });
+        if target_indices.is_empty() {
+            continue;
+        }
+
+        let mut loaded_screens: Vec<Image> = Vec::with_capacity(screen_names.len());
+        for sn in &screen_names {
+            let raw = engine::recorder::decode_png(&std::fs::read(screens_dir.join(sn))?)?;
+            let cap_w = if max_width > 0 { max_width } else { raw.width };
+            let (scaled, _) = raw.downscale_max_width(cap_w, unit)?;
+            loaded_screens.push(scaled);
+        }
+
+        for m_idx in target_indices {
+            let moment = &moments[m_idx];
+            let step_id = moment["step"].as_u64().unwrap_or(m_idx as u64) as usize;
+            let already_closed = moment["already_closed"].as_bool().unwrap_or(false);
+            let pieces = moment["pieces"].as_array().context("missing moment.pieces")?;
+
+            // Reset to empty base state (preserving CudaDecodePlan) and prefill this moment ONCE.
+            session.restart()?;
+            for p in pieces {
+                if let Some(toks) = p.get("t").and_then(Value::as_array) {
+                    let ids: Vec<u32> = toks.iter().map(|v| fold_id(v.as_u64().unwrap_or(0) as u32)).collect();
+                    session.add_text(&ids)?;
+                } else if let Some(s_idx) = p.get("p").and_then(Value::as_u64) {
+                    let img = &loaded_screens[s_idx as usize];
+                    let enc = if let Some(rect) = p.get("rect").and_then(Value::as_array) {
+                        let x0 = rect[0].as_u64().unwrap_or(0) as usize / unit;
+                        let y0 = rect[1].as_u64().unwrap_or(0) as usize / unit;
+                        let x1 = rect[2].as_u64().unwrap_or(0) as usize / unit;
+                        let y1 = rect[3].as_u64().unwrap_or(0) as usize / unit;
+                        let crop = img.crop(x0..x1, y0..y1, unit)?;
+                        session.encode(&l.vision.prepare(&crop)?)?
+                    } else if let Some(sq) = p.get("s").and_then(Value::as_array) {
+                        let squares: Vec<usize> = sq.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
+                        session.encode(&l.vision.prepare_only(img, &squares)?)?
+                    } else {
+                        session.encode(&l.vision.prepare(img)?)?
+                    };
+                    session.add(&[Piece::Image(&enc)])?;
+                }
+            }
+            // Snapshot prefilled KV + Gated DeltaNet state once for all `group` rollouts.
+            let prefix_snap = session.snapshot();
+
+            let mut completions: Vec<Value> = Vec::with_capacity(group);
+            for g in 0..group {
+                if g > 0 {
+                    session.rollback(prefix_snap)?;
+                }
+                let r_seed = seed
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (((offset + c_idx) as u64) << 24)
+                    ^ ((step_id as u64) << 8)
+                    ^ (g as u64).wrapping_add(1);
+                session.reseed(r_seed);
+
+                let mut toks: Vec<u32> = Vec::with_capacity(max_tokens);
+                let mut old_logprobs: Vec<f32> = Vec::with_capacity(max_tokens);
+                let mut forced_close_idx: Option<usize> = None;
+                let mut in_thought = !already_closed;
+                let mut thought_toks = 0usize;
+                let mut hit_end = false;
+
+                for _ in 0..max_tokens {
+                    if in_thought && thought_toks >= max_thought {
+                        // Force-close runaway `<think>` so the model still emits its tool call within budget.
+                        forced_close_idx = Some(toks.len());
+                        session.add_text(&[close_folded])?;
+                        toks.push(close_folded);
+                        old_logprobs.push(0.0);
+                        in_thought = false;
+                        continue;
+                    }
+                    let (t, lp) = session.write_with_logprob(pick)?;
+                    toks.push(t);
+                    old_logprobs.push(lp);
+                    generated_tokens += 1;
+                    if t == end_folded {
+                        hit_end = true;
+                        break;
+                    }
+                    if in_thought {
+                        if t == close_folded {
+                            in_thought = false;
+                        } else {
+                            thought_toks += 1;
+                        }
+                    }
+                }
+                let decoded = l.tok.decode(&toks);
+                completions.push(serde_json::json!({
+                    "tokens": toks,
+                    "old_logprobs": old_logprobs,
+                    "forced_close_idx": forced_close_idx,
+                    "text": decoded,
+                    "thought_tokens": thought_toks,
+                    "finished": hit_end,
+                }));
+            }
+
+            rows.push(serde_json::json!({
+                "case": cname,
+                "step": step_id,
+                "completions": completions,
+            }));
+            done.insert((cname.to_string(), step_id));
+            moments_done += 1;
+            if moments_done.is_multiple_of(20) {
+                write_atomic(&rows)?;
+                let dt = start.elapsed().as_secs_f64().max(0.001);
+                println!(
+                    "rollout: {moments_done} moments ({} completions), {generated_tokens} tok in {dt:.0}s ({:.1} tok/s)",
+                    moments_done * group,
+                    generated_tokens as f64 / dt,
+                );
+            }
+        }
+    }
+    write_atomic(&rows)?;
+    let dt = start.elapsed().as_secs_f64().max(0.001);
+    println!(
+        "rollout done: {moments_done} new moments (total {}), {generated_tokens} tok in {dt:.1}s ({:.1} tok/s) -> {}",
+        rows.len(),
+        generated_tokens as f64 / dt,
+        out_path.display(),
+    );
     Ok(())
 }
 

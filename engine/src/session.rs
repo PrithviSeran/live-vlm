@@ -132,8 +132,19 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64) -> Result<Self> {
-        let keep = 8usize;
         let state = model.start()?;
+        Self::from_state(model, vision, image_token, seed, state)
+    }
+
+    /// Creates a `Session` with a custom KV slab capacity (e.g., `8_192` for short-context `real rollout` batches,
+    /// avoiding repeated 3.2 GB allocations while keeping full `CudaDecodePlan` graph reuse).
+    pub fn new_with_cap(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64, cap: usize) -> Result<Self> {
+        let state = model.start_with_cap(cap)?;
+        Self::from_state(model, vision, image_token, seed, state)
+    }
+
+    fn from_state(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64, state: State) -> Result<Self> {
+        let keep = 8usize;
         #[cfg(feature = "cuda")]
         let cuda_pool = state
             .cuda
@@ -449,6 +460,70 @@ impl Session {
         Ok(token)
     }
 
+    /// Writes one token and also returns its exact untempered log-softmax probability `log p(token | prefix)`.
+    /// Used by `real rollout` to record exact `old_logprobs` for clipped GRPO policy updates.
+    /// Pre-filters negligible-mass logits before sorting for `top_p` to avoid sorting 248k elements on CPU.
+    pub fn write_with_logprob(&mut self, pick: Pick) -> Result<(u32, f32)> {
+        let logits = self.logits()?;
+        let scores: Vec<f32> = logits.to_device(&Device::Cpu)?.to_vec1()?;
+        let mut max_s = f32::NEG_INFINITY;
+        let mut argmax = 0u32;
+        for (i, &s) in scores.iter().enumerate() {
+            if s > max_s {
+                max_s = s;
+                argmax = i as u32;
+            }
+        }
+        let mut sum_exp_untemp = 0.0f64;
+        for &s in &scores {
+            sum_exp_untemp += ((s - max_s) as f64).exp();
+        }
+        let lse = max_s + sum_exp_untemp.ln() as f32;
+        let token = match pick {
+            Pick::Best => argmax,
+            Pick::Random { temperature, top_p } => {
+                let cutoff = max_s - 15.0 * temperature;
+                let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+                let mut total_temp = 0.0f64;
+                for (i, &s) in scores.iter().enumerate() {
+                    if s >= cutoff {
+                        let w = ((s - max_s) / temperature).exp();
+                        cands.push((i as u32, w));
+                        total_temp += w as f64;
+                    }
+                }
+                if cands.is_empty() || total_temp <= 0.0 {
+                    argmax
+                } else {
+                    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    let keep_mass = (top_p as f64).clamp(0.0, 1.0) * total_temp;
+                    let mut kept = 0.0f64;
+                    let mut n = 0usize;
+                    for &(_, w) in &cands {
+                        kept += w as f64;
+                        n += 1;
+                        if kept >= keep_mass {
+                            break;
+                        }
+                    }
+                    let mut draw = random(&mut self.live.random) as f64 * kept;
+                    let mut chosen = cands[0].0;
+                    for &(i, w) in &cands[..n] {
+                        draw -= w as f64;
+                        if draw <= 0.0 {
+                            chosen = i;
+                            break;
+                        }
+                    }
+                    chosen
+                }
+            }
+        };
+        let logprob = scores[token as usize] - lse;
+        self.live.unread = Some(token);
+        Ok((token, logprob))
+    }
+
     /// Writes a given token, as if the model had picked it. For replays and scripted tests.
     pub fn write_given(&mut self, token: u32) -> Result<()> {
         self.add(&[])?;
@@ -567,6 +642,11 @@ impl Session {
     /// Tokens held, including one written but not read back yet.
     pub fn tokens(&self) -> usize {
         self.live.state.tokens + self.live.unread.is_some() as usize
+    }
+
+    /// Sets the deterministic SplitMix64 sampling seed (used by `real rollout` across GRPO group members).
+    pub fn reseed(&mut self, seed: u64) {
+        self.live.random = seed;
     }
 
     fn state_and_last_values(&self) -> Result<Vec<Tensor>> {
