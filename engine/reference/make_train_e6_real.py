@@ -159,17 +159,20 @@ def collect_more_osatlas_macos(
     }
     need_total = n_crop + n_full + n_rec
     selected: list[tuple[str, str, list[float]]] = []
+    seen_fn: set[str] = set()
     for row in meta:
-        if len(selected) >= need_total + 900:
+        if len(selected) >= need_total + 550:
             break
         fn = row.get("img_filename")
+        if not fn or fn in seen_fn:
+            continue
         elems = row.get("elements") or []
         cands = []
         for el in elems:
             dt = el.get("data_type", "")
             ins = (el.get("instruction") or "").strip()
             bb = el.get("bbox")
-            if not fn or not bb or len(bb) != 4:
+            if not bb or len(bb) != 4:
                 continue
             if dt and dt not in good_types:
                 continue
@@ -183,78 +186,117 @@ def collect_more_osatlas_macos(
                     continue
             cands.append((fn, ins, bb))
         if cands:
+            seen_fn.add(fn)
             selected.append(rng.choice(cands))
 
     modes = ["crop"] * n_crop + ["full"] * n_full + ["recovery"] * n_rec
     rng.shuffle(modes)
 
-    print(f"Opening OS-Atlas macos_images.zip via HTTP Range ({len(selected)} candidates for {need_total} new cases)...", flush=True)
-    rf = mtg.HttpRangeFile(f"{mtg.OSATLAS_BASE}/macos_images.zip")
-    zf = zipfile.ZipFile(rf)
+    print(f"Opening OS-Atlas macos_images.zip via HTTP Range ({len(selected)} unique-filename candidates for {need_total} new cases)...", flush=True)
+    zip_url = f"{mtg.OSATLAS_BASE}/macos_images.zip"
+    rf0 = mtg.HttpRangeFile(zip_url)
+    zf0 = zipfile.ZipFile(rf0)
     namemap: dict[str, str] = {}
-    for zname in zf.namelist():
+    for zname in zf0.namelist():
         namemap[Path(zname).name] = zname
         namemap[zname] = zname
+    # Cache (offset, compress_size, compress_type) via ZipInfo? Even simpler: each worker opens a tiny range reader
+    # sharing the central directory via infolist, or fetches zip member bytes directly in parallel!
+    zinfos = {zi.filename: zi for zi in zf0.infolist()}
+
+    def fetch_zip_member(item: tuple[str, str, list[float]]) -> tuple[bytes | None, str, list[float]]:
+        fn, ins, bb = item
+        zpath = namemap.get(fn) or namemap.get(Path(fn).name)
+        if not zpath or zpath not in zinfos:
+            return None, ins, bb
+        zi = zinfos[zpath]
+        # Read local file header + compressed payload in ONE single HTTP Range request!
+        lo = zi.header_offset
+        hi = lo + 30 + len(zi.filename.encode("utf-8")) + 512 + zi.compress_size
+        try:
+            req = mtg.urllib.request.Request(
+                zip_url,
+                headers={"Range": f"bytes={lo}-{hi}", "User-Agent": "live-vlm-grpo/1.0"},
+            )
+            with mtg.urllib.request.urlopen(req, timeout=30) as resp:
+                chunk = resp.read()
+            if len(chunk) < 30 or chunk[:4] != b"PK\x03\x04":
+                return None, ins, bb
+            fn_len = int.from_bytes(chunk[26:28], "little")
+            ex_len = int.from_bytes(chunk[28:30], "little")
+            data_off = 30 + fn_len + ex_len
+            payload = chunk[data_off : data_off + zi.compress_size]
+            if zi.compress_type == zipfile.ZIP_STORED:
+                return payload, ins, bb
+            elif zi.compress_type == zipfile.ZIP_DEFLATED:
+                import zlib
+                return zlib.decompress(payload, -15), ins, bb
+            return None, ins, bb
+        except Exception:
+            return None, ins, bb
 
     cases: list[dict[str, Any]] = []
     idx = 0
-    for fn, ins, bb in selected:
-        if idx >= need_total:
-            break
-        zpath = namemap.get(fn) or namemap.get(Path(fn).name)
-        if not zpath:
-            continue
-        try:
-            raw = zf.read(zpath)
-            with Image.open(io.BytesIO(raw)) as im:
-                rgb, sx, sy = mtg.pad_to_unit_rgb(im, target_w=1280)
-                ow, oh = im.size
-        except Exception:
-            continue
-        buf = io.BytesIO()
-        rgb.save(buf, format="PNG")
-        h = hashlib.sha256(buf.getvalue()).hexdigest()
-        hp = hashlib.sha256(rgb.tobytes()).hexdigest()
-        if h in seen_img_hashes or hp in seen_img_hashes or h in forbid_hashes or hp in forbid_hashes:
-            continue
-        w, h_px = rgb.size
-        if max(bb) <= 1.05:
-            box = [
-                int(round(bb[0] * ow * sx)), int(round(bb[1] * oh * sy)),
-                int(round(bb[2] * ow * sx)), int(round(bb[3] * oh * sy)),
-            ]
-        else:
-            box = [
-                int(round(bb[0] * sx)), int(round(bb[1] * sy)),
-                int(round(bb[2] * sx)), int(round(bb[3] * sy)),
-            ]
-        box = [
-            max(0, min(w - 1, box[0])), max(0, min(h_px - 1, box[1])),
-            max(1, min(w - 1, box[2])), max(1, min(h_px - 1, box[3])),
-        ]
-        if box[2] <= box[0] + 4 or box[3] <= box[1] + 4 or (box[2] - box[0]) > w * 0.45 or (box[3] - box[1]) > h_px * 0.45:
-            continue
-        c = mtg.make_case_from_sample(
-            f"e6_osatlas_mac_{start_idx + idx:04d}",
-            modes[idx],
-            "osatlas_macos",
-            rgb,
-            box,
-            ins,
-            out_dir,
-            rng,
-            forbid_hashes,
-            forbid_prompts,
-        )
-        if c:
-            c["axis"] = c["axis"].replace("grpo_", "e6_")
-            c["tags"] = ["e6" if t == "grpo" else t for t in c["tags"]]
-            seen_img_hashes.add(h)
-            seen_img_hashes.add(hp)
-            cases.append(c)
-            idx += 1
-            if idx % 100 == 0 or idx == need_total:
-                print(f"  +OS-Atlas macOS: {idx}/{need_total} new cases", flush=True)
+    batch_sz = 48
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for b0 in range(0, len(selected), batch_sz):
+            if idx >= need_total:
+                break
+            for raw, ins, bb in ex.map(fetch_zip_member, selected[b0 : b0 + batch_sz]):
+                if idx >= need_total:
+                    break
+                if not raw:
+                    continue
+                try:
+                    with Image.open(io.BytesIO(raw)) as im:
+                        rgb, sx, sy = mtg.pad_to_unit_rgb(im, target_w=1280)
+                        ow, oh = im.size
+                except Exception:
+                    continue
+                buf = io.BytesIO()
+                rgb.save(buf, format="PNG")
+                h = hashlib.sha256(buf.getvalue()).hexdigest()
+                hp = hashlib.sha256(rgb.tobytes()).hexdigest()
+                if h in seen_img_hashes or hp in seen_img_hashes or h in forbid_hashes or hp in forbid_hashes:
+                    continue
+                w, h_px = rgb.size
+                if max(bb) <= 1.05:
+                    box = [
+                        int(round(bb[0] * ow * sx)), int(round(bb[1] * oh * sy)),
+                        int(round(bb[2] * ow * sx)), int(round(bb[3] * oh * sy)),
+                    ]
+                else:
+                    box = [
+                        int(round(bb[0] * sx)), int(round(bb[1] * sy)),
+                        int(round(bb[2] * sx)), int(round(bb[3] * sy)),
+                    ]
+                box = [
+                    max(0, min(w - 1, box[0])), max(0, min(h_px - 1, box[1])),
+                    max(1, min(w - 1, box[2])), max(1, min(h_px - 1, box[3])),
+                ]
+                if box[2] <= box[0] + 4 or box[3] <= box[1] + 4 or (box[2] - box[0]) > w * 0.45 or (box[3] - box[1]) > h_px * 0.45:
+                    continue
+                c = mtg.make_case_from_sample(
+                    f"e6_osatlas_mac_{start_idx + idx:04d}",
+                    modes[idx],
+                    "osatlas_macos",
+                    rgb,
+                    box,
+                    ins,
+                    out_dir,
+                    rng,
+                    forbid_hashes,
+                    forbid_prompts,
+                )
+                if c:
+                    c["axis"] = c["axis"].replace("grpo_", "e6_")
+                    c["tags"] = ["e6" if t == "grpo" else t for t in c["tags"]]
+                    seen_img_hashes.add(h)
+                    seen_img_hashes.add(hp)
+                    cases.append(c)
+                    idx += 1
+                    if idx % 100 == 0 or idx == need_total:
+                        print(f"  +OS-Atlas macOS: {idx}/{need_total} new cases", flush=True)
     return cases
 
 
