@@ -3,9 +3,11 @@
 use anyhow::{Context, Result, bail};
 use engine::patches::UNIT;
 use engine::vision::{Image, fit};
+use screencapturekit::cg::CGRect;
 use screencapturekit::cm::{CMSampleBufferExt, SCFrameStatus};
 use screencapturekit::cv::CVPixelBufferLockFlags;
 use screencapturekit::prelude::*;
+use screencapturekit::screenshot_manager::SCScreenshotManager;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,11 @@ pub trait Source {
     }
     /// The newest picture not yet taken, with the time it was on screen and its exact active `(cap_w, cap_h)`.
     fn newest(&self, wait: Duration) -> Option<Captured>;
+    /// Optional on-demand native Retina crop capture for `Out::Zoom { box_1000 }` (in padded Region 0 `0..=1000` space).
+    /// Returns `(unit_aligned_rgb_image, exact_box_1000_in_padded_region0)`.
+    fn capture_native_zoom(&self, _box_1000: [u16; 4], _picture: (usize, usize), _capture: (usize, usize)) -> Option<Result<(Image, [u16; 4])>> {
+        None
+    }
 }
 
 /// Holds one picture and its active capture dimensions together so readers never observe torn dimensions.
@@ -47,6 +54,7 @@ pub struct Screen {
     slot: Arc<Slot>,
     size: (usize, usize),
     capture: (usize, usize),
+    filter: SCContentFilter,
     stream: SCStream,
 }
 
@@ -208,7 +216,104 @@ impl Screen {
             stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
         }
         stream.start_capture()?;
-        Ok(Self { slot, size, capture: cap, stream })
+        Ok(Self { slot, size, capture: cap, filter, stream })
+    }
+
+    /// Captures a sharp native Retina sub-rectangle via `SCScreenshotManager::capture_sample_buffer` for an
+    /// on-demand `Out::Zoom` request, returning a `UNIT`-aligned RGB image (zero black padding) and its exact
+    /// `[x0, y0, x1, y1]` bounds in padded Region 0 `0..=1000` coordinates.
+    pub fn capture_zoom_rect(&self, box_1000: [u16; 4], picture: (usize, usize), capture: (usize, usize)) -> Result<(Image, [u16; 4])> {
+        let (pic_w, pic_h) = (picture.0.max(1) as f64, picture.1.max(1) as f64);
+        let (cap_w, cap_h) = (capture.0.max(1) as f64, capture.1.max(1) as f64);
+        let (disp_w, disp_h) = (self.size.0.max(1) as f64, self.size.1.max(1) as f64);
+
+        let active_max_x = (cap_w / pic_w) * 1000.0;
+        let active_max_y = (cap_h / pic_h) * 1000.0;
+        // Symmetrically pad narrow boxes to >= 160 normalized units within the active area so bottom/right edges don't shrink.
+        let pad_active = |a: u16, b: u16, limit: f64| -> (f64, f64) {
+            let mut lo = (a as f64).clamp(0.0, (limit - 1.0).max(0.0));
+            let mut hi = (b as f64).clamp((lo + 1.0).min(limit), limit);
+            let min_span = 160.0f64.min(limit);
+            if hi - lo < min_span {
+                let c = (lo + hi) * 0.5;
+                lo = c - min_span * 0.5;
+                hi = lo + min_span;
+                if lo < 0.0 {
+                    hi -= lo;
+                    lo = 0.0;
+                }
+                if hi > limit {
+                    lo -= hi - limit;
+                    hi = limit;
+                }
+            }
+            (lo.clamp(0.0, (limit - 1.0).max(0.0)), hi.clamp(1.0, limit))
+        };
+        let (x0_n, x1_n) = pad_active(box_1000[0], box_1000[2], active_max_x);
+        let (y0_n, y1_n) = pad_active(box_1000[1], box_1000[3], active_max_y);
+
+        // Convert padded Region 0 `0..=1000` into logical display points (`CGRect`).
+        let rx0_pt = (x0_n / 1000.0 * pic_w / cap_w * disp_w).floor().clamp(0.0, (disp_w - 1.0).max(0.0));
+        let ry0_pt = (y0_n / 1000.0 * pic_h / cap_h * disp_h).floor().clamp(0.0, (disp_h - 1.0).max(0.0));
+        let rx1_pt = (x1_n / 1000.0 * pic_w / cap_w * disp_w).ceil().clamp(rx0_pt + 1.0, disp_w);
+        let ry1_pt = (y1_n / 1000.0 * pic_h / cap_h * disp_h).ceil().clamp(ry0_pt + 1.0, disp_h);
+        let (rw_pt, rh_pt) = (rx1_pt - rx0_pt, ry1_pt - ry0_pt);
+
+        // Target 2x Retina backing pixel density, capped to <= 1280px max side and <= 256 ViT squares.
+        let (nat_w, nat_h) = (rw_pt * 2.0, rh_pt * 2.0);
+        const MAX_SIDE: f64 = 1280.0;
+        const MAX_SQUARES: usize = 256;
+        let mut scale = (MAX_SIDE / nat_w.max(nat_h)).min(1.5);
+        let sq_est = (nat_w * scale / UNIT as f64) * (nat_h * scale / UNIT as f64);
+        if sq_est > MAX_SQUARES as f64 {
+            scale *= (MAX_SQUARES as f64 / sq_est).sqrt();
+        }
+        let max_side_u = (MAX_SIDE as usize / UNIT) * UNIT;
+        let mut dst_w = (((nat_w * scale / UNIT as f64).round() as usize).max(2) * UNIT).min(max_side_u);
+        let mut dst_h = (((nat_h * scale / UNIT as f64).round() as usize).max(2) * UNIT).min(max_side_u);
+        while (dst_w / UNIT) * (dst_h / UNIT) > MAX_SQUARES {
+            if dst_w >= dst_h && dst_w > UNIT * 2 {
+                dst_w -= UNIT;
+            } else if dst_h > UNIT * 2 {
+                dst_h -= UNIT;
+            } else {
+                break;
+            }
+        }
+
+        let cfg = SCStreamConfiguration::new()
+            .with_source_rect(CGRect::new(rx0_pt, ry0_pt, rw_pt, rh_pt))
+            .with_width(dst_w as u32)
+            .with_height(dst_h as u32)
+            .with_scales_to_fit(true)
+            .with_preserves_aspect_ratio(false)?
+            .with_pixel_format(PixelFormat::BGRA)
+            .with_shows_cursor(false);
+
+        let sample = SCScreenshotManager::capture_sample_buffer(&self.filter, &cfg)
+            .map_err(|e| anyhow::anyhow!("SCScreenshotManager zoom capture failed: {e}"))?;
+        let buffer = sample.pixel_buffer().context("zoom capture returned no pixel buffer")?;
+        let pixels = buffer.lock(CVPixelBufferLockFlags::READ_ONLY).map_err(|e| anyhow::anyhow!("lock zoom buffer: {e:?}"))?;
+        let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
+        if w != dst_w || h != dst_h {
+            bail!("zoom capture returned {w}x{h}, expected {dst_w}x{dst_h}");
+        }
+        // Safety: buffer stays locked while reading slice.
+        let data = unsafe { pixels.as_slice() }.context("zoom pixel slice unavailable")?;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for row in data.chunks(stride).take(h) {
+            rgb.extend(row[..w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+        }
+        let img = Image::new(w, h, rgb)?;
+
+        // Project exact captured display-point rect back into padded Region 0 `0..=1000` space (zero drift).
+        let inv_x = 1000.0 * (cap_w / pic_w) / disp_w;
+        let inv_y = 1000.0 * (cap_h / pic_h) / disp_h;
+        let ex0 = (rx0_pt * inv_x).round().clamp(0.0, 999.0) as u16;
+        let ey0 = (ry0_pt * inv_y).round().clamp(0.0, 999.0) as u16;
+        let ex1 = (rx1_pt * inv_x).round().clamp((ex0 + 1) as f64, 1000.0) as u16;
+        let ey1 = (ry1_pt * inv_y).round().clamp((ey0 + 1) as f64, 1000.0) as u16;
+        Ok((img, [ex0, ey0, ex1, ey1]))
     }
 }
 
@@ -229,6 +334,10 @@ impl Source for Screen {
 
     fn newest(&self, wait: Duration) -> Option<(f64, Image, (usize, usize))> {
         self.slot.take(wait)
+    }
+
+    fn capture_native_zoom(&self, box_1000: [u16; 4], picture: (usize, usize), capture: (usize, usize)) -> Option<Result<(Image, [u16; 4])>> {
+        Some(self.capture_zoom_rect(box_1000, picture, capture))
     }
 }
 

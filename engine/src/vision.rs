@@ -15,6 +15,12 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image").field("width", &self.width).field("height", &self.height).finish()
+    }
+}
+
 impl Image {
     pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self> {
         ensure!(rgb.len() == width * height * 3, "image data does not match {width} x {height}");

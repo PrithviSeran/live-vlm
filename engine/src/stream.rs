@@ -88,6 +88,8 @@ pub enum Event {
     Refused { id: u32, why: String },
     /// The client is asking the user to confirm an action. The engine goes on waiting for what comes of it.
     Held { id: u32 },
+    /// Client delivered a native-resolution zoomed crop for an earlier `Out::Zoom { id, .. }` request.
+    ZoomImage { id: u32, rect: Rect, image: Arc<Image> },
     /// Structured user interaction emitted from an interactive on-screen canvas widget.
     CanvasEvent { id: String, event: String, data: String },
 }
@@ -108,6 +110,8 @@ pub enum Out {
     /// The model had its opening and wrote nothing. For showing and measuring: nothing of it is in the conversation.
     Quiet,
     Act { id: u32, action: Action },
+    /// Requests a native-resolution zoomed crop of `box_1000` (in padded Region 0 `0..=1000` space) from the client.
+    Zoom { id: u32, box_1000: [u16; 4] },
     /// A word the engine's ears made out, sent the moment it is made out and ahead of anything the model does with it.
     /// The client shows it and does nothing else with it. This comes from the ears, never from the loop.
     Word(String),
@@ -284,6 +288,9 @@ pub struct Settings {
     pub silent_sentinel: bool,
     /// When true, enables on-demand foveated `zoom` tool handling (up to 2 consecutive zooms per turn/step).
     pub allow_zoom: bool,
+    /// When true, `Action::Zoom` requests a native-resolution crop from the connected client via `Out::Zoom`
+    /// (falling back seamlessly to local `shown.crop_and_scale_box` if the client refuses).
+    pub client_native_zoom: bool,
 }
 
 impl Default for Settings {
@@ -310,6 +317,7 @@ impl Default for Settings {
             peek_words: 0,
             silent_sentinel: false,
             allow_zoom: false,
+            client_native_zoom: false,
         }
     }
 }
@@ -514,6 +522,8 @@ pub struct Stream<M: Mind> {
     native_frame: Option<(Arc<Image>, (usize, usize))>,
     /// Queued magnified crops from internal `Action::Zoom` calls, injected right after tool results.
     pending_zooms: VecDeque<(usize, Rect, Image)>,
+    /// In-flight native-resolution zoom request awaiting `Event::ZoomImage`: `(req_id, region_id, padded_box_1000)`.
+    pending_zoom_req: Option<(u32, usize, [u16; 4])>,
     /// Consecutive `Action::Zoom` calls since the last non-zoom action, speech, or new user input (capped at 2).
     consecutive_zooms: usize,
     /// When the last action was carried out. A frame from before that would look as if the action had failed, so it is
@@ -603,6 +613,7 @@ impl<M: Mind> Stream<M> {
             pending_wait: None,
             native_frame: None,
             pending_zooms: VecDeque::new(),
+            pending_zoom_req: None,
             consecutive_zooms: 0,
             acted_at: f64::NEG_INFINITY,
             settle: None,
@@ -703,22 +714,57 @@ impl<M: Mind> Stream<M> {
             }
             Event::Refused { id, why } => {
                 if self.reported(id) {
-                    let note = clip(&why, 200);
-                    self.push_action(format!("Tool refused: {note}"));
-                    self.push_failed(format!("Tool refused: {note}"));
-                    self.ep_dialogue.push(EpisodeEntry::Refused(note));
-                    self.results.push_back(Some(format!("Not carried out: {why}")));
-                    if self.pending.is_empty()
-                        && let Some(ms) = self.pending_wait.take()
-                    {
-                        let until = now + (ms as f64 / 1000.0);
-                        self.acted_at = self.acted_at.max(until);
-                        self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
-                        self.results.push_back(Some(format!("Waited {ms} ms.")));
+                    if let Some((req_id, region_id, padded_box)) = self.pending_zoom_req.take_if(|r| r.0 == id) {
+                        let _ = req_id;
+                        // Seamless fallback: if client native Retina zoom capture fails, crop locally from `shown`.
+                        if let Some(shown) = self.shown.has()
+                            && let Ok((zoom_img, exact_rect)) = shown.crop_and_scale_box(padded_box, 1280, 256, UNIT)
+                        {
+                            if let Some(slot) = self.regions.get_mut(region_id) {
+                                *slot = Some(exact_rect);
+                            }
+                            self.pending_zooms.push_back((region_id, exact_rect, zoom_img));
+                            self.results.push_back(Some(zoom_result_text(region_id, exact_rect, self.consecutive_zooms)));
+                            self.settle = None;
+                        } else {
+                            if let Some(slot) = self.regions.get_mut(region_id) {
+                                *slot = None;
+                            }
+                            self.consecutive_zooms = self.consecutive_zooms.saturating_sub(1);
+                            self.results.push_back(Some(format!("Zoom failed: {why}")));
+                            self.settle = None;
+                        }
+                    } else {
+                        let note = clip(&why, 200);
+                        self.push_action(format!("Tool refused: {note}"));
+                        self.push_failed(format!("Tool refused: {note}"));
+                        self.ep_dialogue.push(EpisodeEntry::Refused(note));
+                        self.results.push_back(Some(format!("Not carried out: {why}")));
+                        if self.pending.is_empty()
+                            && let Some(ms) = self.pending_wait.take()
+                        {
+                            let until = now + (ms as f64 / 1000.0);
+                            self.acted_at = self.acted_at.max(until);
+                            self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
+                            self.results.push_back(Some(format!("Waited {ms} ms.")));
+                        }
                     }
                 }
             }
             Event::Held { .. } => {}
+            Event::ZoomImage { id, mut rect, image } => {
+                if self.reported(id)
+                    && let Some((_, region_id, _)) = self.pending_zoom_req.take_if(|r| r.0 == id)
+                {
+                    rect.zoomed = true;
+                    if let Some(slot) = self.regions.get_mut(region_id) {
+                        *slot = Some(rect);
+                    }
+                    self.pending_zooms.push_back((region_id, rect, (*image).clone()));
+                    self.results.push_back(Some(zoom_result_text(region_id, rect, self.consecutive_zooms)));
+                    self.settle = None;
+                }
+            }
             Event::CanvasEvent { id, event, data } => {
                 self.said.push_back(Said::CanvasEvent { id, event, data });
             }
@@ -767,8 +813,19 @@ impl<M: Mind> Stream<M> {
         self.native_frame = native;
     }
 
-    /// Cancels any uninjected `pending_zooms` and invalidates their allocated region IDs so no orphaned region exists.
-    fn clear_pending_zooms(&mut self) {
+    /// Cancels any uninjected `pending_zooms` or in-flight client zoom request and invalidates their region IDs.
+    /// When `emit_cancel_result` is true and a client zoom request was in flight, pushes a paired tool result so
+    /// Qwen4's `<tool_call>` -> `<|im_start|>tool` chat-template invariant is never broken.
+    fn clear_pending_zooms(&mut self, emit_cancel_result: bool) {
+        if let Some((req_id, region_id, _)) = self.pending_zoom_req.take() {
+            self.pending.retain(|&p| p != req_id);
+            if let Some(slot) = self.regions.get_mut(region_id) {
+                *slot = None;
+            }
+            if emit_cancel_result {
+                self.results.push_back(Some("Zoom cancelled.".into()));
+            }
+        }
         while let Some((id, _, _)) = self.pending_zooms.pop_front() {
             if let Some(slot) = self.regions.get_mut(id) {
                 *slot = None;
@@ -784,7 +841,7 @@ impl<M: Mind> Stream<M> {
     /// Passively ingests a single video/gameplay frame directly through `Diff` + `Region Crops` + `encode` + `read`
     /// without triggering an assistant opening (used by multi-frame video clip evaluations).
     pub fn ingest_video_frame(&mut self, mut frame: Frame, now: f64) -> Result<()> {
-        self.clear_pending_zooms();
+        self.clear_pending_zooms(true);
         // Flush any pending tool results before inserting `<|im_start|>user` visual tokens so Qwen4 chat order holds.
         if !self.results.is_empty() && !self.hearing {
             self.read_results()?;
@@ -841,7 +898,7 @@ impl<M: Mind> Stream<M> {
             || (!in_peek && matches!(self.said.front(), Some(Said::Word(_))))
         {
             self.interrupt(now, out)?;
-            self.clear_pending_zooms();
+            self.clear_pending_zooms(true);
             // What came of an action goes right after the call, where the model expects it, unless the user is in the
             // middle of a sentence: that is not broken in two.
             if !self.results.is_empty() && !self.hearing {
@@ -873,7 +930,7 @@ impl<M: Mind> Stream<M> {
                 self.stuck_handoff = None;
                 self.stuck_handoff_sent = false;
                 self.pending_wait = None;
-                self.clear_pending_zooms();
+                self.clear_pending_zooms(true);
                 self.consecutive_zooms = 0;
                 if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                     self.force_full_frame = true;
@@ -900,8 +957,8 @@ impl<M: Mind> Stream<M> {
             }
             return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame() };
         }
-        // 4. What came of its actions.
-        if !self.results.is_empty() {
+        // 4. What came of its actions (wait for any in-flight native zoom request first so tool results stay in order).
+        if !self.results.is_empty() && self.pending_zoom_req.is_none() {
             self.read_results()?;
             return Ok(true);
         }
@@ -1090,7 +1147,7 @@ impl<M: Mind> Stream<M> {
         let ep_tokens = self.mind.episode_tokens();
         let full_reset = ep_tokens > self.base_tokens && ep_tokens >= upper_limit;
         self.pending_wait = None;
-        self.clear_pending_zooms();
+        self.clear_pending_zooms(false);
         self.consecutive_zooms = 0;
 
         let ep_dialogue = std::mem::take(&mut self.ep_dialogue);
@@ -1278,7 +1335,7 @@ impl<M: Mind> Stream<M> {
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
-                    self.clear_pending_zooms();
+                    self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                         self.force_full_frame = true;
@@ -1308,7 +1365,7 @@ impl<M: Mind> Stream<M> {
                     ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
-                    self.clear_pending_zooms();
+                    self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                         self.force_full_frame = true;
@@ -1840,6 +1897,23 @@ impl<M: Mind> Stream<M> {
                                     self.results.push_back(Some(
                                         "Zoom box covers almost the whole screen; pass a smaller [x0, y0, x1, y1] box around the target.".into(),
                                     ));
+                                } else if self.set.client_native_zoom && self.shown.has().is_some() {
+                                    // Request true native Retina pixels from the connected client; falls back locally on refusal.
+                                    let padded = pad_zoom_box_1000(box_1000);
+                                    let region_id = self.regions.len();
+                                    self.regions.push(Some(Rect { box_1000: padded, zoomed: true }));
+                                    let req_id = self.next_id;
+                                    self.next_id += 1;
+                                    self.pending.push(req_id);
+                                    self.pending_zoom_req = Some((req_id, region_id, padded));
+                                    self.consecutive_zooms += 1;
+                                    self.cancels = 0;
+                                    let [x0, y0, x1, y1] = padded;
+                                    turn.note.calls += 1;
+                                    turn.note.first.get_or_insert(now);
+                                    turn.actions.push(format!("zoom [{x0},{y0},{x1},{y1}] -> r{region_id}"));
+                                    self.commit_interjection(&mut turn, out);
+                                    out.push(Out::Zoom { id: req_id, box_1000: padded });
                                 } else if let Some(shown) = self.shown.has() {
                                     let padded = (shown.width, shown.height);
                                     let crop_res = match &self.native_frame {
@@ -1852,10 +1926,8 @@ impl<M: Mind> Stream<M> {
                                             self.regions.push(Some(exact_rect));
                                             let [x0, y0, x1, y1] = exact_rect.box_1000;
                                             self.pending_zooms.push_back((id, exact_rect, zoom_img));
-                                            self.results.push_back(Some(format!(
-                                                "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]."
-                                            )));
                                             self.consecutive_zooms += 1;
+                                            self.results.push_back(Some(zoom_result_text(id, exact_rect, self.consecutive_zooms)));
                                             self.cancels = 0;
                                             turn.note.calls += 1;
                                             turn.note.first.get_or_insert(now);
@@ -1876,7 +1948,7 @@ impl<M: Mind> Stream<M> {
                                 // If earlier client actions in the same turn are still pending, defer flushing the wait
                                 // result and timer until `pending` drains so tool-result order stays exact.
                                 self.repeat_cycle.clear();
-                                self.clear_pending_zooms();
+                                self.clear_pending_zooms(true);
                                 self.consecutive_zooms = 0;
                                 self.recent_actions.push_back(Action::Wait(ms));
                                 while self.recent_actions.len() > 24 {
@@ -1897,7 +1969,7 @@ impl<M: Mind> Stream<M> {
                                 self.commit_interjection(&mut turn, out);
                             } else {
                                 self.repeat_cycle.clear();
-                                self.clear_pending_zooms();
+                                self.clear_pending_zooms(true);
                                 self.consecutive_zooms = 0;
                                 self.recent_actions.push_back(action.clone());
                                 while self.recent_actions.len() > 24 {
@@ -2176,6 +2248,44 @@ impl<M: Mind> Stream<M> {
         }
         Ok(())
     }
+}
+
+/// Formats the `<|im_start|>tool` reply for a completed `Action::Zoom`, explicitly signaling on the 2nd consecutive
+/// zoom that the zoom limit has been reached so the model acts immediately instead of attempting a 3rd zoom.
+fn zoom_result_text(id: usize, rect: Rect, consecutive_zooms: usize) -> String {
+    let [x0, y0, x1, y1] = rect.box_1000;
+    if consecutive_zooms >= 2 {
+        format!(
+            "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]. Zoom limit reached — now act directly on region {id} or reply to the user; do not call zoom again."
+        )
+    } else {
+        format!("Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}].")
+    }
+}
+
+/// Pads narrow zoom boxes symmetrically to at least `160` normalized units on each axis (clamped to `0..=1000`).
+fn pad_zoom_box_1000([x0, y0, x1, y1]: [u16; 4]) -> [u16; 4] {
+    const MIN_SPAN: i32 = 160;
+    let pad = |a: u16, b: u16| -> (u16, u16) {
+        if (b as i32 - a as i32) >= MIN_SPAN {
+            return (a, b);
+        }
+        let center = (a as i32 + b as i32) / 2;
+        let mut lo = center - MIN_SPAN / 2;
+        let mut hi = lo + MIN_SPAN;
+        if lo < 0 {
+            hi -= lo;
+            lo = 0;
+        }
+        if hi > 1000 {
+            lo -= hi - 1000;
+            hi = 1000;
+        }
+        (lo.clamp(0, 999) as u16, hi.clamp(1, 1000) as u16)
+    };
+    let (nx0, nx1) = pad(x0, x1);
+    let (ny0, ny1) = pad(y0, y1);
+    [nx0, ny0, nx1, ny1]
 }
 
 /// Strips trailing ASCII digits from auto-generated element IDs (e.g. `"draw-16"` -> `"draw-"`) so

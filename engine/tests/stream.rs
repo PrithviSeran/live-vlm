@@ -2459,7 +2459,77 @@ fn zoom_tool_injects_magnified_region_resolves_click_and_caps_consecutive_zooms(
     r2.until(8.0);
     let t2 = r2.stream.mind.transcript();
     assert!(t2.contains("almost the whole screen"), "expected degenerate box rejection:\n{t2}");
+    assert!(t2.contains("Zoom limit reached"), "expected zoom-limit cue on zoom #2:\n{t2}");
     assert!(t2.contains("Already zoomed twice"), "expected 2-zoom cap:\n{t2}");
     assert!(r2.sent().0.contains("Acting now."), "got {:?}", r2.sent().0);
     check_format(&t2);
+}
+
+/// Verifies client-native Retina zoom transport (`Out::Zoom` -> `Event::ZoomImage`) and seamless local fallback
+/// when the client refuses a zoom capture request.
+#[test]
+fn client_native_zoom_delivers_crop_and_falls_back_cleanly_on_refused() {
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Zoomed region 2 [") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(2)))
+        } else if body.contains("Zoomed region 1 [") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([400, 300, 700, 600]).call())
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([100, 100, 400, 400]).call())
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.allow_zoom = true;
+    set.client_native_zoom = true;
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    s.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    s.deliver(Event::Typed("Zoom twice then click.".into()), 0.1).unwrap();
+
+    let mut now = 0.1;
+    let mut zoom_reqs = 0usize;
+    let mut final_click = None;
+    for _ in 0..5000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            match o {
+                Out::Zoom { id, box_1000 } => {
+                    zoom_reqs += 1;
+                    if zoom_reqs == 1 {
+                        // Zoom #1: client returns a sharp native crop.
+                        let img = Arc::new(engine::vision::Image::new(128, 128, vec![200; 128 * 128 * 3]).unwrap());
+                        s.deliver(
+                            Event::ZoomImage { id, rect: engine::patches::Rect { box_1000, zoomed: true }, image: img },
+                            now + 0.02,
+                        )
+                        .unwrap();
+                    } else {
+                        // Zoom #2: client refuses -> Stream seamlessly falls back to local `shown` crop + limit cue!
+                        s.deliver(Event::Refused { id, why: "display locked".into() }, now + 0.02).unwrap();
+                    }
+                }
+                Out::Act { id, action } => {
+                    final_click = Some(action);
+                    s.deliver(Event::Performed { id, at: now + 0.02 }, now + 0.02).unwrap();
+                }
+                _ => {}
+            }
+        }
+        if final_click.is_some() && !worked {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(zoom_reqs, 2, "expected 2 Out::Zoom requests");
+    let t = s.mind.transcript();
+    assert!(t.contains("Zoomed region 1 [100, 100, 400, 400]:"), "expected native zoom #1:\n{t}");
+    assert!(t.contains("Zoomed region 2 ["), "expected local fallback zoom #2:\n{t}");
+    assert!(t.contains("Zoom limit reached"), "expected zoom-limit cue on zoom #2:\n{t}");
+    match final_click {
+        Some(Action::Click((x, y))) => assert!(x.abs_diff(550) <= 5 && y.abs_diff(450) <= 5, "got ({x}, {y})"),
+        other => panic!("expected resolved Click around (550, 450), got {other:?}"),
+    }
+    check_format(&t);
 }

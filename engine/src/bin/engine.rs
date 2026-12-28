@@ -575,6 +575,14 @@ impl LiveTrace {
             Event::PerformedOutput { id, at, output } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "performed", "at": at, "output": output })),
             Event::Refused { id, why } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "refused", "why": why })),
             Event::Held { id } => self.write(serde_json::json!({ "event": "action_result", "t_s": t_s, "id": id, "status": "held" })),
+            Event::ZoomImage { id, rect, image } => self.write(serde_json::json!({
+                "event": "zoom_image",
+                "t_s": t_s,
+                "id": id,
+                "box_1000": rect.box_1000,
+                "width": image.width,
+                "height": image.height,
+            })),
             Event::CanvasEvent { id, event, data } => self.write(serde_json::json!({ "event": "canvas_event", "t_s": t_s, "id": id, "name": event, "data": data })),
             Event::Frame(_) => {}
         }
@@ -593,6 +601,10 @@ impl LiveTrace {
             Out::Act { id, action } => {
                 self.turn_start.get_or_insert(t_s);
                 self.actions_buf.push(serde_json::json!({ "id": id, "short": action.short(), "action": action }));
+            }
+            Out::Zoom { id, box_1000 } => {
+                self.turn_start.get_or_insert(t_s);
+                self.actions_buf.push(serde_json::json!({ "id": id, "short": format!("zoom {box_1000:?}"), "zoom": box_1000 }));
             }
             Out::Cancelled(why) => {
                 self.cancelled_buf.push(why.clone());
@@ -695,14 +707,16 @@ fn serve<M: Mind>(
     let mut ahead = 0.0;
     let mut client_voice = false;
     let mut client_canvas = false;
+    let mut client_native_zoom = false;
     let mut first_arrived: Option<Arrived> = None;
-    // Read optional client mode announcements (`VoiceMode`, `CanvasMode`) sent ahead of `Clock`
-    // so the session's system prompt matches the client's attached audio/canvas capabilities automatically.
+    // Read optional client mode announcements (`VoiceMode`, `CanvasMode`, `NativeZoom`) sent ahead of `Clock`
+    // so the session's system prompt and zoom transport match the client's capabilities automatically.
     let _ = from_client.get_ref().set_read_timeout(Some(Duration::from_millis(1000)));
     for _ in 0..8 {
         match receiver.arrived(&mut from_client) {
             Ok(Arrived::VoiceMode(enabled)) => client_voice = enabled,
             Ok(Arrived::CanvasMode(enabled)) => client_canvas = enabled,
+            Ok(Arrived::NativeZoom(enabled)) => client_native_zoom = enabled,
             Ok(Arrived::Clock(at)) => {
                 ahead = start.elapsed().as_secs_f64() - at;
                 break;
@@ -717,10 +731,10 @@ fn serve<M: Mind>(
     let _ = from_client.get_ref().set_read_timeout(None);
     let effective_voice = voice.is_some() || voice_mode || client_voice;
     let effective_canvas = canvas_mode || client_canvas;
-    if client_voice || client_canvas {
+    if client_voice || client_canvas || client_native_zoom {
         println!(
-            "[session {visit}: negotiated voice={}, canvas={}]",
-            effective_voice, effective_canvas
+            "[session {visit}: negotiated voice={}, canvas={}, native_zoom={}]",
+            effective_voice, effective_canvas, client_native_zoom
         );
     }
     // The ears and voice write to the client as well, so each message goes out whole.
@@ -771,6 +785,7 @@ fn serve<M: Mind>(
                     println!("\n[client canvas overlay: {}]", if enabled { "enabled" } else { "disabled" });
                     true
                 }
+                (Arrived::NativeZoom(_), _) => true,
                 (Arrived::CanvasEvent { id, event, data, .. }, _) => {
                     tx.send(Incoming::Event(Event::CanvasEvent { id, event, data })).is_ok()
                 }
@@ -817,6 +832,7 @@ fn serve<M: Mind>(
     let effective_zoom = zoom_mode && pmode == PromptMode::RegionsLocal;
     let mut set = set;
     set.allow_zoom = set.allow_zoom || effective_zoom;
+    set.client_native_zoom = client_native_zoom && set.allow_zoom;
     let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas, macos: macos_prompt, zoom: effective_zoom });
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
@@ -834,6 +850,7 @@ fn serve<M: Mind>(
             "canvas": effective_canvas,
             "macos_prompt": macos_prompt,
             "zoom": effective_zoom,
+            "client_native_zoom": set.client_native_zoom,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;

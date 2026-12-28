@@ -34,6 +34,7 @@ use anyhow::{Context, Result, bail};
 use canvas::CanvasOverlay;
 use engine::action::Action;
 use engine::patches::UNIT;
+use engine::recorder::encode_png;
 use engine::stream::Out;
 use engine::hear::{CHUNK, RATE, from_bytes, to_bytes, wav};
 use engine::wire::{Sender, ToEngine, receive, send};
@@ -149,11 +150,11 @@ fn main() -> Result<()> {
         _ => None,
     };
     let sc_mic = (microphone && !use_vpio_aec).then(|| to_engine.clone());
-    let source: Box<dyn Source> = match kind.as_str() {
-        "test" => Box::new(TestScreen::start(start, Made::Quiet)),
-        "busy" => Box::new(TestScreen::start(start, Made::Busy)),
-        "scroll" => Box::new(TestScreen::start(start, Made::Scroll)),
-        "screen" => Box::new(Screen::start(start, display, max_width, sc_mic)?),
+    let source: Arc<dyn Source + Send + Sync> = match kind.as_str() {
+        "test" => Arc::new(TestScreen::start(start, Made::Quiet)),
+        "busy" => Arc::new(TestScreen::start(start, Made::Busy)),
+        "scroll" => Arc::new(TestScreen::start(start, Made::Scroll)),
+        "screen" => Arc::new(Screen::start(start, display, max_width, sc_mic)?),
         other => bail!("unknown source {other}"),
     };
     if let Some(file) = measure {
@@ -181,12 +182,13 @@ fn main() -> Result<()> {
     );
 
     let line = Line {
-        stream: Mutex::new(stream.try_clone()?),
+        stream: Arc::new(Mutex::new(stream.try_clone()?)),
         open: Mutex::new(""),
         start,
         dims: Mutex::new(((cap_init.0.next_multiple_of(UNIT), cap_init.1.next_multiple_of(UNIT)), cap_init)),
         execute,
         is_screen: kind == "screen",
+        source: source.clone(),
         playback,
         local_voice,
         canvas: Mutex::new(None),
@@ -215,6 +217,9 @@ fn main() -> Result<()> {
     }
     if enable_canvas {
         send(&mut *line.stream.lock().unwrap(), &ToEngine::CanvasMode { enabled: true }, &[])?;
+    }
+    if line.is_screen {
+        send(&mut *line.stream.lock().unwrap(), &ToEngine::NativeZoom { enabled: true }, &[])?;
     }
     send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
 
@@ -357,7 +362,7 @@ fn main() -> Result<()> {
 
 /// The connection, and what is being shown of the model's turn.
 struct Line {
-    stream: Mutex<TcpStream>,
+    stream: Arc<Mutex<TcpStream>>,
     /// The line being printed as the model writes it: its words, its thinking, or none.
     open: Mutex<&'static str>,
     start: Instant,
@@ -366,6 +371,7 @@ struct Line {
     dims: Mutex<((usize, usize), (usize, usize))>,
     execute: bool,
     is_screen: bool,
+    source: Arc<dyn Source + Send + Sync>,
     playback: Option<Arc<PlaybackQueue>>,
     local_voice: Option<Arc<LocalVoice>>,
     canvas: Mutex<Option<Arc<CanvasOverlay>>>,
@@ -447,6 +453,40 @@ impl Line {
             println!();
         }
         match out {
+            Out::Zoom { id, box_1000 } => {
+                // Run SCScreenshotManager off the TCP reader thread so barge-in `Out::StopSound` / `Out::Word` never stall,
+                // while locking the shared `Arc<Mutex<TcpStream>>` when writing the reply so wire frames never interleave.
+                let (picture, capture) = *self.dims.lock().unwrap();
+                let source = self.source.clone();
+                let stream = self.stream.clone();
+                std::thread::spawn(move || {
+                    match source.capture_native_zoom(box_1000, picture, capture) {
+                        Some(Ok((img, exact_box))) => match encode_png(&img) {
+                            Ok(png) => {
+                                println!(
+                                    "[{now:7.2}] ZOOM (native Retina): {}x{} for {:?}",
+                                    img.width, img.height, exact_box
+                                );
+                                let _ = send(
+                                    &mut *stream.lock().unwrap(),
+                                    &ToEngine::ZoomImage { id, width: img.width, height: img.height, box_1000: exact_box },
+                                    &png,
+                                );
+                            }
+                            Err(e) => {
+                                let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("encode zoom PNG: {e:#}") }, &[]);
+                            }
+                        },
+                        Some(Err(e)) => {
+                            println!("[{now:7.2}] ZOOM native capture failed (engine fallback): {e:#}");
+                            let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[]);
+                        }
+                        None => {
+                            let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: "native zoom unavailable on test source".into() }, &[]);
+                        }
+                    }
+                });
+            }
             Out::Act { id, action } => {
                 let (picture, capture) = *self.dims.lock().unwrap();
                 match &action {

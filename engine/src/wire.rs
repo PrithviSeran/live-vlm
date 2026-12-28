@@ -63,6 +63,10 @@ pub enum ToEngine {
     VoiceMode { enabled: bool },
     /// Tells the engine the client has a live on-screen canvas overlay attached.
     CanvasMode { enabled: bool },
+    /// Tells the engine the client can capture native-resolution Retina zoom crops on demand for `Out::Zoom`.
+    NativeZoom { enabled: bool },
+    /// Native-resolution zoomed crop PNG returned in response to `Out::Zoom { id, box_1000 }`.
+    ZoomImage { id: u32, width: usize, height: usize, box_1000: [u16; 4] },
     /// Structured user interaction emitted from an interactive canvas widget (`window.canvas.emit(...)`).
     CanvasEvent { at: f64, id: String, event: String, data: String },
 }
@@ -161,6 +165,8 @@ pub enum Arrived {
     VoiceMode(bool),
     /// Client announced a live on-screen canvas overlay.
     CanvasMode(bool),
+    /// Client advertised native-resolution zoom crop support.
+    NativeZoom(bool),
     /// Structured user interaction event emitted by an interactive canvas widget.
     CanvasEvent { at: f64, id: String, event: String, data: String },
 }
@@ -209,6 +215,21 @@ impl Receiver {
             ToEngine::UserInput { at, kind } => return Ok(Arrived::UserInput { at, kind }),
             ToEngine::VoiceMode { enabled } => return Ok(Arrived::VoiceMode(enabled)),
             ToEngine::CanvasMode { enabled } => return Ok(Arrived::CanvasMode(enabled)),
+            ToEngine::NativeZoom { enabled } => return Ok(Arrived::NativeZoom(enabled)),
+            ToEngine::ZoomImage { id, width, height, box_1000 } => {
+                ensure!(
+                    width > 0 && height > 0 && width <= WIDEST && height <= WIDEST && width.is_multiple_of(UNIT) && height.is_multiple_of(UNIT),
+                    "zoom image of {width} x {height} is not taken"
+                );
+                ensure!(
+                    box_1000[0] < box_1000[2] && box_1000[1] < box_1000[3] && box_1000[2] <= 1000 && box_1000[3] <= 1000,
+                    "invalid zoom rect {:?}",
+                    box_1000
+                );
+                let img = decode_png(&picture)?;
+                ensure!(img.width == width && img.height == height, "zoom PNG {}x{} does not match {width}x{height}", img.width, img.height);
+                Event::ZoomImage { id, rect: crate::patches::Rect { box_1000, zoomed: true }, image: Arc::new(img) }
+            }
             ToEngine::CanvasEvent { at, id, event, data } => return Ok(Arrived::CanvasEvent { at, id, event, data }),
         }))
     }
@@ -360,5 +381,24 @@ mod tests {
         let Arrived::UserInput { at, kind } = Receiver::default().arrived(&mut &b[..]).unwrap() else { panic!("expected UserInput") };
         assert_eq!(at, 42.5);
         assert_eq!(kind, "mouse");
+    }
+
+    #[test]
+    fn native_zoom_and_zoom_image_roundtrip() {
+        let mut b = vec![];
+        let crop = Image::new(64, 64, vec![180; 64 * 64 * 3]).unwrap();
+        let png = encode_png(&crop).unwrap();
+        send(&mut b, &ToEngine::NativeZoom { enabled: true }, &[]).unwrap();
+        send(&mut b, &ToEngine::ZoomImage { id: 7, width: 64, height: 64, box_1000: [100, 200, 400, 500] }, &png).unwrap();
+        let mut from = &b[..];
+        let mut r = Receiver::default();
+        let Arrived::NativeZoom(true) = r.arrived(&mut from).unwrap() else { panic!("expected NativeZoom(true)") };
+        let Arrived::Event(Event::ZoomImage { id, rect, image }) = r.arrived(&mut from).unwrap() else {
+            panic!("expected Event::ZoomImage");
+        };
+        assert_eq!(id, 7);
+        assert_eq!(rect.box_1000, [100, 200, 400, 500]);
+        assert!(rect.zoomed);
+        assert!(*image == crop);
     }
 }

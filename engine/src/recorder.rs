@@ -59,6 +59,13 @@ impl Recorder {
             Event::PerformedOutput { id, at, output } => json!({ "performed": id, "at": at, "output": output }),
             Event::Refused { id, why } => json!({ "refused": id, "why": why }),
             Event::Held { id } => json!({ "held": id }),
+            Event::ZoomImage { id, rect, image } => {
+                self.frames += 1;
+                if let To::Folder { path, .. } = &self.to {
+                    save_png(&path.join(format!("frames/{:06}.png", self.frames)), image)?;
+                }
+                json!({ "zoom_image": id, "frame": self.frames, "box_1000": rect.box_1000 })
+            }
             Event::CanvasEvent { id, event, data } => json!({ "canvas_event": { "id": id, "event": event, "data": data } }),
             Event::Frame(f) => {
                 self.frames += 1;
@@ -219,6 +226,23 @@ fn event(e: &Value, folder: &Path) -> Result<Event> {
         Event::Word(w.into())
     } else if e["pause"].as_bool() == Some(true) {
         Event::Pause
+    } else if let Some(id) = id("zoom_image") {
+        let n = e["frame"].as_u64().context("zoom_image missing frame")?;
+        let arr = e["box_1000"].as_array().context("zoom_image missing box_1000")?;
+        ensure!(arr.len() == 4, "zoom_image box_1000 must have 4 elements");
+        let box_1000 = [
+            arr[0].as_u64().context("bad box_1000[0]")? as u16,
+            arr[1].as_u64().context("bad box_1000[1]")? as u16,
+            arr[2].as_u64().context("bad box_1000[2]")? as u16,
+            arr[3].as_u64().context("bad box_1000[3]")? as u16,
+        ];
+        let mut bytes = vec![];
+        std::io::Read::read_to_end(&mut BufReader::new(File::open(folder.join(format!("frames/{n:06}.png")))?), &mut bytes)?;
+        Event::ZoomImage {
+            id,
+            rect: crate::patches::Rect { box_1000, zoomed: true },
+            image: Arc::new(decode_png(&bytes)?),
+        }
     } else if let Some(n) = e["frame"].as_u64() {
         let mut bytes = vec![];
         std::io::Read::read_to_end(&mut BufReader::new(File::open(folder.join(format!("frames/{n:06}.png")))?), &mut bytes)?;
