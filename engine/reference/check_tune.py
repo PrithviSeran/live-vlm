@@ -12,6 +12,9 @@
 5. `states_whole` returns target-aligned teacher logits and upper-layer states unaffected by active strips, asserts
    if called while strips are merged, and yields 0 KL / 0 state distance on whole pictures.
 6. `probe` trains and evaluates the 3-class trigger head cleanly end-to-end.
+7. `grpo_loss_of` and `score_grpo_rollout`: untrained `kl == 0`, gradient matches finite differences across every
+   dense module group (`linear_attn`, `self_attn`, `shared_expert`, `everything`) with clipped GRPO + Schulman k3 KL,
+   and verifier reward ordering holds (`hit_crop > hit_full > near_miss > far_miss > silence > canvas_spam`).
 
 Exits with an error if any check fails.
 """
@@ -275,7 +278,105 @@ def main():
         assert out.with_suffix(".safetensors").exists()
         assert report["train"]["n"] > 0 and 0.0 <= report["held"]["accuracy"] <= 1.0
         print(f"6. probe end-to-end: {report['train']['n']} moments, held acc {100 * report['held']['accuracy']:.1f}%")
-    print("all six hold")
+
+    # 7. Verifiable GRPO reward ordering + untrained KL == 0 + finite-difference gradient check across all dense groups.
+    mock_moment = {
+        "expect": {"click": [300, 200, 360, 240]},
+        "regions": [[0, 0, 1000, 1000], [200, 150, 500, 450]],
+        "inside": True,
+        "already_closed": False,
+    }
+    mk_comp = lambda txt, th=12, fin=True, fc=None: {"text": txt, "thought_tokens": th, "finished": fin, "forced_close_idx": fc}
+    # Target center (330, 220) on 1000x1000 => norm (330, 220) => crop [200,150,500,450] local ((330-200)/300=433, (220-150)/300=233).
+    r_hit_crop = tune.score_grpo_rollout(mk_comp("ok</think><tool_call>\n<function=click>\n<parameter=coordinate>\n[433, 233]\n</parameter>\n<parameter=region>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), mock_moment, 1000, 1000)
+    r_hit_full = tune.score_grpo_rollout(mk_comp("ok</think><tool_call>\n<function=click>\n<parameter=coordinate>\n[330, 220]\n</parameter>\n</function>\n</tool_call><|im_end|>"), mock_moment, 1000, 1000)
+    r_near = tune.score_grpo_rollout(mk_comp("ok</think><tool_call>\n<function=click>\n<parameter=coordinate>\n[550, 233]\n</parameter>\n<parameter=region>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), mock_moment, 1000, 1000)
+    r_far = tune.score_grpo_rollout(mk_comp("ok</think><tool_call>\n<function=click>\n<parameter=coordinate>\n[950, 950]\n</parameter>\n<parameter=region>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), mock_moment, 1000, 1000)
+    r_silence = tune.score_grpo_rollout(mk_comp("</think><|im_end|>", th=0), mock_moment, 1000, 1000)
+    r_canvas = tune.score_grpo_rollout(mk_comp("ok</think><tool_call>\n<function=canvas_draw>\n<parameter=shape>\ncircle\n</parameter>\n<parameter=coordinate>\n[330, 220]\n</parameter>\n</function>\n</tool_call><|im_end|>"), mock_moment, 1000, 1000)
+    r_unclosed = tune.score_grpo_rollout(mk_comp("<tool_call>\n<function=click>\n<parameter=coordinate>\n[433, 233]\n</parameter>\n<parameter=region>\n1\n</parameter>\n</function>\n</tool_call>", fin=False), mock_moment, 1000, 1000)
+    assert r_hit_crop["hit"] and r_hit_full["hit"] and not r_near["hit"] and not r_unclosed["hit"]
+    assert r_hit_crop["reward"] > r_hit_full["reward"] > r_near["reward"] > r_far["reward"] > r_silence["reward"] > r_canvas["reward"], (
+        f"unexpected GRPO reward order: {r_hit_crop['reward']:.3f}, {r_hit_full['reward']:.3f}, {r_near['reward']:.3f}, {r_far['reward']:.3f}, {r_silence['reward']:.3f}, {r_canvas['reward']:.3f}"
+    )
+
+    # Check untrained KL == 0.0 bit-identically.
+    r.strips_from(None)
+    for s in r.strips.values():
+        s.start()
+        s.on = True
+    grpo_toks = [21, 22, 23, r.marks["close"], 31, 32, r.marks["end"]]
+    with torch.no_grad():
+        _, zero_diag = tune.grpo_loss_of(r, case, moment, grpo_toks, advantage=0.75, old_logprobs=None, kl_beta=0.04, learn=False)
+    assert zero_diag["kl"] == 0.0, f"untrained GRPO KL must be 0.0, got {zero_diag['kl']}"
+
+    # Finite-difference gradient check for grpo_loss_of across every dense module group with fixed old_logprobs + forced_close_idx.
+    values = r.values()
+    with torch.no_grad():
+        for name, v in values.items():
+            if name.endswith("out"):
+                torch.nn.init.normal_(v, std=0.002)
+        laid_g = r.lay(case, moment, [[]] * moment["step"], more=grpo_toks)
+        want_g = torch.tensor(r.fold(grpo_toks), dtype=torch.long)
+        # Precompute frozen reference log-probs and student prefix cache once (so hold_experts applies ONLY to student tail).
+        ref_pc_g, stud_pc_g = tune._grpo_prefill_caches(r, case, moment)
+        for s in r.strips.values():
+            s.on = False
+        rc0 = copy.deepcopy(ref_pc_g)
+        ref_sc0 = r.read(laid_g, rc0, laid_g.last)[-len(grpo_toks) - 1 : -1].float()
+        ref_lp_g = torch.nn.functional.log_softmax(ref_sc0, dim=-1).gather(-1, want_g[:, None]).squeeze(-1).detach()
+        for s in r.strips.values():
+            s.on = True
+        # Snapshot old_logprobs slightly perturbed (~0.02) so ratios sit strictly inside (1-eps, 1+eps) smooth region.
+        sc0 = r.read(laid_g, copy.deepcopy(stud_pc_g), laid_g.last)[-len(grpo_toks) - 1 : -1].float()
+        old_lp = (torch.nn.functional.log_softmax(sc0, dim=-1).gather(-1, want_g[:, None]).squeeze(-1) - 0.02).tolist()
+
+    for v in values.values():
+        v.requires_grad_(True)
+    held["mode"] = "keep"
+    g_loss, g_diag = tune.grpo_loss_of(
+        r, case, moment, grpo_toks, advantage=0.85, old_logprobs=old_lp, forced_close_idx=3,
+        kl_beta=0.10, clip_eps=0.2, learn=True, stud_prefix_cache=stud_pc_g, precomputed_ref_logp=ref_lp_g,
+    )
+    held["mode"] = None
+    g_loss.backward()
+    g_grads = {name: v.grad.clone().double() for name, v in values.items()}
+    for v in values.values():
+        v.requires_grad_(False)
+        v.grad = None
+
+    def eval_grpo_scalar():
+        held["mode"] = "kept"
+        with torch.no_grad():
+            val, _ = tune.grpo_loss_of(
+                r, case, moment, grpo_toks, advantage=0.85, old_logprobs=old_lp, forced_close_idx=3,
+                kl_beta=0.10, clip_eps=0.2, learn=False, stud_prefix_cache=stud_pc_g, precomputed_ref_logp=ref_lp_g,
+            )
+        held["mode"] = None
+        return val.item()
+
+    assert abs(eval_grpo_scalar() - g_loss.item()) < 1e-5 * max(1.0, abs(g_loss.item()))
+    g_bad = []
+    with torch.no_grad():
+        for label, belongs in groups.items():
+            along = {n: g for n, g in g_grads.items() if belongs(n)}
+            size = sum((g**2).sum() for g in along.values()).sqrt().item()
+            assert size > 0, f"grpo, {label}: no gradient at all"
+            ratios = []
+            for step in (3e-3, 1e-3):
+                ends = []
+                for sign in (1, -1):
+                    for n, g in along.items():
+                        values[n].add_((sign * step * g / size).float())
+                    ends.append(eval_grpo_scalar())
+                    for n, g in along.items():
+                        values[n].sub_((sign * step * g / size).float())
+                ratios.append((ends[0] - ends[1]) / (2 * step) / size)
+            print(f"7. grpo, {label}: gradient size {size:.3e}; measured / computed: {', '.join(f'{x:.4f}' for x in ratios)}", flush=True)
+            if min(abs(x - 1) for x in ratios) > 0.01 or max(abs(x - 1) for x in ratios) > 0.2:
+                g_bad.append(label)
+    assert not g_bad, f"GRPO gradient wrong for {g_bad}"
+    print("all seven hold")
 
 
 if __name__ == "__main__":

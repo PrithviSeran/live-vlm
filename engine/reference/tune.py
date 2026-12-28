@@ -49,10 +49,12 @@ where the file is a list such as `[{"what": "score", "samples": ..., "way": "who
 
 import argparse
 import contextlib
+import copy
 import functools
 import json
 import math
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -238,6 +240,7 @@ class Reader:
         self.rgb.cache_clear()
         self.patches.cache_clear()
         self.whole.cache_clear()
+        self.see_crop.cache_clear()
         if self.max_thought:
             self.marks["max_thought"] = self.max_thought
 
@@ -313,9 +316,10 @@ class Reader:
         pixels, rows, cols = self.patches(name)
         return visual(pixels.to(self.device, visual.dtype), grid_thw=torch.tensor([[1, rows, cols]], device=self.device)).pooler_output
 
+    @functools.lru_cache(maxsize=256)
     @torch.no_grad()
     def see_crop(self, name, rect):
-        """Encodes a rectangular crop `[x0, y0, x1, y1]` (pixels on the scaled screen) as a standalone ViT image."""
+        """Encodes a rectangular crop `(x0, y0, x1, y1)` (pixels on the scaled screen) as a standalone ViT image."""
         if rect is None:
             return self.whole(name)
         x0, y0, x1, y1 = rect
@@ -378,7 +382,7 @@ class Reader:
                 last = len(ids)
                 ids.extend([self.marks["image"]] * (r_sq * c_sq))
                 places.extend([at, at + r, at + c] for r in range(r_sq) for c in range(c_sq))
-                values.append(self.see_crop(case["screens"][piece["p"]], piece["rect"]).to(embed.weight.dtype))
+                values.append(self.see_crop(case["screens"][piece["p"]], tuple(piece["rect"])).to(embed.weight.dtype))
                 at += max(r_sq, c_sq)
             else:
                 # The engine gives part of a picture as a picture is read, row by row.
@@ -499,7 +503,7 @@ def check(r, a):
                 for n, piece in enumerate(pictures):
                     want = key[f"{name}.picture.{n}"]
                     if "rect" in piece:
-                        got = r.see_crop(case["screens"][piece["p"]], piece["rect"]).float().cpu()
+                        got = r.see_crop(case["screens"][piece["p"]], tuple(piece["rect"])).float().cpu()
                     else:
                         got = r.see(case["screens"][piece["p"]], piece["s"]).float().cpu()
                     worst_picture = max(worst_picture, ((got - want).norm() / want.norm()).item())
@@ -1199,6 +1203,747 @@ def sft(r, a):
     print(f"sft done: {len(log)} steps in {time.time() - start:.0f}s ({lost} OOM) -> {a.out}", flush=True)
 
 
+# ---------------------------------------------------------------- grpo (Verifiable GUI-G2 + InfiGUI-R1)
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n(.*?)\n</parameter>", re.DOTALL)
+_FUNC_RE = re.compile(r"^\s*<function=([^>\n]+)>\n(.*?)</function>\s*$", re.DOTALL)
+
+
+def _parse_point_1000(raw: str):
+    """Exact Python mirror of Rust `action::parse_point`: accepts `[x, y]`, `(x, y)`, or `x, y` in `0..=1000`."""
+    s = raw.strip()
+    try:
+        arr = json.loads(s)
+        if isinstance(arr, list) and len(arr) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in arr):
+            x, y = arr
+            return (x, y) if (0 <= x <= 1000 and 0 <= y <= 1000) else None
+    except Exception:
+        pass
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1]
+    parts = s.split(",")
+    if len(parts) != 2:
+        return None
+    try:
+        x, y = int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None
+    return (x, y) if (0 <= x <= 1000 and 0 <= y <= 1000) else None
+
+
+def _rect_map(box_1000, pt):
+    """Exact Python mirror of Rust `patches::Rect::map`."""
+    x0, y0, x1, y1 = box_1000
+    rx, ry = pt
+    x = x0 + (rx * (x1 - x0) + 500) // 1000
+    y = y0 + (ry * (y1 - y0) + 500) // 1000
+    return (min(1000, x), min(1000, y))
+
+
+def _resolve_point(pt, region: int, regions, check_bezel: bool = True):
+    """Exact Python mirror of Rust `Action::resolve_err` (including double-map edge-bezel guard on clicks).
+
+    Returns `(resolved_pt, err_kind)` where `err_kind` is `None`, `"stale_region"`, or `"double_map"`.
+    """
+    if region == 0:
+        return pt, None
+    if not regions or region >= len(regions) or regions[region] is None:
+        return None, "stale_region"
+    box = regions[region]
+    x0, y0, x1, y1 = box
+    mapped = _rect_map(box, pt)
+    if check_bezel:
+        small_crop = (x1 - x0 <= 500) or (y1 - y0 <= 500)
+        if small_crop and x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1:
+            collapsed = (
+                (mapped[0] >= 992 and pt[0] < 992)
+                or (mapped[0] <= 8 and pt[0] > 8)
+                or (mapped[1] <= 12 and pt[1] > 12)
+                or (mapped[1] >= 992 and pt[1] < 992)
+            )
+            if collapsed:
+                return None, "double_map"
+    return mapped, None
+
+
+def _canonical_keys(keys):
+    aliases = {
+        "command": "cmd", "meta": "cmd", "super": "cmd", "control": "ctrl",
+        "option": "alt", "opt": "alt", "return": "enter", "esc": "escape",
+        "del": "delete", "spacebar": "space", "plus": "+",
+        "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+    }
+    norm = [aliases.get(k.strip().lower(), k.strip().lower()) for k in keys]
+    mods = sorted(k for k in norm if k in ("alt", "cmd", "ctrl", "shift"))
+    rest = [k for k in norm if k not in ("alt", "cmd", "ctrl", "shift")]
+    return mods + rest
+
+
+def parse_tool_calls_outside_think(text: str, already_closed: bool, regions):
+    """Extracts and validates `<tool_call>` blocks strictly outside `<think>...</think>`.
+
+    Returns a dict with keys: `answer_text`, `spoken`, `calls`, `malformed`, `stale_region`, `canvas_calls`, `xml_leak`.
+    """
+    clean = text.replace("<|im_end|>", "")
+    if not already_closed:
+        if "</think>" not in clean:
+            return {
+                "answer_text": "",
+                "spoken": "",
+                "calls": [],
+                "malformed": 0,
+                "stale_region": 0,
+                "canvas_calls": 0,
+                "xml_leak": False,
+            }
+        answer_text = clean.split("</think>", 1)[1]
+    else:
+        answer_text = clean
+
+    calls = []
+    malformed = 0
+    stale_region = 0
+    canvas_calls = 0
+
+    for m in _TOOL_CALL_RE.finditer(answer_text):
+        body = m.group(1)
+        fm = _FUNC_RE.match(body)
+        if not fm:
+            malformed += 1
+            continue
+        fname = fm.group(1).strip()
+        pbody = fm.group(2)
+        params = {}
+        dup = False
+        pos = 0
+        for pm in _PARAM_RE.finditer(pbody):
+            if pbody[pos : pm.start()].strip():
+                dup = True
+                break
+            k, v = pm.group(1).strip(), pm.group(2)
+            if k in params:
+                dup = True
+                break
+            params[k] = v
+            pos = pm.end()
+        if dup or pbody[pos:].strip():
+            malformed += 1
+            continue
+
+        if fname in ("canvas_draw", "canvas"):
+            canvas_calls += 1
+            calls.append({"func": fname, "region": 0, "point": None, "err": None, "params": params})
+            continue
+
+        uses_region = fname in ("click", "double_click", "right_click", "drag", "scroll")
+        region = 0
+        if "region" in params:
+            if not uses_region:
+                malformed += 1
+                continue
+            try:
+                region = int(params.pop("region").strip())
+                if region < 0:
+                    raise ValueError
+            except ValueError:
+                malformed += 1
+                continue
+
+        if fname in ("click", "double_click", "right_click"):
+            if set(params.keys()) != {"coordinate"}:
+                malformed += 1
+                continue
+            pt = _parse_point_1000(params["coordinate"])
+            if pt is None:
+                malformed += 1
+                continue
+            resolved, err = _resolve_point(pt, region, regions, check_bezel=False)
+            if err is not None:
+                stale_region += 1
+                calls.append({"func": fname, "region": region, "point": None, "err": err, "params": params})
+            else:
+                calls.append({"func": fname, "region": region, "point": resolved, "err": None, "params": params})
+        elif fname == "drag":
+            params.pop("coordinate", None)
+            if set(params.keys()) != {"start_coordinate", "end_coordinate"}:
+                malformed += 1
+                continue
+            p0 = _parse_point_1000(params["start_coordinate"])
+            p1 = _parse_point_1000(params["end_coordinate"])
+            if p0 is None or p1 is None or p0 == p1:
+                malformed += 1
+                continue
+            r0, e0 = _resolve_point(p0, region, regions, check_bezel=False)
+            r1, e1 = _resolve_point(p1, region, regions, check_bezel=False)
+            if e0 or e1:
+                stale_region += 1
+                calls.append({"func": fname, "region": region, "point": None, "err": e0 or e1, "params": params})
+            else:
+                calls.append({"func": fname, "region": region, "point": (r0, r1), "err": None, "params": params})
+        elif fname == "scroll":
+            if not {"coordinate", "amount"}.issubset(params.keys()) or not set(params.keys()).issubset({"coordinate", "amount", "direction"}):
+                malformed += 1
+                continue
+            pt = _parse_point_1000(params["coordinate"])
+            try:
+                amt = int(params["amount"].strip())
+            except ValueError:
+                amt = 0
+            if pt is None or amt == 0:
+                malformed += 1
+                continue
+            if "direction" in params:
+                d = params["direction"].strip().strip('"').lower()
+                if d == "down":
+                    amt = abs(amt)
+                elif d == "up":
+                    amt = -abs(amt)
+                else:
+                    malformed += 1
+                    continue
+            resolved, err = _resolve_point(pt, region, regions, check_bezel=False)
+            if err is not None:
+                stale_region += 1
+                calls.append({"func": fname, "region": region, "point": None, "err": err, "params": params})
+            else:
+                calls.append({"func": fname, "region": region, "point": resolved, "amount": amt, "err": None, "params": params})
+        elif fname == "key":
+            if set(params.keys()) != {"keys"}:
+                malformed += 1
+                continue
+            try:
+                ks = json.loads(params["keys"].strip())
+                if not isinstance(ks, list) or not ks or not all(isinstance(k, str) and k.strip() for k in ks):
+                    raise ValueError
+            except Exception:
+                malformed += 1
+                continue
+            calls.append({"func": fname, "region": 0, "keys": ks, "err": None, "params": params})
+        elif fname == "type":
+            if set(params.keys()) != {"text"} or not params["text"]:
+                malformed += 1
+                continue
+            calls.append({"func": fname, "region": 0, "text": params["text"], "err": None, "params": params})
+        else:
+            malformed += 1
+
+    spoken = _TOOL_CALL_RE.sub("", answer_text).strip()
+    xml_leak = any(tok in spoken for tok in ("<tool_call>", "</tool_call>", "<function=", "<parameter=", "<think>", "</think>"))
+    return {
+        "answer_text": answer_text,
+        "spoken": spoken,
+        "calls": calls,
+        "malformed": malformed,
+        "stale_region": stale_region,
+        "canvas_calls": canvas_calls,
+        "xml_leak": xml_leak,
+    }
+
+
+def _box_edge_dist(px: float, py: float, box) -> float:
+    x0, y0, x1, y1 = box
+    dx = (x0 - px) if px < x0 else ((px - x1) if px > x1 else 0.0)
+    dy = (y0 - py) if py < y0 else ((py - y1) if py > y1 else 0.0)
+    return math.hypot(dx, dy)
+
+
+def score_grpo_rollout(completion: dict, moment: dict, width: int, height: int) -> dict:
+    """Verifiable `GUI-G2` + `UI-R1` + `InfiGUI-R1` reward for one rollout completion.
+
+    Returns `{reward, hit, pixel_error, r_point, r_region, r_format, r_hygiene, used_region, expected_inside}`.
+    """
+    regions = moment.get("regions") or []
+    already_closed = bool(moment.get("already_closed", False))
+    finished = bool(completion.get("finished", False))
+    thought_tokens = int(completion.get("thought_tokens", 0))
+    forced_close = completion.get("forced_close_idx") is not None
+    parsed = parse_tool_calls_outside_think(completion.get("text", ""), already_closed, regions)
+
+    expect = moment.get("expect")
+    r_point, r_region, r_format, r_hygiene = 0.0, 0.0, 0.0, 0.0
+    hit = False
+    pixel_error = None
+    used_region = None
+    expected_inside = bool(moment.get("inside"))
+
+    calls = parsed["calls"]
+    non_canvas = [c for c in calls if c["func"] not in ("canvas_draw", "canvas")]
+    first = calls[0] if calls else None
+
+    click_map = {"click": "click", "double": "double_click", "right": "right_click"}
+    if isinstance(expect, dict) and any(k in expect for k in click_map):
+        exp_key = next(k for k in click_map if k in expect)
+        want_func = click_map[exp_key]
+        box = expect[exp_key]
+        x0, y0, x1, y1 = box
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        cx_1000 = int(round(cx * 1000.0 / max(1, width - 1)))
+        cy_1000 = int(round(cy * 1000.0 / max(1, height - 1)))
+        active_covering = [
+            rid for rid in range(1, len(regions))
+            if regions[rid] is not None
+            and regions[rid] != [0, 0, 1000, 1000]
+            and regions[rid][0] <= cx_1000 <= regions[rid][2]
+            and regions[rid][1] <= cy_1000 <= regions[rid][3]
+        ]
+        if active_covering:
+            expected_inside = True
+
+        if first is None:
+            # Explicit silence penalty on action steps so silence is always strictly worse than attempting a click.
+            r_hygiene -= 0.35
+        elif first.get("err") is not None:
+            used_region = first.get("region")
+            r_region = -0.35
+        elif first["func"] == want_func and first.get("point") is not None:
+            gx, gy = first["point"]
+            used_region = first["region"]
+            px = gx * max(0, width - 1) // 1000
+            py = gy * max(0, height - 1) // 1000
+            d_edge = _box_edge_dist(px, py, box)
+            d_center = math.hypot(px - cx, py - cy)
+            pixel_error = d_edge
+            hit = d_edge == 0.0
+            if hit:
+                r_point = 1.0 + 0.10 * math.exp(-((d_center / 30.0) ** 2))
+            else:
+                r_point = 0.50 * math.exp(-((d_edge / 80.0) ** 2))
+
+            if active_covering:
+                r_region = 0.25 if used_region in active_covering else -0.25
+            else:
+                r_region = 0.10 if used_region == 0 else -0.35
+        else:
+            # Wrong tool type on a click step.
+            r_point = 0.0
+    elif isinstance(expect, dict) and "key" in expect:
+        want = expect["key"]
+        if first is None:
+            r_hygiene -= 0.35
+        elif first["func"] == "key" and first.get("err") is None:
+            got_norm = _canonical_keys(first["keys"])
+            alts = [_canonical_keys(alt.split("+")) for alt in want.split("|")]
+            hit = got_norm in alts
+            r_point = 1.0 if hit else 0.0
+    elif isinstance(expect, dict) and "type" in expect:
+        want = expect["type"].strip().lower()
+        if first is None:
+            r_hygiene -= 0.35
+        elif first["func"] == "type" and first.get("err") is None:
+            hit = first["text"].strip().lower() == want
+            r_point = 1.0 if hit else 0.0
+    elif isinstance(expect, dict) and "scroll" in expect:
+        want_dir = 1 if expect["scroll"] > 0 else -1
+        if first is None:
+            r_hygiene -= 0.35
+        elif first["func"] == "scroll" and first.get("err") is None:
+            got_dir = 1 if first["amount"] > 0 else -1
+            hit = got_dir == want_dir
+            r_point = 1.0 if hit else 0.0
+    elif isinstance(expect, dict) and "scroll_at" in expect:
+        want_dir = 1 if expect["scroll_at"]["dir"] > 0 else -1
+        area = expect["scroll_at"]["area"]
+        if first is None:
+            r_hygiene -= 0.35
+        elif first["func"] == "scroll" and first.get("err") is None and first.get("point") is not None:
+            gx, gy = first["point"]
+            px = gx * max(0, width - 1) // 1000
+            py = gy * max(0, height - 1) // 1000
+            d_edge = _box_edge_dist(px, py, area)
+            pixel_error = d_edge
+            got_dir = 1 if first["amount"] > 0 else -1
+            hit = (d_edge == 0.0) and (got_dir == want_dir)
+            r_point = 1.0 if hit else (0.40 * math.exp(-((d_edge / 80.0) ** 2)) if got_dir == want_dir else 0.0)
+    elif isinstance(expect, dict) and "drag" in expect:
+        b0, b1 = expect["drag"]["from"], expect["drag"]["to"]
+        if first is None:
+            r_hygiene -= 0.35
+        elif first["func"] == "drag" and first.get("err") is None and first.get("point") is not None:
+            (g0x, g0y), (g1x, g1y) = first["point"]
+            d0 = _box_edge_dist(g0x * max(0, width - 1) // 1000, g0y * max(0, height - 1) // 1000, b0)
+            d1 = _box_edge_dist(g1x * max(0, width - 1) // 1000, g1y * max(0, height - 1) // 1000, b1)
+            d_edge = max(d0, d1)
+            pixel_error = d_edge
+            hit = d_edge == 0.0
+            r_point = 1.0 if hit else 0.50 * math.exp(-((d_edge / 80.0) ** 2))
+
+    # Format reward: clean finished single tool call with zero parse/region/XML errors.
+    if finished and non_canvas and parsed["malformed"] == 0 and parsed["stale_region"] == 0 and not parsed["xml_leak"]:
+        r_format = 0.15
+
+    # Hygiene penalties (prevent canvas spam, rambling <think>, truncation, multi-call batching, zero-think collapse).
+    if parsed["canvas_calls"] > 0:
+        r_hygiene -= 0.50
+    if forced_close or thought_tokens > 112:
+        r_hygiene -= 0.20
+    if not finished:
+        r_hygiene -= 0.25
+    if len(calls) > 1:
+        r_hygiene -= 0.15
+    if not already_closed and thought_tokens == 0:
+        r_hygiene -= 0.10
+
+    total = r_point + r_region + r_format + r_hygiene
+    return {
+        "reward": total,
+        "hit": hit,
+        "pixel_error": pixel_error,
+        "r_point": r_point,
+        "r_region": r_region,
+        "r_format": r_format,
+        "r_hygiene": r_hygiene,
+        "used_region": used_region,
+        "expected_inside": expected_inside,
+    }
+
+
+@torch.no_grad()
+def _grpo_prefill_caches(r, case, moment):
+    """Prefills `0..laid.last` once for frozen reference (`s.on=False`) and student (`s.on=True`) per GRPO group."""
+    assert not any(s.merged for s in r.strips.values()), "grpo cannot run while strips are merged"
+    prompt_laid = r.lay(case, moment, [[]] * moment["step"])
+    ref_cache = DynamicCache(config=r.model.config)
+    stud_cache = DynamicCache(config=r.model.config)
+    if prompt_laid.last > 0:
+        was = [s.on for s in r.strips.values()]
+        for s in r.strips.values():
+            s.on = False
+        try:
+            r.read(prompt_laid, ref_cache, 0, prompt_laid.last)
+        finally:
+            for s, on in zip(r.strips.values(), was):
+                s.on = on
+        r.read(prompt_laid, stud_cache, 0, prompt_laid.last)
+    return ref_cache, stud_cache
+
+
+def grpo_loss_of(
+    r,
+    case,
+    moment,
+    tokens,
+    advantage: float,
+    old_logprobs=None,
+    forced_close_idx=None,
+    kl_beta: float = 0.04,
+    clip_eps: float = 0.2,
+    learn: bool = True,
+    ref_prefix_cache=None,
+    stud_prefix_cache=None,
+    precomputed_ref_logp=None,
+):
+    """Clipped GRPO policy surrogate (dual-clip on negative advantage) + Schulman `k3` KL anchor to frozen base Qwen4.
+
+    Prefix before the newest image (`0..laid.last`) is cached under `no_grad` (or reused across a group via
+    `ref_prefix_cache` / `stud_prefix_cache`), matching `sft_loss_of`.
+    Returns `(total_loss, diag_dict)`.
+    """
+    assert tokens, "grpo_loss_of requires non-empty completion tokens"
+    assert not any(s.merged for s in r.strips.values()), "grpo_loss_of cannot run while strips are merged"
+    laid = r.lay(case, moment, [[]] * moment["step"], more=tokens)
+    want = torch.tensor(r.fold(tokens), device=r.device, dtype=torch.long)
+
+    mask = torch.ones(len(tokens), device=r.device, dtype=torch.float32)
+    if forced_close_idx is not None and 0 <= forced_close_idx < len(tokens):
+        mask[forced_close_idx] = 0.0
+    denom = mask.sum().clamp(min=1.0)
+
+    # 1. Exact frozen base log-probs using identical prefix/tail split so untrained `kl == 0.0` bit-identically.
+    if precomputed_ref_logp is not None:
+        ref_logp = precomputed_ref_logp
+    else:
+        was = [s.on for s in r.strips.values()]
+        for s in r.strips.values():
+            s.on = False
+        try:
+            with torch.no_grad():
+                if ref_prefix_cache is not None:
+                    ref_cache = copy.deepcopy(ref_prefix_cache)
+                else:
+                    ref_cache = DynamicCache(config=r.model.config)
+                    if laid.last > 0:
+                        r.read(laid, ref_cache, 0, laid.last)
+                ref_scores = r.read(laid, ref_cache, laid.last)
+                assert ref_scores.shape[0] >= len(tokens) + 1, "tail shorter than completion + 1"
+                ref_logits = ref_scores[-len(tokens) - 1 : -1].float()
+                ref_logp = nn.functional.log_softmax(ref_logits, dim=-1).gather(-1, want[:, None]).squeeze(-1).detach()
+                del ref_cache, ref_scores, ref_logits
+        finally:
+            for s, on in zip(r.strips.values(), was):
+                s.on = on
+
+    # 2. Student forward pass with gradients through newest image + completion.
+    if stud_prefix_cache is not None:
+        cache = copy.deepcopy(stud_prefix_cache)
+    else:
+        cache = DynamicCache(config=r.model.config)
+        with torch.no_grad():
+            if laid.last > 0:
+                r.read(laid, cache, 0, laid.last)
+    with torch.set_grad_enabled(learn):
+        scores = r.read(laid, cache, laid.last)
+        assert scores.shape[0] >= len(tokens) + 1, "tail shorter than completion + 1"
+        s_logits = scores[-len(tokens) - 1 : -1].float()
+        s_logp = nn.functional.log_softmax(s_logits, dim=-1).gather(-1, want[:, None]).squeeze(-1)
+
+        lp_diff_abs = 0.0
+        if old_logprobs is not None:
+            old_lp = torch.tensor(old_logprobs, device=r.device, dtype=torch.float32)
+            assert old_lp.shape == s_logp.shape, f"old_logprobs len {len(old_logprobs)} != tokens len {len(tokens)}"
+            lp_diff_abs = ((s_logp.detach() - old_lp).abs() * mask).sum().item() / denom.item()
+            ratio = torch.exp((s_logp - old_lp).clamp(-2.0, 2.0))
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+            surr = torch.minimum(ratio * advantage, clipped * advantage)
+            if advantage < 0.0:
+                # Dual-clip PPO (Ye et al.): bounds negative-advantage spikes from BF16 MoE routing drift.
+                surr = torch.maximum(surr, torch.full_like(surr, 3.0 * advantage))
+            pg_tok = -surr
+            clip_frac = (((ratio < 1.0 - clip_eps) | (ratio > 1.0 + clip_eps)).float() * mask).sum().item() / denom.item()
+        else:
+            ratio = torch.exp(s_logp - s_logp.detach())
+            pg_tok = -(ratio * advantage)
+            clip_frac = 0.0
+
+        pg_loss = (pg_tok * mask).sum() / denom
+        log_diff = (ref_logp - s_logp).clamp(-5.0, 5.0)
+        kl_tok = torch.exp(log_diff) - log_diff - 1.0
+        kl_loss = (kl_tok * mask).sum() / denom
+        total = pg_loss + kl_beta * kl_loss
+
+        diag = {
+            "loss": total.item(),
+            "pg": pg_loss.item(),
+            "kl": kl_loss.item(),
+            "clip_frac": clip_frac,
+            "lp_diff": lp_diff_abs,
+            "tokens": int(denom.item()),
+        }
+        return total, diag
+
+
+def grpo(r, a):
+    """Verifiable GRPO optimizer consuming `real rollout` group completions and `samples.json`."""
+    if Path(a.out).exists():
+        print(f"{a.out} is there already: not trained again", flush=True)
+        return
+    assert a.rollouts, "grpo requires --rollouts <path from real rollout>"
+    assert a.accum >= 1, f"--accum must be >= 1, got {a.accum}"
+    assert a.warm >= 1, f"--warm must be >= 1, got {a.warm}"
+    assert a.kl_beta >= 0.0, f"--kl-beta must be >= 0, got {a.kl_beta}"
+    assert a.clip_eps > 0.0, f"--clip-eps must be > 0, got {a.clip_eps}"
+    r.use(a.samples, a.screens)
+    if a.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    torch.manual_seed(a.seed)
+
+    # Index exported moments by `(case_name, step)`.
+    moment_index = {}
+    for case in r.cases:
+        way = "regions" if "regions" in case else "squares"
+        for m in case[way]:
+            moment_index[(case["name"], int(m["step"]))] = (case, m)
+
+    rollout_doc = json.loads(Path(a.rollouts).read_text())
+    raw_groups = rollout_doc.get("rollouts", [])
+    unit = r.marks["unit"]
+
+    # Score every rollout group deterministically before optimization.
+    groups = []
+    skipped_missing, skipped_zero_var, skipped_len = 0, 0, 0
+    total_hits, total_comps, inside_hits, inside_comps, all_rewards = 0, 0, 0, 0, []
+
+    for item in raw_groups:
+        key = (item["case"], int(item["step"]))
+        if key not in moment_index:
+            skipped_missing += 1
+            continue
+        case, moment = moment_index[key]
+        comps = [c for c in item.get("completions", []) if c.get("tokens")]
+        if len(comps) < 2:
+            skipped_zero_var += 1
+            continue
+        total_sq = (case["width"] // unit) * (case["height"] // unit)
+        max_comp_len = max(len(c["tokens"]) for c in comps)
+        if sft_learned_from(moment, max_comp_len, unit, total_sq) > a.most_tokens:
+            skipped_len += 1
+            continue
+
+        scored = [score_grpo_rollout(c, moment, case["width"], case["height"]) for c in comps]
+        rewards = [s["reward"] for s in scored]
+        all_rewards.extend(rewards)
+        for s in scored:
+            total_comps += 1
+            if s["hit"]:
+                total_hits += 1
+            if s["expected_inside"]:
+                inside_comps += 1
+                if s["hit"]:
+                    inside_hits += 1
+
+        mean_r = sum(rewards) / len(rewards)
+        var_r = sum((x - mean_r) ** 2 for x in rewards) / len(rewards)
+        std_r = math.sqrt(var_r)
+        if std_r < a.min_std:
+            skipped_zero_var += 1
+            continue
+        advs = [(x - mean_r) / (std_r + 1e-6) for x in rewards]
+        groups.append((case, moment, comps, scored, advs, mean_r, std_r))
+
+    hit_pct = 100.0 * total_hits / max(1, total_comps)
+    in_pct = 100.0 * inside_hits / max(1, inside_comps)
+    avg_r = sum(all_rewards) / max(1, len(all_rewards))
+    print(
+        f"grpo: {len(groups)} active groups from {len(raw_groups)} rollout moments "
+        f"(skipped: zero_var={skipped_zero_var}, len={skipped_len}, missing={skipped_missing}) | "
+        f"rollout mean_r={avg_r:.3f}, hit={total_hits}/{total_comps} ({hit_pct:.1f}%), "
+        f"inside={inside_hits}/{inside_comps} ({in_pct:.1f}%)",
+        flush=True,
+    )
+    if not groups:
+        raise SystemExit("STOP: grpo found 0 active groups with reward variance >= --min-std")
+
+    rng = random.Random(a.seed)
+    rng.shuffle(groups)
+    base = groups[: a.limit]
+    todo = []
+    for p_idx in range(a.passes):
+        extra = list(base)
+        if p_idx > 0:
+            rng.shuffle(extra)
+        todo.extend(extra)
+
+    values = list(r.values().values())
+    if a.init_adapter:
+        r.strips_from(a.init_adapter)
+        print(f"grpo: warm-started strips from {a.init_adapter} (KL anchored to frozen base Qwen4)", flush=True)
+    else:
+        for s in r.strips.values():
+            s.start()
+            s.on = True
+    for v in values:
+        v.requires_grad_(True)
+
+    print(
+        f"grpo: {len(todo)} group updates ({len(base)} x {a.passes}), "
+        f"{sum(v.numel() for v in values) / 1e6:.1f}M params, lr={a.rate}, accum={a.accum}, "
+        f"kl_beta={a.kl_beta}, clip_eps={a.clip_eps}",
+        flush=True,
+    )
+
+    optimiser = torch.optim.AdamW(values, lr=a.rate, weight_decay=0.0)
+    start, recent_loss, recent_kl, recent_clip, recent_r, log, lost, micro = time.time(), [], [], [], [], [], 0, 0
+
+    try:
+        for n, (case, moment, comps, scored, advs, mean_r, std_r) in enumerate(todo, 1):
+            began = time.time()
+            g_len = len(comps)
+            g_loss, g_kl, g_clip, g_lp_diff, ok_count = 0.0, 0.0, 0.0, 0.0, 0
+            loss_t, ref_pc, stud_pc = None, None, None
+            try:
+                ref_pc, stud_pc = _grpo_prefill_caches(r, case, moment)
+                for comp, adv in zip(comps, advs):
+                    loss_t, diag = grpo_loss_of(
+                        r,
+                        case,
+                        moment,
+                        comp["tokens"],
+                        advantage=adv,
+                        old_logprobs=comp.get("old_logprobs"),
+                        forced_close_idx=comp.get("forced_close_idx"),
+                        kl_beta=a.kl_beta,
+                        clip_eps=a.clip_eps,
+                        learn=True,
+                        ref_prefix_cache=ref_pc,
+                        stud_prefix_cache=stud_pc,
+                    )
+                    if not torch.isfinite(loss_t):
+                        write_json(Path(a.out).with_suffix(".log.json"), log)
+                        raise SystemExit(f"STOP: non-finite GRPO loss at group {n} ({case['name']}[{moment['step']}])")
+                    (loss_t / g_len).backward()
+                    g_loss += diag["loss"]
+                    g_kl += diag["kl"]
+                    g_clip += diag["clip_frac"]
+                    g_lp_diff += diag["lp_diff"]
+                    ok_count += 1
+                    loss_t = None
+                ref_pc, stud_pc = None, None
+                if n == 1:
+                    print(
+                        f"grpo group 1 parity check: mean |s_logp - rust_old_logp|={g_lp_diff / g_len:.4f}, "
+                        f"kl={g_kl / g_len:.4f}, clip={100 * g_clip / g_len:.1f}%",
+                        flush=True,
+                    )
+            except torch.OutOfMemoryError:
+                loss_t, ref_pc, stud_pc = None, None, None
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+                ok_count = 0
+                if a.device == "cuda":
+                    torch.cuda.empty_cache()
+                lost += 1
+                print(f"grpo group {n} ({case['name']}[{moment['step']}]) OOM: {lost} skipped", flush=True)
+                if lost > a.most_lost:
+                    raise SystemExit(f"STOP: {lost} OOM groups exceeded --most-lost {a.most_lost}")
+
+            if ok_count == g_len:
+                micro += 1
+                avg_gl, avg_kl, avg_cl = g_loss / g_len, g_kl / g_len, g_clip / g_len
+                recent_loss.append(avg_gl)
+                recent_kl.append(avg_kl)
+                recent_clip.append(avg_cl)
+                recent_r.append(mean_r)
+                log.append({
+                    "group": n,
+                    "case": case["name"],
+                    "step": moment["step"],
+                    "mean_reward": mean_r,
+                    "std_reward": std_r,
+                    "hits": sum(1 for s in scored if s["hit"]),
+                    "group_size": g_len,
+                    "loss": avg_gl,
+                    "kl": avg_kl,
+                    "clip_frac": avg_cl,
+                    "seconds": time.time() - began,
+                })
+
+            if micro > 0 and (micro >= a.accum or n == len(todo)):
+                if micro > 1:
+                    for v in values:
+                        if v.grad is not None:
+                            v.grad.div_(micro)
+                lr = a.rate * min(1.0, n / a.warm) * max(0.1, 1.0 - (n - 1) / max(1, len(todo)))
+                for pg in optimiser.param_groups:
+                    pg["lr"] = lr
+                torch.nn.utils.clip_grad_norm_(values, 1.0)
+                optimiser.step()
+                optimiser.zero_grad(set_to_none=True)
+                micro = 0
+
+            if recent_loss and (n % a.every == 0 or n == len(todo)):
+                mem = f", {torch.cuda.max_memory_allocated() / 2**30:.0f} GB peak" if a.device == "cuda" else ""
+                print(
+                    f"grpo {n}/{len(todo)}: loss={sum(recent_loss)/len(recent_loss):.4f}, "
+                    f"kl={sum(recent_kl)/len(recent_kl):.4f}, clip={100*sum(recent_clip)/len(recent_clip):.1f}%, "
+                    f"mean_r={sum(recent_r)/len(recent_r):.3f}, {(time.time() - start)/n:.2f}s/group{mem}",
+                    flush=True,
+                )
+                recent_loss, recent_kl, recent_clip, recent_r = [], [], [], []
+            if n % 50 == 0:
+                r.save_strips(Path(a.out).with_suffix(".part.safetensors"))
+                write_json(Path(a.out).with_suffix(".log.json"), log)
+    finally:
+        optimiser.zero_grad(set_to_none=True)
+        for v in values:
+            v.requires_grad_(False)
+            v.grad = None
+
+    r.save_strips(a.out)
+    write_json(Path(a.out).with_suffix(".log.json"), log)
+    print(f"grpo done: {len(log)} groups in {time.time() - start:.0f}s ({lost} OOM) -> {a.out}", flush=True)
+
+
 def _strip_to_weight_key(where: str) -> str:
     """Maps a `tune.py` strip prefix (e.g. `layers.0.shared_expert.gate_proj`) to its safetensors weight key."""
     if ".shared_expert." in where:
@@ -1422,7 +2167,7 @@ def probe(r, a):
 # ---------------------------------------------------------------- main
 
 
-WHAT = ["check", "score", "train", "sft", "merge-checkpoint", "right", "judge", "loss", "gate", "probe"]
+WHAT = ["check", "score", "train", "sft", "grpo", "merge-checkpoint", "right", "judge", "loss", "gate", "probe"]
 
 
 def main():
@@ -1446,6 +2191,11 @@ def main():
     p.add_argument("--no-quiet", action="store_true", help="sft: exclude keep-quiet and still (`<|im_end|>`) moments so silence bias never forms")
     p.add_argument("--preserve-think", action="store_true", help="sft: place `</think>` in prefix (no CE loss on closing thought) so `<think>` stays intact")
     p.add_argument("--think-kl", type=float, default=0.0, help="sft: forward KL weight at open `<think>` against frozen base model")
+    p.add_argument("--rollouts", help="grpo: JSON file written by `real rollout`")
+    p.add_argument("--init-adapter", help="grpo: optional starting LoRA adapter (KL remains anchored to frozen base model)")
+    p.add_argument("--kl-beta", type=float, default=0.04, help="grpo: weight on Schulman k3 KL penalty to frozen base model")
+    p.add_argument("--clip-eps", type=float, default=0.2, help="grpo: PPO/GRPO ratio clipping epsilon when old_logprobs are present")
+    p.add_argument("--min-std", type=float, default=1e-4, help="grpo: minimum reward std inside a group to avoid zero-variance steps")
     p.add_argument("--values", help="check: the engine's values, written beside the samples")
     p.add_argument("--way", choices=["whole", "squares"], help="score, loss, probe: what the model is shown")
     p.add_argument("--placed", action="store_true", help="score, loss: part of a picture has the values the encoder gives it in the whole picture")
@@ -1504,7 +2254,7 @@ def main():
                 {"right": right, "judge": judge, "gate": gate, "merge-checkpoint": merge_checkpoint}[one.what](one)
             else:
                 reader = reader or Reader(a)
-                {"check": check, "score": score, "train": train, "sft": sft, "loss": loss, "probe": probe}[one.what](reader, one)
+                {"check": check, "score": score, "train": train, "sft": sft, "grpo": grpo, "loss": loss, "probe": probe}[one.what](reader, one)
         except SystemExit as stop:
             if not one.spares:
                 raise
