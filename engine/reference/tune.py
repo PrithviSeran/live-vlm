@@ -1066,12 +1066,24 @@ def sft(r, a):
     unit = r.marks["unit"]
     all_lessons = []
     skipped_quiet = 0
+    skipped_setup = 0
+    only_last_axes = {x.strip() for x in (a.only_last_axes or "").split(",") if x.strip()}
     for case in r.cases:
         way = "regions" if "regions" in case else "squares"
-        for moment in case[way]:
+        moments = case[way]
+        last_idx = len(moments) - 1
+        axis = case.get("axis") or ""
+        for idx, moment in enumerate(moments):
             kind = moment.get("kind")
             if a.no_quiet and kind in ("keep quiet", "no action"):
                 skipped_quiet += 1
+                continue
+            # Never supervise intentional near-miss `refuse_action` setup steps (their `right` target is the deliberate miss).
+            if moment.get("refuse_action") is not None:
+                skipped_setup += 1
+                continue
+            if axis in only_last_axes and idx != last_idx:
+                skipped_setup += 1
                 continue
             prefix_toks, target = sft_target(r, moment, preserve_think=a.preserve_think)
             if not target:
@@ -1080,7 +1092,7 @@ def sft(r, a):
     lesson_len = lambda x: sft_learned_from(x[1], len(x[2]) + len(x[3]), unit, (x[0]["width"] // unit) * (x[0]["height"] // unit))
     fit = [x for x in all_lessons if lesson_len(x) <= a.most_tokens]
     print(
-        f"sft: {len(all_lessons)} kept moments (skipped_quiet={skipped_quiet}, skipped_len={len(all_lessons) - len(fit)} > {a.most_tokens})",
+        f"sft: {len(all_lessons)} kept moments (skipped_quiet={skipped_quiet}, skipped_setup={skipped_setup}, skipped_len={len(all_lessons) - len(fit)} > {a.most_tokens})",
         flush=True,
     )
     rng = random.Random(a.seed)
@@ -2191,6 +2203,7 @@ def main():
     p.add_argument("--no-quiet", action="store_true", help="sft: exclude keep-quiet and still (`<|im_end|>`) moments so silence bias never forms")
     p.add_argument("--preserve-think", action="store_true", help="sft: place `</think>` in prefix (no CE loss on closing thought) so `<think>` stays intact")
     p.add_argument("--think-kl", type=float, default=0.0, help="sft: forward KL weight at open `<think>` against frozen base model")
+    p.add_argument("--only-last-axes", help="sft: comma-separated case axes for which only the final step is supervised (skips synthetic setup step 0)")
     p.add_argument("--rollouts", help="grpo: JSON file written by `real rollout`")
     p.add_argument("--init-adapter", help="grpo: optional starting LoRA adapter (KL remains anchored to frozen base model)")
     p.add_argument("--kl-beta", type=float, default=0.04, help="grpo: weight on Schulman k3 KL penalty to frozen base model")
