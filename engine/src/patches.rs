@@ -13,10 +13,13 @@ pub const UNIT: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub box_1000: [u16; 4],
+    /// True when produced by an on-demand `Action::Zoom` call (magnified local inspection region).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zoomed: bool,
 }
 
 impl Rect {
-    pub const FULL: Self = Self { box_1000: [0, 0, 1000, 1000] };
+    pub const FULL: Self = Self { box_1000: [0, 0, 1000, 1000], zoomed: false };
 
     /// Maps crop-local `0..=1000` coordinates to full-screen `0..=1000` coordinates.
     pub fn map(self, (rx, ry): (u16, u16)) -> (u16, u16) {
@@ -187,7 +190,7 @@ pub fn cluster_regions(changed: &[usize], cols: usize, rows: usize, cfg: RegionC
         .map(|[c0, c1, r0, r1]| Region {
             cols: c0..c1,
             rows: r0..r1,
-            rect: Rect { box_1000: [norm(c0, cols), norm(r0, rows), norm(c1, cols), norm(r1, rows)] },
+            rect: Rect { box_1000: [norm(c0, cols), norm(r0, rows), norm(c1, cols), norm(r1, rows)], zoomed: false },
         })
         .collect();
     RegionPlan::Crops(regions)
@@ -998,7 +1001,7 @@ mod tests {
         assert_eq!(cluster_regions(&half, 20, 10, cfg), RegionPlan::Full);
 
         // Rect map / unmap round-trip.
-        let rect = Rect { box_1000: [266, 176, 716, 617] };
+        let rect = Rect { box_1000: [266, 176, 716, 617], zoomed: false };
         let screen = rect.map((955, 160));
         assert_eq!(screen, (696, 247));
         let back = rect.unmap(screen).unwrap();

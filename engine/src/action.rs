@@ -97,6 +97,8 @@ pub enum Action {
     SetKeys(Vec<String>),
     /// Pause briefly (`300..=5000` ms) for a loading page, search, or animation without touching OS input or canvas.
     Wait(u32),
+    /// Inspect a rectangular screen area (`[x0, y0, x1, y1]` in `0..=1000`) at magnified resolution before acting.
+    Zoom(Box1000),
     /// Fast-path vector annotation / text overlay primitive on the transparent on-screen canvas.
     CanvasDraw(CanvasDraw),
     /// Malleable interactive HTML/CSS/SVG/Canvas/WebGL/JS surface operation on the on-screen canvas.
@@ -239,8 +241,9 @@ impl Action {
         let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
         let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
         let is_canvas = name == "canvas_draw" || name == "canvas";
+        let is_zoom = name == "zoom";
         let lookup_name = if name == "hold_key" || name == "set_keys" || name == "wait" { "key" } else { name };
-        let tool = if is_canvas {
+        let tool = if is_canvas || is_zoom {
             None
         } else {
             Some(TOOLS.iter().find(|t| t.name == lookup_name).ok_or_else(|| format!("unknown function {name:?}"))?)
@@ -255,7 +258,7 @@ impl Action {
             }
             rest = after_close;
         }
-        let accepts_region = is_canvas || tool.is_some_and(|t| t.uses_region);
+        let accepts_region = is_canvas || is_zoom || tool.is_some_and(|t| t.uses_region);
         let region = match seen.remove("region") {
             Some(v) if accepts_region => v.trim().parse::<usize>().map_err(|_| format!("invalid region {:?}: expected non-negative integer", v.trim()))?,
             Some(_) => return Err(format!("function {name:?} does not accept a region parameter")),
@@ -465,7 +468,17 @@ impl Action {
                 region,
             ));
         }
-        let tool = tool.expect("non-canvas tool verified above");
+        if name == "zoom" {
+            let box_raw = seen.remove("box").ok_or_else(|| "missing parameter \"box\" for zoom".to_string())?;
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for zoom"));
+            }
+            let b = parse_box(box_raw).ok_or_else(|| {
+                format!("invalid box: expected [x0, y0, x1, y1] with x0<x1 and y0<y1 in 0..=1000, got {:?}", box_raw.trim())
+            })?;
+            return Ok((Action::Zoom(b), region));
+        }
+        let tool = tool.expect("non-canvas/zoom tool verified above");
         let keys = |raw: &str| -> Result<Vec<String>, String> {
             let parsed = serde_json::from_str::<Vec<String>>(raw.trim()).map_err(|_| format!("invalid keys: expected JSON array like [\"cmd\", \"s\"], got {:?}", raw.trim()))?;
             let keys: Vec<String> = parsed.iter().map(|k| k.trim().to_lowercase()).collect();
@@ -627,7 +640,7 @@ impl Action {
         let small_crop = (x1.saturating_sub(x0) <= 500) || (y1.saturating_sub(y0) <= 500);
         let check_double_map = |p: Point| -> Result<Point, String> {
             let mapped = rect.map(p);
-            if small_crop && p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1 {
+            if !rect.zoomed && small_crop && p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1 {
                 let collapsed_to_bezel = (mapped.0 >= 992 && p.0 < 992)
                     || (mapped.0 <= 8 && p.0 > 8)
                     || (mapped.1 <= 12 && p.1 > 12)
@@ -675,6 +688,15 @@ impl Action {
                 });
                 Action::Canvas(mapped)
             }
+            Action::Zoom([a, b, c2, e]) => {
+                let p0 = rect.map((*a, *b));
+                let p1 = rect.map((*c2, *e));
+                let nx0 = p0.0.min(999);
+                let ny0 = p0.1.min(999);
+                let nx1 = p1.0.max(nx0 + 1).min(1000);
+                let ny1 = p1.1.max(ny0 + 1).min(1000);
+                Action::Zoom([nx0, ny0, nx1, ny1])
+            }
             Action::Type(_) | Action::Key(_) | Action::HoldKey(..) | Action::SetKeys(_) | Action::Wait(_) => {
                 return Err("type, key, set_keys, and wait do not take a region parameter".into());
             }
@@ -710,6 +732,14 @@ impl Action {
             }
             Action::Wait(ms) => {
                 return format!("\n<function=wait>\n<parameter=duration_ms>\n{ms}\n</parameter>\n</function>\n");
+            }
+            Action::Zoom([x0, y0, x1, y1]) => {
+                let mut parameters = String::new();
+                if let Some(id) = region {
+                    parameters.push_str(&format!("<parameter=region>\n{id}\n</parameter>\n"));
+                }
+                parameters.push_str(&format!("<parameter=box>\n[{x0}, {y0}, {x1}, {y1}]\n</parameter>\n"));
+                return format!("\n<function=zoom>\n{parameters}</function>\n");
             }
             Action::CanvasDraw(d) => {
                 let mut parameters = String::new();
@@ -828,6 +858,7 @@ impl Action {
                 }
             }
             Action::Wait(ms) => format!("wait {ms}ms"),
+            Action::Zoom([x0, y0, x1, y1]) => format!("zoom [{x0}, {y0}, {x1}, {y1}]"),
             Action::CanvasDraw(d) => {
                 let id = d.id.as_deref().map(|s| format!(" #{s}")).unwrap_or_default();
                 let loc = if let Some((x, y)) = d.coordinate {
@@ -969,7 +1000,7 @@ mod tests {
 
     #[test]
     fn region_calls_parse_and_resolve() {
-        let regions = vec![Some(Rect::FULL), None, Some(Rect { box_1000: [266, 176, 716, 617] })];
+        let regions = vec![Some(Rect::FULL), None, Some(Rect { box_1000: [266, 176, 716, 617], zoomed: false })];
         // Both parameter orders work.
         let a = Action::Click((955, 160)).call_in(Some(2));
         assert_eq!(Action::parse_with_region(&a), Some((Action::Click((955, 160)), 2)));
@@ -986,7 +1017,7 @@ mod tests {
 
         // Double-mapping guard catches full-screen coords [984, 65] passed with edge crop [800, 0, 1000, 130]
         // (which would otherwise collapse onto [997, 8] in the top-right bezel), while allowing local [500, 500].
-        let edge = vec![Some(Rect::FULL), Some(Rect { box_1000: [800, 0, 1000, 130] })];
+        let edge = vec![Some(Rect::FULL), Some(Rect { box_1000: [800, 0, 1000, 130], zoomed: false })];
         let err = Action::Click((984, 65)).resolve_err_with_prev(1, &edge, Some((979, 65))).unwrap_err();
         assert!(err.contains("pass region 0"), "{err}");
         assert_eq!(Action::Click((500, 500)).resolve_err_with_prev(1, &edge, Some((979, 65))), Ok(Action::Click((900, 65))));
@@ -1038,6 +1069,32 @@ mod tests {
         );
         assert!(Action::parse_with_region_err("<function=wait>\n<parameter=duration_ms>\n0\n</parameter>\n</function>").is_err());
         assert!(Action::parse_with_region_err("<function=wait>\n<parameter=region>\n1\n</parameter>\n</function>").is_err());
+    }
+
+    #[test]
+    fn zoom_parses_roundtrips_and_resolves_nested_regions() {
+        let z = Action::Zoom([120, 40, 480, 320]);
+        assert_eq!(Action::parse(&z.call()), Some(z.clone()));
+        assert_eq!(z.short(), "zoom [120, 40, 480, 320]");
+        assert!(z.targets().is_empty());
+
+        // Nested zoom inside region 1 maps cleanly onto full-screen 0..=1000, including extreme right/bottom edge.
+        let regions = vec![Some(Rect::FULL), Some(Rect { box_1000: [200, 100, 700, 600], zoomed: true })];
+        let nested = Action::Zoom([200, 200, 800, 800]).call_in(Some(1));
+        let (parsed, rid) = Action::parse_with_region(&nested).unwrap();
+        assert_eq!(rid, 1);
+        assert_eq!(parsed.resolve(rid, &regions), Some(Action::Zoom([300, 200, 600, 500])));
+
+        let right_edge = vec![Some(Rect::FULL), Some(Rect { box_1000: [840, 0, 1000, 160], zoomed: true })];
+        let edge_nested = Action::Zoom([999, 0, 1000, 100]).resolve(1, &right_edge).unwrap();
+        assert_eq!(edge_nested, Action::Zoom([999, 0, 1000, 16]));
+        // Valid bezel/menu-bar click inside a zoomed corner region must NOT be falsely rejected by double-map guard.
+        let corner_zoom = vec![Some(Rect::FULL), Some(Rect { box_1000: [0, 0, 200, 160], zoomed: true })];
+        assert_eq!(Action::Click((100, 75)).resolve_err_with_prev(1, &corner_zoom, Some((100, 75))), Ok(Action::Click((20, 12))));
+
+        // Invalid boxes (inverted or missing) fail with clear errors.
+        assert!(Action::parse_with_region_err("<function=zoom>\n</function>").is_err());
+        assert!(Action::parse_with_region_err("<function=zoom>\n<parameter=box>\n[500, 500, 200, 600]\n</parameter>\n</function>").is_err());
     }
 
     #[test]
@@ -1113,7 +1170,7 @@ mod tests {
         }
 
         // Region resolution maps coordinates, boxes, and radius proportionally onto full screen.
-        let regions = vec![Some(Rect::FULL), Some(Rect { box_1000: [200, 100, 700, 600] })];
+        let regions = vec![Some(Rect::FULL), Some(Rect { box_1000: [200, 100, 700, 600], zoomed: false })];
         let reg_call = circle.call_in(Some(1));
         let (act, rid) = Action::parse_with_region(&reg_call).unwrap();
         assert_eq!(rid, 1);

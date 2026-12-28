@@ -282,6 +282,8 @@ pub struct Settings {
     /// When true, a turn whose only output is `[silent]` is rewound cleanly as `Out::Quiet` (lets models stay silent
     /// even when EOS probability immediately after `</think>` is near zero).
     pub silent_sentinel: bool,
+    /// When true, enables on-demand foveated `zoom` tool handling (up to 2 consecutive zooms per turn/step).
+    pub allow_zoom: bool,
 }
 
 impl Default for Settings {
@@ -307,6 +309,7 @@ impl Default for Settings {
             full_refresh_every: 0,
             peek_words: 0,
             silent_sentinel: false,
+            allow_zoom: false,
         }
     }
 }
@@ -507,6 +510,12 @@ pub struct Stream<M: Mind> {
     pending: Vec<u32>,
     /// Deferred native `Action::Wait(ms)` queued behind client actions in a multi-tool turn (flushed once `pending` drains).
     pending_wait: Option<u32>,
+    /// Optional native full-resolution image + active (unpadded) pixel size on `shown` for exact native `zoom` crops.
+    native_frame: Option<(Arc<Image>, (usize, usize))>,
+    /// Queued magnified crops from internal `Action::Zoom` calls, injected right after tool results.
+    pending_zooms: VecDeque<(usize, Rect, Image)>,
+    /// Consecutive `Action::Zoom` calls since the last non-zoom action, speech, or new user input (capped at 2).
+    consecutive_zooms: usize,
     /// When the last action was carried out. A frame from before that would look as if the action had failed, so it is
     /// held back until something newer arrives or the wait is over.
     acted_at: f64,
@@ -592,6 +601,9 @@ impl<M: Mind> Stream<M> {
             seen: None,
             pending: vec![],
             pending_wait: None,
+            native_frame: None,
+            pending_zooms: VecDeque::new(),
+            consecutive_zooms: 0,
             acted_at: f64::NEG_INFINITY,
             settle: None,
             next_id: 0,
@@ -749,6 +761,21 @@ impl<M: Mind> Stream<M> {
         &self.regions
     }
 
+    /// Provides an optional native full-resolution image matching the active `(active_w, active_h)` area of the
+    /// current screen for high-resolution `Action::Zoom` crops without padding drift.
+    pub fn set_native_frame(&mut self, native: Option<(Arc<Image>, (usize, usize))>) {
+        self.native_frame = native;
+    }
+
+    /// Cancels any uninjected `pending_zooms` and invalidates their allocated region IDs so no orphaned region exists.
+    fn clear_pending_zooms(&mut self) {
+        while let Some((id, _, _)) = self.pending_zooms.pop_front() {
+            if let Some(slot) = self.regions.get_mut(id) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Whether the model is in the middle of its turn.
     pub fn writing(&self) -> bool {
         self.turn.is_some()
@@ -757,6 +784,7 @@ impl<M: Mind> Stream<M> {
     /// Passively ingests a single video/gameplay frame directly through `Diff` + `Region Crops` + `encode` + `read`
     /// without triggering an assistant opening (used by multi-frame video clip evaluations).
     pub fn ingest_video_frame(&mut self, mut frame: Frame, now: f64) -> Result<()> {
+        self.clear_pending_zooms();
         // Flush any pending tool results before inserting `<|im_start|>user` visual tokens so Qwen4 chat order holds.
         if !self.results.is_empty() && !self.hearing {
             self.read_results()?;
@@ -813,6 +841,7 @@ impl<M: Mind> Stream<M> {
             || (!in_peek && matches!(self.said.front(), Some(Said::Word(_))))
         {
             self.interrupt(now, out)?;
+            self.clear_pending_zooms();
             // What came of an action goes right after the call, where the model expects it, unless the user is in the
             // middle of a sentence: that is not broken in two.
             if !self.results.is_empty() && !self.hearing {
@@ -844,6 +873,8 @@ impl<M: Mind> Stream<M> {
                 self.stuck_handoff = None;
                 self.stuck_handoff_sent = false;
                 self.pending_wait = None;
+                self.clear_pending_zooms();
+                self.consecutive_zooms = 0;
                 if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                     self.force_full_frame = true;
                     self.seed_full_refresh_slot(now);
@@ -872,6 +903,26 @@ impl<M: Mind> Stream<M> {
         // 4. What came of its actions.
         if !self.results.is_empty() {
             self.read_results()?;
+            return Ok(true);
+        }
+        // 4a. Pending on-demand zoomed crops from internal `Action::Zoom` calls: encode and read right after
+        // `<|im_start|>tool` results once any client actions/settle have drained so the next opening sees `Zoomed region N`.
+        if self.pending.is_empty()
+            && self.settle.is_none()
+            && let Some((id, rect, zoom_img)) = self.pending_zooms.pop_front()
+        {
+            let picture = self.mind.encode_full(&zoom_img)?;
+            let mut before = vec![];
+            self.input(&mut before, true);
+            let [x0, y0, x1, y1] = rect.box_1000;
+            before.extend(self.tok.text(&format!("Zoomed region {id} [{x0}, {y0}, {x1}, {y1}]:\n")));
+            before.extend(self.tok.scaffold("<|vision_start|>"));
+            let after = self.tok.scaffold("<|vision_end|>");
+            self.read(&[Part::Text(before), Part::Picture(&picture), Part::Text(after)])?;
+            self.stood.text = true;
+            self.looked = true;
+            self.news = true;
+            self.suppress_idle_open = false;
             return Ok(true);
         }
         // 4b. Spoken-only stuck handoff after a repeat-loop stop: inject one clean user turn instructing the
@@ -904,7 +955,12 @@ impl<M: Mind> Stream<M> {
         }
         // 5a. Two-tier bounded context compaction (only at clean, safe step boundaries: never while actions are
         // pending, a freshly-read user utterance is waiting, or a stuck-handoff explanation is pending).
-        if self.pending.is_empty() && !self.asked && self.stuck_handoff.is_none() && self.openings.len() > self.last_compact_openings {
+        if self.pending.is_empty()
+            && self.pending_zooms.is_empty()
+            && !self.asked
+            && self.stuck_handoff.is_none()
+            && self.openings.len() > self.last_compact_openings
+        {
             let tokens = self.mind.context_tokens();
             let settle_ready = self.settle.is_none() || self.slot.as_ref().is_some_and(|f| f.at >= self.acted_at);
             if self.loop_compact_pending && (self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0) && settle_ready {
@@ -1034,6 +1090,8 @@ impl<M: Mind> Stream<M> {
         let ep_tokens = self.mind.episode_tokens();
         let full_reset = ep_tokens > self.base_tokens && ep_tokens >= upper_limit;
         self.pending_wait = None;
+        self.clear_pending_zooms();
+        self.consecutive_zooms = 0;
 
         let ep_dialogue = std::mem::take(&mut self.ep_dialogue);
         let ep_actions = std::mem::take(&mut self.ep_actions);
@@ -1220,6 +1278,8 @@ impl<M: Mind> Stream<M> {
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
+                    self.clear_pending_zooms();
+                    self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                         self.force_full_frame = true;
                         let at = self.seen.unwrap_or(0.0);
@@ -1248,6 +1308,8 @@ impl<M: Mind> Stream<M> {
                     ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
+                    self.clear_pending_zooms();
+                    self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                         self.force_full_frame = true;
                         let at = self.seen.unwrap_or(0.0);
@@ -1381,6 +1443,7 @@ impl<M: Mind> Stream<M> {
             parts.push(Part::Text(texts.pop().unwrap()));
             self.read(&parts)?;
             self.frames_read += 1;
+            self.consecutive_zooms = 0;
             if self.set.frame_mode == FrameMode::Regions {
                 if ready.items.first().is_some_and(|i| i.region.is_some_and(|(is_full, _)| is_full)) {
                     self.crops_since_full = 0;
@@ -1754,11 +1817,67 @@ impl<M: Mind> Stream<M> {
                                 {
                                     self.loop_compact_pending = true;
                                 }
+                            } else if let Action::Zoom(box_1000) = action {
+                                // Internal foveated `zoom` tool: crops and magnifies a rectangular area without touching
+                                // OS input or mutating `self.shown`. Capped at 2 consecutive zooms to prevent loops.
+                                let bw = box_1000[2].saturating_sub(box_1000[0]);
+                                let bh = box_1000[3].saturating_sub(box_1000[1]);
+                                if !self.set.allow_zoom {
+                                    turn.note.unread += 1;
+                                    self.results.push_back(Some("Zoom is not enabled in this session.".into()));
+                                } else if !self.pending.is_empty() || self.pending_wait.is_some() {
+                                    turn.note.unread += 1;
+                                    self.results.push_back(Some(
+                                        "Call zoom in its own turn before acting or waiting, not in the same turn as another action.".into(),
+                                    ));
+                                } else if self.consecutive_zooms >= 2 {
+                                    turn.note.unread += 1;
+                                    self.results.push_back(Some(
+                                        "Already zoomed twice in a row; act on the zoomed region or reply to the user.".into(),
+                                    ));
+                                } else if bw >= 850 && bh >= 850 {
+                                    turn.note.unread += 1;
+                                    self.results.push_back(Some(
+                                        "Zoom box covers almost the whole screen; pass a smaller [x0, y0, x1, y1] box around the target.".into(),
+                                    ));
+                                } else if let Some(shown) = self.shown.has() {
+                                    let padded = (shown.width, shown.height);
+                                    let crop_res = match &self.native_frame {
+                                        Some((nat, active)) => nat.crop_and_scale_box_in_padded(box_1000, *active, padded, 1280, 256, UNIT),
+                                        None => shown.crop_and_scale_box(box_1000, 1280, 256, UNIT),
+                                    };
+                                    match crop_res {
+                                        Ok((zoom_img, exact_rect)) => {
+                                            let id = self.regions.len();
+                                            self.regions.push(Some(exact_rect));
+                                            let [x0, y0, x1, y1] = exact_rect.box_1000;
+                                            self.pending_zooms.push_back((id, exact_rect, zoom_img));
+                                            self.results.push_back(Some(format!(
+                                                "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]."
+                                            )));
+                                            self.consecutive_zooms += 1;
+                                            self.cancels = 0;
+                                            turn.note.calls += 1;
+                                            turn.note.first.get_or_insert(now);
+                                            turn.actions.push(format!("zoom [{x0},{y0},{x1},{y1}] -> r{id}"));
+                                            self.commit_interjection(&mut turn, out);
+                                        }
+                                        Err(e) => {
+                                            turn.note.unread += 1;
+                                            self.results.push_back(Some(format!("Zoom failed: {e}")));
+                                        }
+                                    }
+                                } else {
+                                    turn.note.unread += 1;
+                                    self.results.push_back(Some("Zoom unavailable: no screen frame has been read yet.".into()));
+                                }
                             } else if let Action::Wait(ms) = action {
                                 // Native `wait` tool: pauses internally without sending any OS or canvas action.
                                 // If earlier client actions in the same turn are still pending, defer flushing the wait
                                 // result and timer until `pending` drains so tool-result order stays exact.
                                 self.repeat_cycle.clear();
+                                self.clear_pending_zooms();
+                                self.consecutive_zooms = 0;
                                 self.recent_actions.push_back(Action::Wait(ms));
                                 while self.recent_actions.len() > 24 {
                                     self.recent_actions.pop_front();
@@ -1778,6 +1897,8 @@ impl<M: Mind> Stream<M> {
                                 self.commit_interjection(&mut turn, out);
                             } else {
                                 self.repeat_cycle.clear();
+                                self.clear_pending_zooms();
+                                self.consecutive_zooms = 0;
                                 self.recent_actions.push_back(action.clone());
                                 while self.recent_actions.len() > 24 {
                                     self.recent_actions.pop_front();
@@ -1867,7 +1988,13 @@ impl<M: Mind> Stream<M> {
             }
         }
         turn.note.until = now;
-        let done_acting = !turn.note.cut && turn.note.calls == 0 && turn.note.unread == 0 && !turn.cancelled && !turn.repeat_warned;
+        let done_acting = !turn.note.cut
+            && turn.note.calls == 0
+            && turn.note.unread == 0
+            && !turn.cancelled
+            && !turn.repeat_warned
+            && self.results.is_empty()
+            && self.pending_zooms.is_empty();
         if self.stuck_handoff_sent {
             // The single spoken-only stuck-handoff turn has completed; return cleanly to idle.
             self.stuck_handoff = None;
@@ -2076,6 +2203,7 @@ fn same_action_for_repeat(a: &Action, b: &Action) -> bool {
                 && normalize_auto_id(c1.id.as_deref()) == normalize_auto_id(c2.id.as_deref())
         }
         (Action::Wait(_), Action::Wait(_)) => true,
+        (Action::Zoom(_), Action::Zoom(_)) => false,
         _ => a == b,
     }
 }

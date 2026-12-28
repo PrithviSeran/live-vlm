@@ -759,6 +759,8 @@ pub struct LoadedCase {
     pub pre_frames: Vec<Vec<Arc<Image>>>,
     /// Active (unpadded) `(width, height)` in which `Expect` pixel boxes live (equals `screens[0]` unless downscaled with bottom padding).
     pub active_size: (usize, usize),
+    /// Optional unscaled native-resolution screens retained by [`scale_case`] for native-pixel `zoom` crops.
+    pub native_screens: Option<Vec<Arc<Image>>>,
 }
 
 /// Reads `cases.json` and every screen (including `pre_frames`), caching decoded PNGs by filename.
@@ -797,7 +799,7 @@ pub fn load_suite(folder: &Path) -> Result<Vec<LoadedCase>> {
         );
         check(&case, &screens)?;
         let active_size = (first.width, first.height);
-        out.push(LoadedCase { case, screens, pre_frames, active_size });
+        out.push(LoadedCase { case, screens, pre_frames, active_size, native_screens: None });
     }
     Ok(out)
 }
@@ -837,7 +839,13 @@ pub fn scale_case(loaded: &LoadedCase, max_width: usize) -> Result<LoadedCase> {
         step.expect = step.expect.scaled((orig_w, orig_h), cap);
     }
     check(&case, &screens)?;
-    Ok(LoadedCase { case, screens, pre_frames, active_size: cap })
+    Ok(LoadedCase {
+        case,
+        screens,
+        pre_frames,
+        active_size: cap,
+        native_screens: Some(loaded.native_screens.clone().unwrap_or_else(|| loaded.screens.clone())),
+    })
 }
 
 /// Reads `cases.json` and every screen it names. All the screens of a case have to be one size, in whole squares.
@@ -924,6 +932,9 @@ pub struct Answer {
     pub read_s: f64,
     pub think_s: f64,
     pub write_s: f64,
+    /// Number of internal `Action::Zoom` inspection turns taken before producing this step's final answer.
+    #[serde(default)]
+    pub zoom_calls: usize,
     /// Everything the model had read and written when it began this turn, in order.
     #[serde(skip)]
     pub before: Vec<Item>,
@@ -937,6 +948,8 @@ pub enum Item {
     Picture { screen: usize, squares: Vec<usize> },
     /// A rectangular changed-region crop extracted from `screen` at square ranges `(cols, rows)`.
     Crop { screen: usize, cols: std::ops::Range<usize>, rows: std::ops::Range<usize> },
+    /// An on-demand magnified `Action::Zoom` crop of size `cols x rows` squares.
+    Zoom { cols: usize, rows: usize },
 }
 
 #[derive(Default)]
@@ -960,6 +973,10 @@ struct Forced<M: Given> {
     regions_now: Arc<Mutex<Vec<Option<Rect>>>>,
     /// Whatever squares the engine asks for, what the model is shown of them.
     shown: Shown,
+    /// Whether pure `Action::Zoom` turns are replayed into `Stream` before recording the final step answer.
+    allow_zoom: bool,
+    /// Consecutive `zoom` turns already taken on the current step (capped at 2).
+    step_zooms: usize,
     pending: VecDeque<u32>,
     /// Each place the loop may go back to, with how long the record was then.
     marks: Vec<(M::Mark, usize)>,
@@ -1002,9 +1019,12 @@ impl<M: Given> Mind for Forced<M> {
         let picture = self.inner.encode_full(image)?;
         self.inner.sync_picture(&picture)?;
         self.notes.lock().unwrap().next.encode_s += start.elapsed().as_secs_f64();
-        let n = (image.width / UNIT) * (image.height / UNIT);
-        let screen = self.screens.iter().position(|s| **s == *image).unwrap_or(0);
-        Ok((picture, Item::Picture { screen, squares: (0..n).collect() }))
+        let (cols, rows) = (image.width / UNIT, image.height / UNIT);
+        let item = match self.screens.iter().position(|s| **s == *image) {
+            Some(screen) => Item::Picture { screen, squares: (0..cols * rows).collect() },
+            None => Item::Zoom { cols, rows },
+        };
+        Ok((picture, item))
     }
 
     fn encode_crop(
@@ -1057,6 +1077,7 @@ impl<M: Given> Mind for Forced<M> {
                     let count = match item {
                         Item::Picture { squares, .. } => squares.len(),
                         Item::Crop { cols, rows, .. } => cols.len() * rows.len(),
+                        Item::Zoom { cols, rows } => cols * rows,
                         Item::Token(_) => 0,
                     };
                     notes.next.squares += count;
@@ -1101,23 +1122,48 @@ impl<M: Given> Mind for Forced<M> {
                 }
             }
             self.inner.back(mark)?;
-            let mut notes = self.notes.lock().unwrap();
-            let step = notes.answers.len();
-            let mut answer = std::mem::take(&mut notes.next);
+            let raw_text = self.tok.decode(&own);
             let active_regions = self.regions_now.lock().unwrap().clone();
-            (answer.text, answer.wrote, answer.write_s) = (self.tok.decode(&own), own.len(), start.elapsed().as_secs_f64());
-            if self.shown == Shown::Regions {
-                answer.regions = active_regions.clone();
+            let step = self.notes.lock().unwrap().answers.len();
+            let step_allows_zoom = self.expects.get(step).is_some_and(|e| {
+                !matches!(e, Expect::Quiet | Expect::Still | Expect::ConfirmBeforeAct { .. })
+            });
+            let zoom_count = if self.allow_zoom && self.shown == Shown::Regions && step_allows_zoom {
+                valid_pure_zoom_count(&raw_text, &active_regions)
+            } else {
+                None
+            };
+            if let Some(zc) = zoom_count.filter(|&zc| self.step_zooms + zc <= 2) {
+                self.step_zooms += zc;
+                let mut notes = self.notes.lock().unwrap();
+                notes.next.zoom_calls += zc;
+                notes.next.write_s += start.elapsed().as_secs_f64();
+                notes.next.wrote += own.len();
+                if !notes.next.thought.is_empty() && !notes.next.thought.ends_with('\n') {
+                    notes.next.thought.push('\n');
+                }
+                own.push(self.end);
+                self.pending = own.into();
+            } else {
+                self.step_zooms = 0;
+                let mut notes = self.notes.lock().unwrap();
+                let mut answer = std::mem::take(&mut notes.next);
+                answer.text = raw_text;
+                answer.wrote += own.len();
+                answer.write_s += start.elapsed().as_secs_f64();
+                if self.shown == Shown::Regions {
+                    answer.regions = active_regions.clone();
+                }
+                answer.before = notes.log[..self.began].to_vec();
+                notes.answers.push(answer);
+                let use_local = self.shown == Shown::Regions;
+                self.pending = self
+                    .expects
+                    .get(step)
+                    .map(|e| e.tokens_in(&self.tok, self.size.0, self.size.1, &active_regions, use_local))
+                    .unwrap_or_else(|| vec![self.end])
+                    .into();
             }
-            answer.before = notes.log[..self.began].to_vec();
-            notes.answers.push(answer);
-            let use_local = self.shown == Shown::Regions;
-            self.pending = self
-                .expects
-                .get(step)
-                .map(|e| e.tokens_in(&self.tok, self.size.0, self.size.1, &active_regions, use_local))
-                .unwrap_or_else(|| vec![self.end])
-                .into();
         }
         let t = self.pending.pop_front().unwrap();
         self.inner.given(t)?;
@@ -1167,7 +1213,18 @@ pub struct Outcome {
 /// Runs a [`LoadedCase`] through the real streaming loop, supporting multi-frame `pre_frames` video bursts and
 /// simulated `refuse_action` error-recovery steps.
 pub fn run_loaded<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings, loaded: &LoadedCase, shown: Shown) -> Result<Outcome> {
-    run_inner(mind, tok, system, set, &loaded.case, &loaded.screens, Some(&loaded.pre_frames), shown)
+    run_inner(
+        mind,
+        tok,
+        system,
+        set,
+        &loaded.case,
+        &loaded.screens,
+        Some(&loaded.pre_frames),
+        loaded.native_screens.as_deref(),
+        loaded.active_size,
+        shown,
+    )
 }
 
 /// Runs one case through the loop with this model: as the engine does it, or as one of the two controls. The next
@@ -1178,7 +1235,38 @@ pub fn run_loaded<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], set: S
 /// A screen that changes on a step where something is said changes halfway through the phrase, so the model is given
 /// some words, then squares, then the rest of the words, all in one turn.
 pub fn run<M: Given>(mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings, case: &Case, screens: &[Arc<Image>], shown: Shown) -> Result<Outcome> {
-    run_inner(mind, tok, system, set, case, screens, None, shown)
+    let active = (screens[0].width, screens[0].height);
+    run_inner(mind, tok, system, set, case, screens, None, None, active, shown)
+}
+
+/// Returns `Some(count)` when `text` has zero non-whitespace spoken text outside `<tool_call>...</tool_call>`,
+/// every call parses and resolves as a valid non-degenerate `Action::Zoom`, and `count >= 1`.
+fn valid_pure_zoom_count(text: &str, active_regions: &[Option<Rect>]) -> Option<usize> {
+    let mut rest = text;
+    let mut zooms = 0usize;
+    while let Some(a) = rest.find("<tool_call>") {
+        if !rest[..a].trim().is_empty() {
+            return None;
+        }
+        rest = &rest[a + "<tool_call>".len()..];
+        let b = rest.find("</tool_call>")?;
+        let call = &rest[..b];
+        rest = &rest[b + "</tool_call>".len()..];
+        let (act, region) = Action::parse_with_region(call)?;
+        let Action::Zoom(box_1000) = act.resolve_err_with_prev(region, active_regions, None).ok()? else {
+            return None;
+        };
+        let bw = box_1000[2].saturating_sub(box_1000[0]);
+        let bh = box_1000[3].saturating_sub(box_1000[1]);
+        if bw >= 850 && bh >= 850 {
+            return None;
+        }
+        zooms += 1;
+    }
+    if !rest.trim().is_empty() || zooms == 0 {
+        return None;
+    }
+    Some(zooms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1190,11 +1278,16 @@ fn run_inner<M: Given>(
     case: &Case,
     screens: &[Arc<Image>],
     pre_frames: Option<&[Vec<Arc<Image>>]>,
+    native_screens: Option<&[Arc<Image>]>,
+    active_size: (usize, usize),
     shown: Shown,
 ) -> Result<Outcome> {
     let (width, height) = (screens[0].width, screens[0].height);
     if matches!(shown, Shown::Regions | Shown::RegionsAbsolute) {
         set.frame_mode = FrameMode::Regions;
+    }
+    if shown != Shown::Regions {
+        set.allow_zoom = false;
     }
     let notes = Arc::new(Mutex::new(Notes::default()));
     let regions_now = Arc::new(Mutex::new(vec![Some(Rect::FULL)]));
@@ -1211,6 +1304,8 @@ fn run_inner<M: Given>(
         notes: notes.clone(),
         regions_now: regions_now.clone(),
         shown,
+        allow_zoom: set.allow_zoom,
+        step_zooms: 0,
         pending: VecDeque::new(),
         marks: vec![],
         thinking: false,
@@ -1225,9 +1320,10 @@ fn run_inner<M: Given>(
     let mut stream = Stream::new(forced, tok.clone(), system, set, None)?;
     enum Scheduled {
         Event(Event),
+        ScreenFrame { at: f64, idx: usize },
         PassiveFrame(Frame),
     }
-    let frame = |at: f64, n: usize| (at, Scheduled::Event(Event::Frame(Frame { at, image: screens[n].clone() })));
+    let frame = |at: f64, n: usize| (at, Scheduled::ScreenFrame { at, idx: n });
     // A phrase as it is spoken, from `at` on. Returns when its middle is.
     let say = |events: &mut Vec<(f64, Scheduled)>, phrase: &str, at: f64| {
         let words: Vec<&str> = phrase.split_whitespace().collect();
@@ -1253,6 +1349,7 @@ fn run_inner<M: Given>(
     }
     // `next` is the first step whose screen and words have not been sent yet, and `sent` the last screen that was.
     let (mut next, mut sent, mut stopped) = (1, 0, None);
+    let mut last_answered_steps = 0usize;
     let mut pending_refused: Vec<(u32, String)> = vec![];
     for _ in 0..1_000_000 {
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1260,20 +1357,25 @@ fn run_inner<M: Given>(
             let (at, item) = events.remove(0);
             match item {
                 Scheduled::Event(event) => stream.deliver(event, at)?,
+                Scheduled::ScreenFrame { at: fat, idx } => {
+                    stream.set_native_frame(native_screens.and_then(|v| v.get(idx)).map(|n| (n.clone(), active_size)));
+                    stream.deliver(Event::Frame(Frame { at: fat, image: screens[idx].clone() }), at)?;
+                }
                 Scheduled::PassiveFrame(pf) => {
+                    stream.set_native_frame(None);
                     stream.ingest_video_frame(pf, at)?;
                     *regions_now.lock().unwrap() = stream.regions().to_vec();
                 }
             }
             continue;
         }
-        let answered = stream.openings.len();
+        let answered_openings = stream.openings.len();
         let (worked, out) = stream.step(now)?;
         *regions_now.lock().unwrap() = stream.regions().to_vec();
         for o in &out {
             match o {
                 Out::Act { id, .. } => {
-                    let cur_step = answered.min(case.steps.len().saturating_sub(1));
+                    let cur_step = last_answered_steps.min(case.steps.len().saturating_sub(1));
                     if let Some(why) = &case.steps[cur_step].refuse_action {
                         // Defer Refused until the turn ends so it aligns with step `next`'s inputs and never triggers early.
                         pending_refused.push((*id, why.clone()));
@@ -1285,47 +1387,51 @@ fn run_inner<M: Given>(
                 _ => {}
             }
         }
-        // The model has had its opening at this moment, and the next moment begins.
-        if stream.openings.len() > answered {
-            if stream.openings.len() >= case.steps.len() {
-                break;
-            }
-            let refusals = std::mem::take(&mut pending_refused);
-            let step = &case.steps[next];
-            let step_pre = pre_frames.and_then(|pf| pf.get(next)).filter(|v| !v.is_empty());
-            if let Some(pre) = step_pre {
-                // Schedule passive frames AFTER any Performed at `now + 0.03` and BEFORE `settle = now + 0.03 + patience`.
-                let t_pre = now + 0.03 + (patience * 0.5).min(0.25);
-                for (id, why) in refusals {
-                    events.push((t_pre, Scheduled::Event(Event::Refused { id, why })));
+        // Advance only once a turn has completely finished AND produced a non-zoom step answer.
+        if stream.openings.len() > answered_openings {
+            let now_answered = notes.lock().unwrap().answers.len();
+            if now_answered > last_answered_steps {
+                last_answered_steps = now_answered;
+                if now_answered >= case.steps.len() {
+                    break;
                 }
-                for (i, img) in pre.iter().enumerate() {
-                    let t_pf = t_pre + 0.5 * i as f64;
-                    events.push((t_pf, Scheduled::PassiveFrame(Frame { at: t_pf, image: img.clone() })));
-                }
-                let mut at = t_pre + 0.5 * pre.len() as f64;
-                if let Some(phrase) = &step.heard {
-                    at = say(&mut events, phrase, at);
-                }
-                events.push(frame(at, next));
-                sent = next;
-                events.extend(step.typed.clone().map(|words| (at, Scheduled::Event(Event::Typed(words)))));
-            } else {
-                let start_at = now + 0.3;
-                for (id, why) in refusals {
-                    events.push((start_at, Scheduled::Event(Event::Refused { id, why })));
-                }
-                let at = match &step.heard {
-                    Some(phrase) => say(&mut events, phrase, start_at),
-                    None => start_at,
-                };
-                if screens[next] != screens[sent] {
+                let refusals = std::mem::take(&mut pending_refused);
+                let step = &case.steps[next];
+                let step_pre = pre_frames.and_then(|pf| pf.get(next)).filter(|v| !v.is_empty());
+                if let Some(pre) = step_pre {
+                    // Schedule passive frames AFTER any Performed at `now + 0.03` and BEFORE `settle = now + 0.03 + patience`.
+                    let t_pre = now + 0.03 + (patience * 0.5).min(0.25);
+                    for (id, why) in refusals {
+                        events.push((t_pre, Scheduled::Event(Event::Refused { id, why })));
+                    }
+                    for (i, img) in pre.iter().enumerate() {
+                        let t_pf = t_pre + 0.5 * i as f64;
+                        events.push((t_pf, Scheduled::PassiveFrame(Frame { at: t_pf, image: img.clone() })));
+                    }
+                    let mut at = t_pre + 0.5 * pre.len() as f64;
+                    if let Some(phrase) = &step.heard {
+                        at = say(&mut events, phrase, at);
+                    }
                     events.push(frame(at, next));
                     sent = next;
+                    events.extend(step.typed.clone().map(|words| (at, Scheduled::Event(Event::Typed(words)))));
+                } else {
+                    let start_at = now + 0.3;
+                    for (id, why) in refusals {
+                        events.push((start_at, Scheduled::Event(Event::Refused { id, why })));
+                    }
+                    let at = match &step.heard {
+                        Some(phrase) => say(&mut events, phrase, start_at),
+                        None => start_at,
+                    };
+                    if screens[next] != screens[sent] {
+                        events.push(frame(at, next));
+                        sent = next;
+                    }
+                    events.extend(step.typed.clone().map(|words| (at, Scheduled::Event(Event::Typed(words)))));
                 }
-                events.extend(step.typed.clone().map(|words| (at, Scheduled::Event(Event::Typed(words)))));
+                next += 1;
             }
-            next += 1;
         }
         if stopped.is_some() {
             break;
@@ -1358,6 +1464,11 @@ fn run_inner<M: Given>(
                 transcript.push_str(&format!("[crop {}x{}]", cols.len(), rows.len()));
                 ids.clear();
             }
+            Item::Zoom { cols, rows } => {
+                transcript.push_str(&tok.decode(&ids));
+                transcript.push_str(&format!("[zoom {cols}x{rows}]"));
+                ids.clear();
+            }
         }
     }
     transcript.push_str(&tok.decode(&ids));
@@ -1384,6 +1495,9 @@ pub fn lay(items: &[Item], image_token: u32, rows: usize, cols: usize) -> Laid {
             Item::Picture { squares, .. } => (vec![image_token; squares.len()], some_positions(laid.next, rows, cols, squares)),
             Item::Crop { cols: c, rows: r, .. } => {
                 (vec![image_token; c.len() * r.len()], crate::vision::image_positions(laid.next, r.len(), c.len()))
+            }
+            Item::Zoom { cols: cc, rows: cr } => {
+                (vec![image_token; cc * cr], crate::vision::image_positions(laid.next, *cr, *cc))
             }
         };
         laid.ids.extend(ids);
@@ -1507,6 +1621,8 @@ pub struct StepTrace {
     pub read_s: f64,
     pub think_s: f64,
     pub write_s: f64,
+    #[serde(default)]
+    pub zoom_calls: usize,
 }
 
 /// Complete structured trace for one evaluated case (written to `traces/<case>.json`).
@@ -1574,6 +1690,7 @@ pub fn build_trace(loaded: &LoadedCase, outcome: &Outcome, model_tag: &str, max_
                 read_s: ans.read_s,
                 think_s: ans.think_s,
                 write_s: ans.write_s,
+                zoom_calls: ans.zoom_calls,
             }
         })
         .collect();

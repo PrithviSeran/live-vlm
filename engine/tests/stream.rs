@@ -1988,12 +1988,12 @@ fn canvas_large_call_output_events_and_deterministic_replay() {
     let sys_canvas = engine::prompt::system_with_options(
         PromptMode::RegionsLocal,
         engine::prompt::EFFORT,
-        PromptOptions { voice: false, canvas: true, macos: false },
+        PromptOptions { voice: false, canvas: true, macos: false, zoom: false },
     );
     let sys_macos = engine::prompt::system_with_options(
         PromptMode::RegionsLocal,
         engine::prompt::EFFORT,
-        PromptOptions { voice: false, canvas: false, macos: true },
+        PromptOptions { voice: false, canvas: false, macos: true, zoom: false },
     );
     assert!(sys_macos.contains("Global Menu Bar"));
     assert!(sys_macos.contains("cmd+space"));
@@ -2399,4 +2399,67 @@ fn repeat_loop_triggers_sawtooth_break_and_spoken_stuck_handoff() {
         r.sent().0
     );
     check_format(&r.stream.mind.transcript());
+}
+
+/// Verifies that internal `Action::Zoom` injects a magnified `Zoomed region N` without emitting any client
+/// `Out::Act`, resolves follow-up `click(region=N, [500, 500])` onto exact full-screen coordinates, rejects
+/// degenerate full-screen zoom boxes, and enforces the 2-consecutive-zoom cap.
+#[test]
+fn zoom_tool_injects_magnified_region_resolves_click_and_caps_consecutive_zooms() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[(320, 200, 230)]), typed(0.2, "Click the tiny target.")];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Zoomed region 1") && !body.contains("Clicked!") {
+            format!("{pre}Clicked!<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(1)))
+        } else if body.contains("Clicked!") {
+            format!("{pre}Done.<|im_end|>")
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([200, 100, 500, 400]).call())
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.allow_zoom = true;
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    r.until(6.0);
+
+    let t = r.stream.mind.transcript();
+    assert!(t.contains("Zoomed into region 1"), "expected zoom tool result:\n{t}");
+    assert!(t.contains("Zoomed region 1 ["), "expected Zoomed region 1 visual injection:\n{t}");
+    // Only the resolved full-screen click reaches the client (never Action::Zoom); center of [200..500, 100..400] = (350, 250).
+    let acts = r.acts();
+    assert_eq!(acts.len(), 1, "expected exactly 1 client click, got {acts:?}");
+    match acts[0] {
+        Action::Click((x, y)) => assert!(x.abs_diff(350) <= 3 && y.abs_diff(250) <= 3, "got ({x}, {y})"),
+        ref other => panic!("expected Click, got {other:?}"),
+    }
+    check_format(&t);
+
+    // Consecutive zoom cap (max 2) + full-screen degenerate box rejection.
+    let c2 = Clock::default();
+    let mind2 = scripted(&c2, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Already zoomed twice") {
+            format!("{pre}Acting now.<|im_end|>")
+        } else if body.contains("Zoomed region 2") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([300, 200, 600, 500]).call())
+        } else if body.contains("Zoomed region 1") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([250, 150, 550, 450]).call())
+        } else if body.contains("almost the whole screen") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([200, 100, 500, 400]).call())
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Zoom([0, 0, 950, 950]).call())
+        }
+    });
+    let mut set2 = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set2.allow_zoom = true;
+    let mut r2 = Run::set(mind2, &c2, vec![frame(0.0, &[]), typed(0.2, "Zoom test")], None, set2).with_a_client();
+    r2.until(8.0);
+    let t2 = r2.stream.mind.transcript();
+    assert!(t2.contains("almost the whole screen"), "expected degenerate box rejection:\n{t2}");
+    assert!(t2.contains("Already zoomed twice"), "expected 2-zoom cap:\n{t2}");
+    assert!(r2.sent().0.contains("Acting now."), "got {:?}", r2.sent().0);
+    check_format(&t2);
 }

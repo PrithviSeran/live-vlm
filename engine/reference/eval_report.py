@@ -92,6 +92,7 @@ def load_eval_steps_from_single_trace(data: dict[str, Any]) -> list[dict[str, An
             "raw": s.get("raw_answer", ""),
             "thought": s.get("thought", ""),
             "thought_tokens": s.get("thought_tokens", 0),
+            "zoom_calls": s.get("zoom_calls", 0),
             "lat_s": s.get("encode_s", 0.0) + s.get("read_s", 0.0) + s.get("think_s", 0.0) + s.get("write_s", 0.0),
         })
     return out
@@ -137,6 +138,7 @@ def _normalize_flat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "raw": raw,
             "thought": r.get("thought_text", r.get("thought", "")),
             "thought_tokens": r.get("thought_tokens", r.get("thought", 0) if isinstance(r.get("thought"), int) else 0),
+            "zoom_calls": r.get("zoom_calls", 0),
             "lat_s": lat_s,
         })
     return out
@@ -195,6 +197,11 @@ def print_scorecard(rows: list[dict[str, Any]], title: str) -> None:
         print(f"    Multi-action chains:       {multi_act}/{len(action_rows)} | mean spoken words on action turns: {verb_mean:.1f}")
     if px_errs:
         print(f"    Grounding miss pixel err:  median {quantile(px_errs, 0.5):.1f} px, p90 {quantile(px_errs, 0.9):.1f} px (n={len(px_errs)})")
+    zoom_rows = [r for r in rows if r.get("zoom_calls", 0) > 0]
+    if zoom_rows:
+        z_ok = sum(1 for r in zoom_rows if r["right"])
+        z_tot = sum(r.get("zoom_calls", 0) for r in zoom_rows)
+        print(f"    Foveated zoom steps:       {len(zoom_rows)}/{total} ({pct(len(zoom_rows), total).strip()}, {z_tot} calls) | post-zoom pass: {z_ok}/{len(zoom_rows)} ({pct(z_ok, len(zoom_rows)).strip()})")
 
     # Failure pattern clustering
     fails = [r for r in rows if not r["right"]]

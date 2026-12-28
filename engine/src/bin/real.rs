@@ -803,10 +803,14 @@ fn parse_think_mode(s: &str) -> Result<(String, ThinkMode)> {
 fn parse_prompt_variant(s: &str) -> Result<(&'static str, PromptOptions)> {
     match s {
         "stock" => Ok(("stock", PromptOptions::default())),
-        "macos" => Ok(("macos", PromptOptions { voice: false, canvas: false, macos: true })),
-        "voice" => Ok(("voice", PromptOptions { voice: true, canvas: false, macos: false })),
-        "macos-voice" => Ok(("macos-voice", PromptOptions { voice: true, canvas: false, macos: true })),
-        other => bail!("unknown --prompt-variants entry {other:?} (use stock, macos, voice, macos-voice)"),
+        "macos" => Ok(("macos", PromptOptions { voice: false, canvas: false, macos: true, zoom: false })),
+        "voice" => Ok(("voice", PromptOptions { voice: true, canvas: false, macos: false, zoom: false })),
+        "macos-voice" => Ok(("macos-voice", PromptOptions { voice: true, canvas: false, macos: true, zoom: false })),
+        "stock-zoom" => Ok(("stock-zoom", PromptOptions { voice: false, canvas: false, macos: false, zoom: true })),
+        "macos-zoom" => Ok(("macos-zoom", PromptOptions { voice: false, canvas: false, macos: true, zoom: true })),
+        "voice-zoom" => Ok(("voice-zoom", PromptOptions { voice: true, canvas: false, macos: false, zoom: true })),
+        "macos-voice-zoom" => Ok(("macos-voice-zoom", PromptOptions { voice: true, canvas: false, macos: true, zoom: true })),
+        other => bail!("unknown --prompt-variants entry {other:?} (use stock, macos, voice, macos-voice, or *-zoom)"),
     }
 }
 
@@ -920,6 +924,7 @@ fn regions_bench(
         let set = Settings {
             think_mode,
             silent_sentinel: base_set.silent_sentinel || pv_opts.voice,
+            allow_zoom: (base_set.allow_zoom || pv_opts.zoom) && shown == Shown::Regions,
             ..base_set.clone()
         };
         let (mut rows, mut total_ok, mut total_n, mut inside_ok, mut inside_n, mut outside_ok, mut outside_n) = (vec![], 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -951,6 +956,7 @@ fn regions_bench(
                 if k == 0
                     && let Some(a) = ans
                     && a.encode_s > 0.0
+                    && a.zoom_calls == 0
                 {
                     vit_f0_ms.push(a.encode_s * 1000.0);
                 }
@@ -1199,6 +1205,7 @@ fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image
                 let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT)?;
                 out.push(Own::Image(session.encode(&l.vision.prepare(&crop)?)?));
             }
+            Item::Zoom { .. } => bail!("export/pieces_of does not support dynamic Item::Zoom"),
         }
     }
     if !ids.is_empty() {
@@ -1450,7 +1457,7 @@ fn export(
                 let (mut pieces, mut text) = (vec![], (vec![], 0));
                 for (i, item) in before.iter().enumerate() {
                     let thought = thoughts.iter().find(|t| t.0 == i);
-                    if (thought.is_some() || matches!(item, Item::Picture { .. } | Item::Crop { .. })) && !text.0.is_empty() {
+                    if (thought.is_some() || matches!(item, Item::Picture { .. } | Item::Crop { .. } | Item::Zoom { .. })) && !text.0.is_empty() {
                         pieces.push(json!({ "t": std::mem::take(&mut text.0), "at": text.1 }));
                     }
                     if let Some((_, j)) = thought {
@@ -1475,6 +1482,7 @@ fn export(
                                 "at": laid.starts[i],
                             }));
                         }
+                        Item::Zoom { .. } => bail!("real export does not support dynamic Item::Zoom"),
                     }
                 }
                 if !text.0.is_empty() {

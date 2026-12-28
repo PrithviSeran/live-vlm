@@ -343,6 +343,7 @@ fn play(loaded: &LoadedCase, folder: &Path, sound: bool, limit: f64, wait: f64, 
             read_s: 0.0,
             think_s: 0.0,
             write_s: over.unwrap_or(limit).max(0.0),
+            zoom_calls: 0,
         });
         told.push(Told {
             case: case.name.clone(),

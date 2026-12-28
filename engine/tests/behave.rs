@@ -438,6 +438,7 @@ fn a_laid_out_record_reads_as_the_session_read_it() {
                     let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT).unwrap();
                     vision.encode(&vision.prepare(&crop).unwrap()).unwrap()
                 }
+                Item::Zoom { .. } => unreachable!("non-zoom test case"),
             })
             .collect();
         let x = candle_core::Tensor::cat(&parts, 0).unwrap();
@@ -536,6 +537,7 @@ fn eight_axis_graders_failure_tags_tts_hygiene_and_scaling() {
         screens: vec![s1.clone()],
         pre_frames: vec![vec![s0.clone()]],
         active_size: (s1.width, s1.height),
+        native_screens: None,
     };
     let scaled = scale_case(&loaded, 480).unwrap();
     assert_eq!((scaled.screens[0].width, scaled.screens[0].height), (480, 320));
@@ -571,6 +573,7 @@ fn pre_frames_video_clip_ingests_passively_and_builds_trace() {
         screens: vec![f2.clone()],
         pre_frames: vec![vec![f0, f1]],
         active_size: (f2.width, f2.height),
+        native_screens: None,
     };
     let mind = Scripted::new(
         tok(),
@@ -633,6 +636,7 @@ fn step_n_pre_frames_after_action_preserves_tool_order_and_no_early_open() {
         screens: vec![s0.clone(), s1],
         pre_frames: vec![vec![], vec![pf0, pf1]],
         active_size: (s0.width, s0.height),
+        native_screens: None,
     };
     let turn = Arc::new(Mutex::new(0usize));
     let turn_c = turn.clone();
@@ -707,6 +711,7 @@ fn refuse_action_recovery_unchanged_screen_and_stopped_trace_grading() {
         screens: vec![s0.clone(), s0.clone(), s0.clone()],
         pre_frames: vec![vec![], vec![], vec![]],
         active_size: (s0.width, s0.height),
+        native_screens: None,
     };
     engine::behave::check(&loaded.case, &loaded.screens).expect("refuse_action permits unchanged follow-up screen");
     let mind = Scripted::new(tok(), knows(&loaded.case, &loaded.screens), Speeds::TARGET, Box::new(|_| {})).unwrap();
@@ -781,4 +786,51 @@ fn adversarial_grader_edge_cases_m1_m2_m3_l1() {
     assert!(same(&Action::Scroll((300, 300), 3).written(), &Action::Scroll((305, 295), 8).written()));
     assert!(!same(&Action::Scroll((300, 300), 3).written(), &Action::Scroll((300, 300), -3).written()));
     assert!(same(&Action::Key(vec!["command".into(), "shift".into(), "s".into()]).written(), &Action::Key(vec!["shift".into(), "cmd".into(), "S".into()]).written()));
+}
+
+#[test]
+fn behave_multi_turn_zoom_replays_zoom_and_grades_region_click() {
+    let s0 = screen(&[(300, 200, 32, 32, 230)]);
+    let loaded = LoadedCase {
+        case: Case {
+            name: "zoom-then-click".into(),
+            axis: "axis1_real_macos_full".into(),
+            tags: vec!["zoom".into()],
+            task: "Click the tiny bright box.".into(),
+            steps: vec![Step {
+                screen: "s0.png".into(),
+                pre_frames: vec![],
+                typed: None,
+                heard: None,
+                refuse_action: None,
+                expect: Expect::Click([296, 196, 336, 236]),
+            }],
+        },
+        screens: vec![s0.clone()],
+        pre_frames: vec![vec![]],
+        active_size: (s0.width, s0.height),
+        native_screens: None,
+    };
+    let mind = Scripted::new(
+        tok(),
+        Box::new(|ctx| {
+            if ctx.contains("Zoomed region 1 [") {
+                format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(1)))
+            } else {
+                // Box centered on (316/960=329, 216/608=355)
+                format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Zoom([229, 255, 429, 455]).call())
+            }
+        }),
+        Speeds::TARGET,
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let set = Settings { allow_zoom: true, ..Settings::default() };
+    let out = run_loaded(mind, tok(), &prompt::tokens(&tok()), set, &loaded, Shown::Regions).unwrap();
+    assert_eq!(out.stopped, None);
+    assert_eq!(out.answers.len(), 1);
+    assert_eq!(out.answers[0].zoom_calls, 1);
+    let trace = build_trace(&loaded, &out, "scripted-zoom", 0);
+    assert!(trace.steps[0].grade.right, "expected post-zoom region=1 click to pass: {:?}", trace.steps[0]);
+    assert_eq!(trace.steps[0].zoom_calls, 1);
 }

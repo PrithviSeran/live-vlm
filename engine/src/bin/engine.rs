@@ -44,7 +44,8 @@ fn main() -> Result<()> {
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
-    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt) = (None, None, None, false, false, false);
+    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
+        (None, None, None, false, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
         (None, None, None, None, None, None, None);
@@ -71,6 +72,10 @@ fn main() -> Result<()> {
         }
         if a == "--macos-prompt" {
             macos_prompt = true;
+            continue;
+        }
+        if a == "--zoom" {
+            zoom_mode = true;
             continue;
         }
         if a == "--tts-greedy" {
@@ -137,7 +142,9 @@ fn main() -> Result<()> {
     if let Some(folder) = again {
         let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
         let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-        let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt });
+        let effective_zoom = zoom_mode && pmode == PromptMode::RegionsLocal;
+        set.allow_zoom = set.allow_zoom || effective_zoom;
+        let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt, zoom: effective_zoom });
         println!("identical: {} log lines", replay(&folder, tok.clone(), &system, set)?);
         return Ok(());
     }
@@ -171,7 +178,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -199,7 +206,7 @@ fn main() -> Result<()> {
                 )?;
                 let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
                 let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
+                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
                     println!("\nthat session ended with an error: {e:#}");
                 }
                 if once {
@@ -228,7 +235,7 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
             println!("\nthat session ended with an error: {e:#}");
         }
         if once {
@@ -676,6 +683,7 @@ fn serve<M: Mind>(
     voice_mode: bool,
     canvas_mode: bool,
     macos_prompt: bool,
+    zoom_mode: bool,
 ) -> Result<()> {
     let (client, _) = listener.accept()?;
     client.set_nodelay(true)?;
@@ -806,7 +814,10 @@ fn serve<M: Mind>(
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
     let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
-    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas, macos: macos_prompt });
+    let effective_zoom = zoom_mode && pmode == PromptMode::RegionsLocal;
+    let mut set = set;
+    set.allow_zoom = set.allow_zoom || effective_zoom;
+    let system = prompt::tokens_with_options(&tok, pmode, effort, PromptOptions { voice: effective_voice, canvas: effective_canvas, macos: macos_prompt, zoom: effective_zoom });
     if let Some(tr) = &mut tracer {
         tr.write(serde_json::json!({
             "event": "session_start",
@@ -822,6 +833,7 @@ fn serve<M: Mind>(
             "voice": effective_voice,
             "canvas": effective_canvas,
             "macos_prompt": macos_prompt,
+            "zoom": effective_zoom,
         }));
     }
     let mut stream = Stream::new(mind, tok, &system, set, recorder)?;

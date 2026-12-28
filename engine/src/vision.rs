@@ -37,6 +37,225 @@ impl Image {
         Ok(Self { width: w, height: h, rgb })
     }
 
+    /// Crops a normalized `0..=1000` bounding box from `self` and resamples it to exact `unit`-aligned dimensions
+    /// (with zero black padding), returning `(zoomed_image, exact_rect_1000)`.
+    ///
+    /// When `self` is an unpadded native-resolution screen backing a bottom/right-padded `shown` frame, use
+    /// [`Image::crop_and_scale_box_in_padded`] so `box_1000` and the returned `Rect` remain exact in Region 0's
+    /// padded `0..=1000` coordinate space.
+    pub fn crop_and_scale_box(
+        &self,
+        box_1000: [u16; 4],
+        target_max_side: usize,
+        max_squares: usize,
+        unit: usize,
+    ) -> Result<(Self, crate::patches::Rect)> {
+        self.crop_and_scale_box_in_padded(
+            box_1000,
+            (self.width, self.height),
+            (self.width, self.height),
+            target_max_side,
+            max_squares,
+            unit,
+        )
+    }
+
+    /// Crops `box_1000` (expressed in Region 0's `padded_size` `0..=1000` coordinate space) from `self` (which spans
+    /// the unpadded `active_size` area of Region 0), returning `(zoomed_image, exact_rect_in_padded_1000)`.
+    ///
+    /// Narrow boxes are padded symmetrically around their center to at least `160` normalized units (clamped to
+    /// the active area) so slightly rough aim never clips the target. Downscaling uses an exact area filter;
+    /// upscaling uses crisp separable Catmull-Rom cubic interpolation (capped at `3.0x`).
+    pub fn crop_and_scale_box_in_padded(
+        &self,
+        box_1000: [u16; 4],
+        active_size: (usize, usize),
+        padded_size: (usize, usize),
+        target_max_side: usize,
+        max_squares: usize,
+        unit: usize,
+    ) -> Result<(Self, crate::patches::Rect)> {
+        ensure!(unit > 0 && self.width > 0 && self.height > 0, "invalid image {}x{} or unit {unit}", self.width, self.height);
+        ensure!(
+            active_size.0 > 0 && active_size.1 > 0 && padded_size.0 >= active_size.0 && padded_size.1 >= active_size.1,
+            "invalid active/padded sizes {:?} / {:?}",
+            active_size,
+            padded_size
+        );
+        ensure!(target_max_side >= unit * 2 && max_squares >= 4, "invalid zoom target bounds");
+        let [mut x0, mut y0, mut x1, mut y1] = box_1000;
+        ensure!(x0 < x1 && y0 < y1 && x1 <= 1000 && y1 <= 1000, "invalid zoom box {:?}", box_1000);
+
+        let active_max_x = ((active_size.0 as f64 / padded_size.0 as f64) * 1000.0).round().clamp(1.0, 1000.0) as i32;
+        let active_max_y = ((active_size.1 as f64 / padded_size.1 as f64) * 1000.0).round().clamp(1.0, 1000.0) as i32;
+
+        // Pad tiny boxes symmetrically to >= 160 normalized units (clamped to active area) so targets stay inside crop.
+        const MIN_SPAN: i32 = 160;
+        let pad_axis = |a: u16, b: u16, limit: i32| -> (u16, u16) {
+            let mut lo = (a as i32).min(limit - 1).max(0);
+            let mut hi = (b as i32).min(limit).max(lo + 1);
+            let min_span = MIN_SPAN.min(limit);
+            if hi - lo < min_span {
+                let center = (lo + hi) / 2;
+                lo = center - min_span / 2;
+                hi = lo + min_span;
+                if lo < 0 {
+                    hi -= lo;
+                    lo = 0;
+                }
+                if hi > limit {
+                    lo -= hi - limit;
+                    hi = limit;
+                }
+            }
+            (lo.clamp(0, (limit - 1).max(0)) as u16, hi.clamp(1, limit) as u16)
+        };
+        (x0, x1) = pad_axis(x0, x1, active_max_x);
+        (y0, y1) = pad_axis(y0, y1, active_max_y);
+
+        // Convert from padded Region 0 `0..=1000` into `self`'s native pixel grid.
+        let scale_x = (padded_size.0 as f64 / active_size.0 as f64) * (self.width as f64 / 1000.0);
+        let scale_y = (padded_size.1 as f64 / active_size.1 as f64) * (self.height as f64 / 1000.0);
+        let px0 = (x0 as f64 * scale_x).floor().clamp(0.0, (self.width - 1) as f64) as usize;
+        let py0 = (y0 as f64 * scale_y).floor().clamp(0.0, (self.height - 1) as f64) as usize;
+        let px1 = (x1 as f64 * scale_x).ceil().clamp((px0 + 1) as f64, self.width as f64) as usize;
+        let py1 = (y1 as f64 * scale_y).ceil().clamp((py0 + 1) as f64, self.height as f64) as usize;
+        let (src_w, src_h) = (px1 - px0, py1 - py0);
+
+        // Project exact pixel bounds back into Region 0's padded `0..=1000` coordinate space (zero drift).
+        let inv_x = 1000.0 * (active_size.0 as f64 / padded_size.0 as f64) / self.width as f64;
+        let inv_y = 1000.0 * (active_size.1 as f64 / padded_size.1 as f64) / self.height as f64;
+        let rx0 = (px0 as f64 * inv_x).round().clamp(0.0, 999.0) as u16;
+        let ry0 = (py0 as f64 * inv_y).round().clamp(0.0, 999.0) as u16;
+        let rx1 = (px1 as f64 * inv_x).round().clamp((rx0 + 1) as f64, 1000.0) as u16;
+        let ry1 = (py1 as f64 * inv_y).round().clamp((ry0 + 1) as f64, 1000.0) as u16;
+
+        let mut scale = (target_max_side as f64 / src_w.max(src_h) as f64).min(3.0);
+        let sq_est = (src_w as f64 * scale / unit as f64) * (src_h as f64 * scale / unit as f64);
+        if sq_est > max_squares as f64 {
+            scale *= (max_squares as f64 / sq_est).sqrt();
+        }
+        let max_side_aligned = (target_max_side / unit).max(2) * unit;
+        let mut dst_w = (((src_w as f64 * scale / unit as f64).round() as usize).max(2) * unit).min(max_side_aligned);
+        let mut dst_h = (((src_h as f64 * scale / unit as f64).round() as usize).max(2) * unit).min(max_side_aligned);
+        while (dst_w / unit) * (dst_h / unit) > max_squares {
+            if dst_w >= dst_h && dst_w > unit * 2 {
+                dst_w -= unit;
+            } else if dst_h > unit * 2 {
+                dst_h -= unit;
+            } else {
+                break;
+            }
+        }
+
+        // Extract raw crop into contiguous buffer, then run separable resample (area downscale / Catmull-Rom upscale).
+        let mut cropped = Vec::with_capacity(src_w * src_h * 3);
+        let stride = self.width * 3;
+        for y in py0..py1 {
+            let row = y * stride;
+            cropped.extend_from_slice(&self.rgb[row + px0 * 3..row + px1 * 3]);
+        }
+
+        let make_taps = |src: usize, dst: usize| -> Vec<Vec<(usize, f32)>> {
+            if dst <= src {
+                let ratio = src as f64 / dst as f64;
+                (0..dst)
+                    .map(|d| {
+                        let lo = d as f64 * ratio;
+                        let hi = (d + 1) as f64 * ratio;
+                        let start = lo.floor() as usize;
+                        let end = (hi.ceil() as usize).min(src);
+                        let mut taps = Vec::with_capacity(end - start);
+                        let mut sum = 0.0f64;
+                        for s in start..end {
+                            let w = (hi.min((s + 1) as f64) - lo.max(s as f64)).max(0.0);
+                            taps.push((s, w as f32));
+                            sum += w;
+                        }
+                        let inv = (1.0 / sum.max(1e-12)) as f32;
+                        for (_, w) in &mut taps {
+                            *w *= inv;
+                        }
+                        taps
+                    })
+                    .collect()
+            } else {
+                // Catmull-Rom cubic interpolation (a = -0.5) keeps small UI edges and text sharp.
+                let catmull = |t: f64| -> f64 {
+                    let x = t.abs();
+                    if x < 1.0 {
+                        1.5 * x * x * x - 2.5 * x * x + 1.0
+                    } else if x < 2.0 {
+                        -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
+                    } else {
+                        0.0
+                    }
+                };
+                let ratio = src as f64 / dst as f64;
+                (0..dst)
+                    .map(|d| {
+                        let pos = (d as f64 + 0.5) * ratio - 0.5;
+                        let base = pos.floor() as isize;
+                        let mut taps = Vec::with_capacity(4);
+                        let mut sum = 0.0f64;
+                        for k in -1..=2 {
+                            let s = (base + k).clamp(0, (src - 1) as isize) as usize;
+                            let w = catmull(pos - (base + k) as f64);
+                            if w.abs() > 1e-6 {
+                                taps.push((s, w as f32));
+                                sum += w;
+                            }
+                        }
+                        let inv = (1.0 / sum.max(1e-12)) as f32;
+                        for (_, w) in &mut taps {
+                            *w *= inv;
+                        }
+                        taps
+                    })
+                    .collect()
+            }
+        };
+
+        let x_taps = make_taps(src_w, dst_w);
+        let y_taps = make_taps(src_h, dst_h);
+        let mut horiz = vec![0.0f32; src_h * dst_w * 3];
+        for y in 0..src_h {
+            let srow = &cropped[y * src_w * 3..(y + 1) * src_w * 3];
+            let drow = &mut horiz[y * dst_w * 3..(y + 1) * dst_w * 3];
+            for (dx, taps) in x_taps.iter().enumerate() {
+                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                for &(sx, w) in taps {
+                    let i = sx * 3;
+                    r += srow[i] as f32 * w;
+                    g += srow[i + 1] as f32 * w;
+                    b += srow[i + 2] as f32 * w;
+                }
+                let o = dx * 3;
+                drow[o] = r;
+                drow[o + 1] = g;
+                drow[o + 2] = b;
+            }
+        }
+        let mut rgb = vec![0u8; dst_w * dst_h * 3];
+        for (dy, taps) in y_taps.iter().enumerate() {
+            let drow = &mut rgb[dy * dst_w * 3..(dy + 1) * dst_w * 3];
+            for dx in 0..dst_w {
+                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                let col = dx * 3;
+                for &(sy, w) in taps {
+                    let i = sy * dst_w * 3 + col;
+                    r += horiz[i] * w;
+                    g += horiz[i + 1] * w;
+                    b += horiz[i + 2] * w;
+                }
+                drow[col] = r.round().clamp(0.0, 255.0) as u8;
+                drow[col + 1] = g.round().clamp(0.0, 255.0) as u8;
+                drow[col + 2] = b.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Ok((Self { width: dst_w, height: dst_h, rgb }, crate::patches::Rect { box_1000: [rx0, ry0, rx1, ry1], zoomed: true }))
+    }
+
     /// Area-averages the image down to at most `max_width` pixels wide (preserving aspect ratio) and black-pads
     /// right/bottom to multiples of `unit`. Returns `(padded_image, (active_width, active_height))`.
     /// When `max_width == 0` or `self.width <= max_width`, pixels are kept unchanged (still padded if needed).
@@ -431,5 +650,73 @@ mod tests {
         let (same, cap) = img.downscale_max_width(0, 32).unwrap();
         assert_eq!(cap, (64, 64));
         assert!(same == img);
+    }
+
+    #[test]
+    fn crop_and_scale_box_pads_tiny_boxes_and_magnifies_cleanly() {
+        // 1280x736 screen with a bright red square inside [200..250, 200..250] normalized.
+        let (w, h) = (1280, 736);
+        let mut rgb = vec![30u8; w * h * 3];
+        for y in (h * 200 / 1000)..(h * 250 / 1000) {
+            for x in (w * 200 / 1000)..(w * 250 / 1000) {
+                let i = (y * w + x) * 3;
+                rgb[i] = 240;
+                rgb[i + 1] = 20;
+                rgb[i + 2] = 20;
+            }
+        }
+        let img = Image::new(w, h, rgb).unwrap();
+
+        // Tiny requested box (40x40 normalized) is symmetrically padded to >= 160x160 and magnified cleanly.
+        let (zoomed, rect) = img.crop_and_scale_box([205, 205, 245, 245], 640, 256, 32).unwrap();
+        assert_eq!(zoomed.width % 32, 0);
+        assert_eq!(zoomed.height % 32, 0);
+        assert!((zoomed.width / 32) * (zoomed.height / 32) <= 256);
+        assert!(zoomed.width >= 384, "expected 2x+ magnification, got {}x{}", zoomed.width, zoomed.height);
+        assert!(rect.box_1000[2] - rect.box_1000[0] >= 158);
+        assert!(rect.box_1000[3] - rect.box_1000[1] >= 158);
+        // Center of zoomed crop maps back to (225, 225) and is bright red.
+        let mapped = rect.map((500, 500));
+        assert!(mapped.0.abs_diff(225) <= 2 && mapped.1.abs_diff(225) <= 2, "mapped={mapped:?}");
+        let ci = ((zoomed.height / 2) * zoomed.width + (zoomed.width / 2)) * 3;
+        assert!(zoomed.rgb[ci] > 200 && zoomed.rgb[ci + 1] < 40);
+
+        // Edge-clamped tiny box near top-left corner keeps full 160-unit span without going out of bounds.
+        let (corner, crect) = img.crop_and_scale_box([0, 0, 40, 40], 640, 256, 32).unwrap();
+        assert_eq!(crect.box_1000[0], 0);
+        assert_eq!(crect.box_1000[1], 0);
+        assert!(crect.box_1000[2] >= 158 && crect.box_1000[3] >= 158);
+        assert_eq!(corner.width % 32, 0);
+        assert_eq!(corner.height % 32, 0);
+        assert!(crect.zoomed);
+
+        // Unpadded 1920x1088 native image backing a bottom-padded 1280x736 (active 1280x725) Region 0:
+        // a bright target at native bottom (y = 1034/1088 -> padded y_1000 = 936) maps back with <= 2px error.
+        let mut nat = vec![20u8; 1920 * 1088 * 3];
+        for y in 1018..1050 {
+            for x in 944..976 {
+                let i = (y * 1920 + x) * 3;
+                nat[i] = 250;
+            }
+        }
+        let nat_img = Image::new(1920, 1088, nat).unwrap();
+        let (z_nat, r_nat) = nat_img.crop_and_scale_box_in_padded([400, 850, 600, 985], (1280, 725), (1280, 736), 1280, 256, 32).unwrap();
+        assert!(r_nat.box_1000[3] <= 986, "must stay within active_h/padded_h=985: {:?}", r_nat.box_1000);
+        // Find red center inside zoomed crop and verify it projects onto scaled y=689/736 (~936) in padded space.
+        let mut red_y_sum = 0usize;
+        let mut red_cnt = 0usize;
+        for y in 0..z_nat.height {
+            for x in 0..z_nat.width {
+                if z_nat.rgb[(y * z_nat.width + x) * 3] > 200 {
+                    red_y_sum += y;
+                    red_cnt += 1;
+                }
+            }
+        }
+        assert!(red_cnt > 10, "expected bright red target inside native crop");
+        let local_y = ((red_y_sum as f64 / red_cnt as f64) * 1000.0 / z_nat.height as f64).round() as u16;
+        let mapped_y = r_nat.map((500, local_y)).1;
+        // True padded y_1000 for native y=1034 is 1034/1088 * 725/736 * 1000 = 936.1.
+        assert!(mapped_y.abs_diff(936) <= 3, "expected padded y~936, got {mapped_y} (rect={:?}, local_y={local_y})", r_nat.box_1000);
     }
 }

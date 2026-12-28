@@ -571,6 +571,7 @@ fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), l
             }
         }
         Action::Wait(ms) => format!("wait {ms}ms"),
+        Action::Zoom([x0, y0, x1, y1]) => format!("zoom [{x0}, {y0}, {x1}, {y1}]"),
         Action::CanvasDraw(d) => d.id.as_deref().map_or_else(
             || format!("canvas_draw {}", d.shape),
             |id| format!("canvas_draw {} #{id}", d.shape),
