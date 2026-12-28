@@ -490,6 +490,14 @@ pub struct Stream<M: Mind> {
     recent_actions: VecDeque<Action>,
     /// Active repeated cycle (1..=5 actions) after the first nudge; emitting any action in it stops the loop immediately.
     repeat_cycle: Vec<Action>,
+    /// Set on a long repeat-loop nudge (>=4 repeated actions) to trigger an immediate Sawtooth compaction that breaks
+    /// greedy autoregressive text-copying attractors in KV memory.
+    loop_compact_pending: bool,
+    /// When a repeat loop hard-stops, opens one final spoken-only turn (all tool calls blocked) so the assistant tells
+    /// the user what blocked it instead of freezing silently.
+    stuck_handoff: Option<String>,
+    /// True once the stuck-handoff prompt has been read into context and the final spoken turn is underway.
+    stuck_handoff_sent: bool,
     /// A picture has been read since the last opening. One is enough, so a busy screen cannot keep the model from
     /// ever writing.
     looked: bool,
@@ -497,6 +505,8 @@ pub struct Stream<M: Mind> {
     seen: Option<f64>,
     /// Actions fired that the client has not reported on yet.
     pending: Vec<u32>,
+    /// Deferred native `Action::Wait(ms)` queued behind client actions in a multi-tool turn (flushed once `pending` drains).
+    pending_wait: Option<u32>,
     /// When the last action was carried out. A frame from before that would look as if the action had failed, so it is
     /// held back until something newer arrives or the wait is over.
     acted_at: f64,
@@ -575,9 +585,13 @@ impl<M: Mind> Stream<M> {
             active: false,
             recent_actions: VecDeque::new(),
             repeat_cycle: vec![],
+            loop_compact_pending: false,
+            stuck_handoff: None,
+            stuck_handoff_sent: false,
             looked: false,
             seen: None,
             pending: vec![],
+            pending_wait: None,
             acted_at: f64::NEG_INFINITY,
             settle: None,
             next_id: 0,
@@ -637,15 +651,24 @@ impl<M: Mind> Stream<M> {
             }
             Event::Performed { id, at } => {
                 if self.reported(id) {
-                    self.acted_at = at;
+                    self.acted_at = self.acted_at.max(at);
                     self.results.push_back(None);
                     let wait = if self.last_action_nonblocking { self.set.patience.min(0.05) } else { self.set.patience };
-                    self.settle = Some(now + wait);
+                    let deadline = now + wait;
+                    self.settle = Some(self.settle.map_or(deadline, |prev| prev.max(deadline)));
+                    if self.pending.is_empty()
+                        && let Some(ms) = self.pending_wait.take()
+                    {
+                        let until = now + (ms as f64 / 1000.0);
+                        self.acted_at = self.acted_at.max(until);
+                        self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
+                        self.results.push_back(Some(format!("Waited {ms} ms.")));
+                    }
                 }
             }
             Event::PerformedOutput { id, at, output } => {
                 if self.reported(id) {
-                    self.acted_at = at;
+                    self.acted_at = self.acted_at.max(at);
                     let clipped = clip(&output, 1000);
                     if !clipped.is_empty() {
                         let note = clip(&clipped, 400);
@@ -654,7 +677,16 @@ impl<M: Mind> Stream<M> {
                     }
                     self.results.push_back((!clipped.is_empty()).then_some(clipped));
                     let wait = if self.last_action_nonblocking { self.set.patience.min(0.12) } else { self.set.patience };
-                    self.settle = Some(now + wait);
+                    let deadline = now + wait;
+                    self.settle = Some(self.settle.map_or(deadline, |prev| prev.max(deadline)));
+                    if self.pending.is_empty()
+                        && let Some(ms) = self.pending_wait.take()
+                    {
+                        let until = now + (ms as f64 / 1000.0);
+                        self.acted_at = self.acted_at.max(until);
+                        self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
+                        self.results.push_back(Some(format!("Waited {ms} ms.")));
+                    }
                 }
             }
             Event::Refused { id, why } => {
@@ -664,6 +696,14 @@ impl<M: Mind> Stream<M> {
                     self.push_failed(format!("Tool refused: {note}"));
                     self.ep_dialogue.push(EpisodeEntry::Refused(note));
                     self.results.push_back(Some(format!("Not carried out: {why}")));
+                    if self.pending.is_empty()
+                        && let Some(ms) = self.pending_wait.take()
+                    {
+                        let until = now + (ms as f64 / 1000.0);
+                        self.acted_at = self.acted_at.max(until);
+                        self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
+                        self.results.push_back(Some(format!("Waited {ms} ms.")));
+                    }
                 }
             }
             Event::Held { .. } => {}
@@ -800,6 +840,10 @@ impl<M: Mind> Stream<M> {
                 self.suppress_idle_open = false;
                 self.recent_actions.clear();
                 self.repeat_cycle.clear();
+                self.loop_compact_pending = false;
+                self.stuck_handoff = None;
+                self.stuck_handoff_sent = false;
+                self.pending_wait = None;
                 if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                     self.force_full_frame = true;
                     self.seed_full_refresh_slot(now);
@@ -830,6 +874,24 @@ impl<M: Mind> Stream<M> {
             self.read_results()?;
             return Ok(true);
         }
+        // 4b. Spoken-only stuck handoff after a repeat-loop stop: inject one clean user turn instructing the
+        // assistant to explain what blocked it (no tools allowed) instead of going silently mute.
+        if !self.stuck_handoff_sent
+            && let Some(desc) = self.stuck_handoff.clone()
+        {
+            self.stuck_handoff_sent = true;
+            let mut ids = vec![];
+            self.input(&mut ids, true);
+            ids.extend(self.tok.text(&format!(
+                "Loop stopped: you repeated {desc} without progress. Do NOT call any tools — briefly tell the user in one sentence what blocked you and ask how they want to proceed."
+            )));
+            self.stood.text = true;
+            self.active = true;
+            self.news = true;
+            self.suppress_idle_open = false;
+            self.read(&[Part::Text(ids)])?;
+            return Ok(true);
+        }
         // 5. The screen. After an action the model waits for the client's report, and then for the first picture
         // taken after it, unless the user is waiting for an answer.
         if self.asked {
@@ -841,10 +903,15 @@ impl<M: Mind> Stream<M> {
             (self.acted_at, self.settle) = (f64::NEG_INFINITY, None);
         }
         // 5a. Two-tier bounded context compaction (only at clean, safe step boundaries: never while actions are
-        // pending or a freshly-read user utterance is waiting to be answered).
-        if self.pending.is_empty() && !self.asked && self.openings.len() > self.last_compact_openings {
+        // pending, a freshly-read user utterance is waiting, or a stuck-handoff explanation is pending).
+        if self.pending.is_empty() && !self.asked && self.stuck_handoff.is_none() && self.openings.len() > self.last_compact_openings {
             let tokens = self.mind.context_tokens();
             let settle_ready = self.settle.is_none() || self.slot.as_ref().is_some_and(|f| f.at >= self.acted_at);
+            if self.loop_compact_pending && (self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0) && settle_ready {
+                self.loop_compact_pending = false;
+                self.compact(true, now)?;
+                return Ok(true);
+            }
             if !self.active && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens && self.settle.is_none() {
                 self.compact(false, now)?;
                 return Ok(true);
@@ -958,10 +1025,15 @@ impl<M: Mind> Stream<M> {
             r.line(json!({ "compact": mid_task }))?;
         }
 
-        let trigger_limit = if mid_task { self.set.compact_hard_tokens } else { self.set.compact_idle_tokens };
+        let trigger_limit = if mid_task && self.set.compact_hard_tokens > 0 {
+            self.set.compact_hard_tokens
+        } else {
+            self.set.compact_idle_tokens.max(self.set.compact_hard_tokens)
+        };
         let upper_limit = self.effective_upper_limit(trigger_limit);
         let ep_tokens = self.mind.episode_tokens();
         let full_reset = ep_tokens > self.base_tokens && ep_tokens >= upper_limit;
+        self.pending_wait = None;
 
         let ep_dialogue = std::mem::take(&mut self.ep_dialogue);
         let ep_actions = std::mem::take(&mut self.ep_actions);
@@ -1207,6 +1279,10 @@ impl<M: Mind> Stream<M> {
         self.news = true;
         self.recent_actions.clear();
         self.repeat_cycle.clear();
+        self.loop_compact_pending = false;
+        self.stuck_handoff = None;
+        self.stuck_handoff_sent = false;
+        self.pending_wait = None;
         self.read(&[Part::Text(ids)])
     }
 
@@ -1506,7 +1582,10 @@ impl<M: Mind> Stream<M> {
                 }
                 // From before every token once `[silent]` checking resolves (skipping redundant snapshots while
                 // buffering `[silent]` keeps `turn.opened` inside Session's ring buffer for zero-think peeks).
-                let mark = if turn.silent_resolved || turn.note.thought > 0 {
+                // Take a mark whenever text has been kept (or buffered as non-empty silent prefix) or thinking
+                // happened so a subsequent `<tool_call>` rollback can never rewind past `<|im_start|>assistant` while
+                // leaving `turn.note.kept == true`.
+                let mark = if turn.silent_resolved || turn.note.thought > 0 || !turn.silent_buf.trim().is_empty() {
                     Some(self.mind.mark())
                 } else {
                     None
@@ -1608,6 +1687,14 @@ impl<M: Mind> Stream<M> {
                     let resolved = Action::parse_with_region_err(&text)
                         .and_then(|(a, r)| a.resolve_err_with_prev(r, &self.regions, prev_click));
                     match resolved {
+                        Ok(action) if self.stuck_handoff.is_some() => {
+                            // Tool calls are disallowed on the final spoken stuck-handoff turn (checked before target_moved).
+                            self.back(mark)?;
+                            out.push(Out::Cancelled(format!("blocked tool during stuck handoff: {}", action.short())));
+                            turn.repeat_stopped = true;
+                            self.finish(turn, END, now, out)?;
+                            return Ok(());
+                        }
                         Ok(action) if self.cancels < self.set.max_cancels && self.target_moved(&action) => {
                             // What it pointed at has changed since it looked. The call is taken back, and it gets
                             // another opening once it has seen the change.
@@ -1624,8 +1711,11 @@ impl<M: Mind> Stream<M> {
                                 self.back(mark)?;
                                 out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
                                 turn.repeat_stopped = true;
+                                self.stuck_handoff = Some(action.short());
+                                self.stuck_handoff_sent = false;
                                 self.recent_actions.clear();
                                 self.repeat_cycle.clear();
+                                self.loop_compact_pending = false;
                                 self.finish(turn, END, now, out)?;
                                 return Ok(());
                             }
@@ -1656,6 +1746,36 @@ impl<M: Mind> Stream<M> {
                                     self.force_full_frame = true;
                                     self.seed_full_refresh_slot(now);
                                 }
+                                // On long single-action loops (limit >= 4, e.g. scroll x6 / key x6), trigger an immediate
+                                // Sawtooth episode compaction to shatter the greedy KV verbatim-copying attractor.
+                                if period == 1
+                                    && limit >= 4
+                                    && (self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0)
+                                {
+                                    self.loop_compact_pending = true;
+                                }
+                            } else if let Action::Wait(ms) = action {
+                                // Native `wait` tool: pauses internally without sending any OS or canvas action.
+                                // If earlier client actions in the same turn are still pending, defer flushing the wait
+                                // result and timer until `pending` drains so tool-result order stays exact.
+                                self.repeat_cycle.clear();
+                                self.recent_actions.push_back(Action::Wait(ms));
+                                while self.recent_actions.len() > 24 {
+                                    self.recent_actions.pop_front();
+                                }
+                                self.cancels = 0;
+                                if self.pending.is_empty() {
+                                    let until = now + (ms as f64 / 1000.0);
+                                    self.acted_at = self.acted_at.max(until);
+                                    self.settle = Some(self.settle.map_or(until, |prev| prev.max(until)));
+                                    self.results.push_back(Some(format!("Waited {ms} ms.")));
+                                } else {
+                                    self.pending_wait = Some(self.pending_wait.map_or(ms, |prev| prev.max(ms)));
+                                }
+                                turn.note.calls += 1;
+                                turn.note.first.get_or_insert(now);
+                                turn.actions.push(format!("wait {ms}ms"));
+                                self.commit_interjection(&mut turn, out);
                             } else {
                                 self.repeat_cycle.clear();
                                 self.recent_actions.push_back(action.clone());
@@ -1748,9 +1868,16 @@ impl<M: Mind> Stream<M> {
         }
         turn.note.until = now;
         let done_acting = !turn.note.cut && turn.note.calls == 0 && turn.note.unread == 0 && !turn.cancelled && !turn.repeat_warned;
-        if turn.repeat_stopped {
+        if self.stuck_handoff_sent {
+            // The single spoken-only stuck-handoff turn has completed; return cleanly to idle.
+            self.stuck_handoff = None;
+            self.stuck_handoff_sent = false;
             self.active = false;
             self.news = false;
+        } else if turn.repeat_stopped {
+            // Keep active for the single pending stuck-handoff explanation turn; work() step 4b injects it next.
+            self.active = self.stuck_handoff.is_some();
+            self.news = self.stuck_handoff.is_some();
         } else if done_acting && !turn.peek {
             self.recent_actions.clear();
             self.repeat_cycle.clear();
@@ -1819,6 +1946,7 @@ impl<M: Mind> Stream<M> {
             Action::SetKeys(..) => self.set.max_repeats.saturating_mul(10),
             Action::HoldKey(..) => self.set.max_repeats.saturating_mul(4),
             Action::Scroll(..) | Action::Key(..) => self.set.max_repeats.saturating_mul(3),
+            Action::Wait(..) => self.set.max_repeats.max(3),
             _ => self.set.max_repeats,
         };
         if n >= single_limit && (0..single_limit).all(|i| same_action_for_repeat(&self.recent_actions[n - 1 - i], next)) {
@@ -1947,6 +2075,7 @@ fn same_action_for_repeat(a: &Action, b: &Action) -> bool {
             c1.action == c2.action
                 && normalize_auto_id(c1.id.as_deref()) == normalize_auto_id(c2.id.as_deref())
         }
+        (Action::Wait(_), Action::Wait(_)) => true,
         _ => a == b,
     }
 }

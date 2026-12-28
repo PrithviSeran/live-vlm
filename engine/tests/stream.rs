@@ -1430,11 +1430,12 @@ fn live_repeat_guard_nudges_then_stops_degenerate_loop() {
     let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
     r.until(20.0);
 
-    // Allowed twice (max_repeats = 2), nudged on 3rd (tool refusal), stopped on 4th.
+    // Allowed twice (max_repeats = 2), nudged on 3rd (tool refusal), stopped on 4th, then 1 bounded spoken-only handoff turn (5th).
     assert_eq!(r.acts(), vec![Action::Click((500, 500)), Action::Click((500, 500))]);
-    assert_eq!(r.stream.openings.len(), 4, "loop did not terminate after nudge + stop");
+    assert_eq!(r.stream.openings.len(), 5, "loop did not terminate cleanly after nudge + stop + single handoff turn");
     let t = r.stream.mind.transcript();
     assert!(t.contains("Not carried out: you already ran click 500 500 2 times in a row."), "{t}");
+    assert!(t.contains("Loop stopped: you repeated click 500 500 without progress."), "{t}");
     check_format(&t);
 }
 
@@ -1490,7 +1491,11 @@ fn live_repeat_guard_keeps_key_headroom_without_uniform_cycle_false_positive() {
     // Key gets 3x max_repeats = 6 presses before warning (must NOT trip at 4 as a 2-step `cmd+tab -> cmd+tab` cycle).
     assert_eq!(r.acts().len(), 6, "expected 6 cmd+tab presses, got {:?}", r.acts());
     let t = r.stream.mind.transcript();
-    assert!(t.contains("Not carried out: you already ran key cmd+tab 6 times in a row."), "{t}");
+    assert!(
+        t.contains("Repeated loop blocked: key cmd+tab")
+            || t.contains("Not carried out: you already ran key cmd+tab 6 times in a row."),
+        "{t}"
+    );
     check_format(&t);
 }
 
@@ -2310,4 +2315,88 @@ fn sawtooth_compaction_replays_deterministically() {
     let lines = replay(&dir, TOK.clone(), &SYSTEM, set).expect("sawtooth compaction recording replays identically");
     assert!(lines > 20);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies the native `wait` tool pauses internally in `Stream` without emitting `Out::Act`,
+/// stays active across the pause, wakes after `duration_ms`, and is bounded by the repeat guard.
+#[test]
+fn wait_tool_pauses_internally_without_client_action_and_bounds_repeats() {
+    let c = Clock::default();
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Wait for results to load then click."),
+        // Arrives during the 1200ms wait; read right after the wait completes at ~1.95s.
+        frame(1.5, &[(180, 180, 210)]),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Loaded!") {
+            format!("{pre}All done.<|im_end|>")
+        } else if body.contains("Waited 1200 ms.") {
+            format!("{pre}Loaded!<tool_call>{}</tool_call><|im_end|>", Action::Click((180, 180)).call_in(Some(0)))
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Wait(1200).call())
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_a_client();
+    r.until(6.0);
+
+    // Only the click reaches the client — `wait` is handled internally by Stream!
+    let t = r.stream.mind.transcript();
+    assert_eq!(r.acts(), vec![Action::Click((180, 180))], "transcript:\n{t}\nout: {:?}", r.out);
+    assert!(t.contains("Waited 1200 ms."), "expected internal wait tool result: {t}");
+    assert!(r.sent().0.contains("Loaded!"), "expected post-wait completion: {:?}", r.sent().0);
+    check_format(&t);
+
+    // Consecutive `wait` calls are bounded by `single_limit = 3` and trigger the repeat guard + spoken handoff.
+    let c2 = Clock::default();
+    let mind2 = scripted(&c2, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Loop stopped:") {
+            format!("{pre}The page never finished loading.<|im_end|>")
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Wait(500).call())
+        }
+    });
+    let set2 = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r2 = Run::set(mind2, &c2, vec![frame(0.0, &[]), typed(0.2, "Wait for page")], None, set2).with_a_client();
+    r2.until(10.0);
+    assert!(r2.acts().is_empty(), "wait must never emit client Out::Act");
+    assert!(r2.sent().0.contains("The page never finished loading."), "expected repeat-bounded wait handoff, got {:?}", r2.sent().0);
+    check_format(&r2.stream.mind.transcript());
+}
+
+/// Verifies that on a long single-action repeat loop (e.g. `scroll` x6), nudge #1 triggers an immediate
+/// Sawtooth episode compaction to shatter the greedy KV copy attractor, and if the model still loops on stop #2,
+/// `Stream` opens a single spoken-only stuck-handoff turn instead of freezing silently.
+#[test]
+fn repeat_loop_triggers_sawtooth_break_and_spoken_stuck_handoff() {
+    let c = Clock::default();
+    let events = vec![frame(0.0, &[]), typed(0.5, "Find the Porsche image in Finder.")];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Loop stopped:") {
+            format!("{pre}I got stuck scrolling — I only see JS files. Want me to check another folder?<|im_end|>")
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Scroll((500, 500), 10).call_in(Some(0)))
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut r = Run::set(mind, &c, events, None, set).with_screen_that_reacts();
+    r.until(25.0);
+
+    // Scroll gets 3x max_repeats = 6 scrolls before nudge #1 (which fires Sawtooth episode compaction),
+    // then stop #2 triggers the spoken stuck-handoff turn!
+    assert_eq!(r.acts().len(), 6, "expected 6 scrolls before loop stop, got {:?}", r.acts());
+    assert!(r.stream.episode_compactions >= 1, "expected immediate Sawtooth compaction on 6-scroll nudge");
+    assert!(
+        r.sent().0.contains("I got stuck scrolling"),
+        "expected spoken stuck-handoff explanation instead of silent freeze, got: {:?}",
+        r.sent().0
+    );
+    check_format(&r.stream.mind.transcript());
 }

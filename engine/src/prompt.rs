@@ -118,6 +118,14 @@ pub fn tools_with_options(mode: PromptMode, opts: PromptOptions) -> Vec<String> 
             r#"{"type": "function", "function": {"name": "set_keys", "description": "Set the exact keys currently held down without blocking (e.g. [\"w\", \"d\"] to move continuously while watching live frames, or [] to release all held keys).", "parameters": {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}}}, "required": ["keys"]}}}"#
                 .into(),
         );
+        let wait_desc = if opts.canvas {
+            "Wait briefly for a loading page, search results, or animation to finish before taking the next step (never use canvas_draw to wait)."
+        } else {
+            "Wait briefly for a loading page, search results, or animation to finish before taking the next step."
+        };
+        out.push(format!(
+            r#"{{"type": "function", "function": {{"name": "wait", "description": "{wait_desc}", "parameters": {{"type": "object", "properties": {{"duration_ms": {{"type": "integer", "description": "Wait duration in milliseconds (300..5000, default 1500)"}}}}, "required": []}}}}}}"#
+        ));
     }
     if opts.canvas {
         let region_prop = if with_region {

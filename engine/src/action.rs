@@ -95,6 +95,8 @@ pub enum Action {
     HoldKey(Vec<String>, u32),
     /// Non-blocking held-key state: sets the exact keys currently held down (`[]` releases all held keys).
     SetKeys(Vec<String>),
+    /// Pause briefly (`300..=5000` ms) for a loading page, search, or animation without touching OS input or canvas.
+    Wait(u32),
     /// Fast-path vector annotation / text overlay primitive on the transparent on-screen canvas.
     CanvasDraw(CanvasDraw),
     /// Malleable interactive HTML/CSS/SVG/Canvas/WebGL/JS surface operation on the on-screen canvas.
@@ -237,7 +239,7 @@ impl Action {
         let (name, rest) = rest.split_once(">\n").ok_or_else(|| "malformed <function=...> header".to_string())?;
         let mut rest = rest.strip_suffix("</function>").ok_or_else(|| "missing </function> closing tag".to_string())?;
         let is_canvas = name == "canvas_draw" || name == "canvas";
-        let lookup_name = if name == "hold_key" || name == "set_keys" { "key" } else { name };
+        let lookup_name = if name == "hold_key" || name == "set_keys" || name == "wait" { "key" } else { name };
         let tool = if is_canvas {
             None
         } else {
@@ -495,6 +497,26 @@ impl Action {
             };
             return Ok((Action::Scroll(pt, signed), region));
         }
+        if name == "wait" {
+            let dur_raw = seen.remove("duration_ms").or_else(|| seen.remove("ms"));
+            if let Some(extra) = seen.keys().next() {
+                return Err(format!("unknown parameter {extra:?} for wait"));
+            }
+            let ms = match dur_raw {
+                Some(raw) => {
+                    let parsed = raw
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid duration_ms: expected integer milliseconds, got {:?}", raw.trim()))?;
+                    if parsed <= 0 {
+                        return Err("duration_ms must be positive".into());
+                    }
+                    parsed.clamp(300, 5000) as u32
+                }
+                None => 1500,
+            };
+            return Ok((Action::Wait(ms), region));
+        }
         if name == "set_keys" {
             let keys_raw = seen.remove("keys").ok_or_else(|| "missing parameter \"keys\"".to_string())?;
             if let Some(extra) = seen.keys().next() {
@@ -653,8 +675,8 @@ impl Action {
                 });
                 Action::Canvas(mapped)
             }
-            Action::Type(_) | Action::Key(_) | Action::HoldKey(..) | Action::SetKeys(_) => {
-                return Err("type, key, and set_keys do not take a region parameter".into());
+            Action::Type(_) | Action::Key(_) | Action::HoldKey(..) | Action::SetKeys(_) | Action::Wait(_) => {
+                return Err("type, key, set_keys, and wait do not take a region parameter".into());
             }
         })
     }
@@ -685,6 +707,9 @@ impl Action {
             }
             Action::SetKeys(keys) => {
                 return format!("\n<function=set_keys>\n<parameter=keys>\n{}\n</parameter>\n</function>\n", list(keys));
+            }
+            Action::Wait(ms) => {
+                return format!("\n<function=wait>\n<parameter=duration_ms>\n{ms}\n</parameter>\n</function>\n");
             }
             Action::CanvasDraw(d) => {
                 let mut parameters = String::new();
@@ -802,6 +827,7 @@ impl Action {
                     format!("set keys {}", keys.join("+"))
                 }
             }
+            Action::Wait(ms) => format!("wait {ms}ms"),
             Action::CanvasDraw(d) => {
                 let id = d.id.as_deref().map(|s| format!(" #{s}")).unwrap_or_default();
                 let loc = if let Some((x, y)) = d.coordinate {
@@ -994,6 +1020,24 @@ mod tests {
         assert_eq!(Action::parse(bad_empty), None);
         let bad_region = "<function=set_keys>\n<parameter=region>\n1\n</parameter>\n<parameter=keys>\n[\"d\"]\n</parameter>\n</function>";
         assert_eq!(Action::parse_with_region(bad_region), None);
+    }
+
+    #[test]
+    fn wait_parses_defaults_and_clamps_duration() {
+        let w = Action::Wait(1500);
+        assert_eq!(Action::parse(&w.call()), Some(Action::Wait(1500)));
+        assert_eq!(w.short(), "wait 1500ms");
+        assert_eq!(Action::parse("<function=wait>\n</function>"), Some(Action::Wait(1500)));
+        assert_eq!(
+            Action::parse("<function=wait>\n<parameter=duration_ms>\n50\n</parameter>\n</function>"),
+            Some(Action::Wait(300))
+        );
+        assert_eq!(
+            Action::parse("<function=wait>\n<parameter=duration_ms>\n99999\n</parameter>\n</function>"),
+            Some(Action::Wait(5000))
+        );
+        assert!(Action::parse_with_region_err("<function=wait>\n<parameter=duration_ms>\n0\n</parameter>\n</function>").is_err());
+        assert!(Action::parse_with_region_err("<function=wait>\n<parameter=region>\n1\n</parameter>\n</function>").is_err());
     }
 
     #[test]

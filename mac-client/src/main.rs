@@ -570,6 +570,7 @@ fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), l
                 format!("hold keys {} (non-blocking)", k.join("+"))
             }
         }
+        Action::Wait(ms) => format!("wait {ms}ms"),
         Action::CanvasDraw(d) => d.id.as_deref().map_or_else(
             || format!("canvas_draw {}", d.shape),
             |id| format!("canvas_draw {} #{id}", d.shape),
