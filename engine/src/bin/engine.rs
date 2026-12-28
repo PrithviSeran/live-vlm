@@ -46,7 +46,8 @@ fn main() -> Result<()> {
     let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
     let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt) = (None, None, None, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
-    let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut think, mut peek_words) = (None, None, None, None, None, None);
+    let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
+        (None, None, None, None, None, None, None);
     while let Some(a) = args.next() {
         if a == "--once" {
             once = true;
@@ -101,6 +102,7 @@ fn main() -> Result<()> {
             "--diff-threshold" => diff_threshold = Some(value()?.parse()?),
             "--compact-idle" => compact_idle = Some(value()?.parse()?),
             "--compact-hard" => compact_hard = Some(value()?.parse()?),
+            "--compact-upper" => compact_upper = Some(value()?.parse()?),
             "--think" => think = Some(parse_think(&value()?)?),
             "--peek-words" => peek_words = Some(value()?.parse()?),
             _ => bail!("unknown option {a}"),
@@ -121,6 +123,9 @@ fn main() -> Result<()> {
     }
     if let Some(v) = compact_hard {
         set.compact_hard_tokens = v;
+    }
+    if let Some(v) = compact_upper {
+        set.compact_upper_tokens = v;
     }
     if let Some(v) = think {
         set.think_mode = v;
@@ -330,6 +335,10 @@ impl<M: Mind> Mind for Shown<M> {
         self.inner.context_tokens()
     }
 
+    fn episode_tokens(&self) -> usize {
+        self.inner.episode_tokens()
+    }
+
     fn set_base(&mut self) -> Result<()> {
         self.inner.set_base()
     }
@@ -338,7 +347,20 @@ impl<M: Mind> Mind for Shown<M> {
         let before = self.inner.context_tokens();
         self.inner.restart()?;
         let after = self.inner.context_tokens();
-        print!("\n[context compacted: {before} -> {after} tokens]\n");
+        print!("\n[full context compacted: {before} -> {after} tokens]\n");
+        std::io::stdout().flush()?;
+        Ok(())
+    }
+
+    fn set_episode(&mut self) -> Result<()> {
+        self.inner.set_episode()
+    }
+
+    fn restart_episode(&mut self) -> Result<()> {
+        let before = self.inner.context_tokens();
+        self.inner.restart_episode()?;
+        let after = self.inner.context_tokens();
+        print!("\n[episode compacted: {before} -> {after} tokens]\n");
         std::io::stdout().flush()?;
         Ok(())
     }
@@ -793,6 +815,7 @@ fn serve<M: Mind>(
             "diff_threshold": set.diff_threshold,
             "compact_idle_tokens": set.compact_idle_tokens,
             "compact_hard_tokens": set.compact_hard_tokens,
+            "compact_upper_tokens": set.compact_upper_tokens,
             "quiet_when_idle": set.quiet_when_idle,
             "peek_words": set.peek_words,
             "silent_sentinel": set.silent_sentinel,
@@ -878,6 +901,9 @@ fn serve<M: Mind>(
                     "event": "compaction",
                     "t_s": after,
                     "count": stream.compactions,
+                    "episode_compactions": stream.episode_compactions,
+                    "full_compactions": stream.full_compactions,
+                    "episode_tokens": stream.mind.episode_tokens(),
                     "context_tokens_after": stream.mind.context_tokens(),
                 }));
             }
@@ -945,12 +971,14 @@ fn serve<M: Mind>(
             "dropped_frames": stream.dropped_frames,
             "actions": meter.acts,
             "compactions": stream.compactions,
+            "episode_compactions": stream.episode_compactions,
+            "full_compactions": stream.full_compactions,
             "final_context_tokens": stream.mind.context_tokens(),
         }));
     }
     println!(
-        "\nran {seconds:.0} s: {received} frames received, {} read, {} skipped because a newer one came first, {} actions, {} compactions (final context {} tokens)",
-        reads.len(), stream.dropped_frames, meter.acts, stream.compactions, stream.mind.context_tokens()
+        "\nran {seconds:.0} s: {received} frames received, {} read, {} skipped because a newer one came first, {} actions, {} compactions ({} episode, {} full; final context {} tokens)",
+        reads.len(), stream.dropped_frames, meter.acts, stream.compactions, stream.episode_compactions, stream.full_compactions, stream.mind.context_tokens()
     );
     print!("{}", meter.report(&stream.openings));
     if reads.is_empty() {

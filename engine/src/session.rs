@@ -91,6 +91,7 @@ struct CudaSession {
     pool: Option<crate::cuda::state::CudaSnapshotPool>,
     snaps: VecDeque<CudaSnap>,
     base: Option<CudaLiveMeta>,
+    episode: Option<CudaLiveMeta>,
     has_last: bool,
     mtp_window: Option<MtpWindow>,
     mtp_force_accept: Option<usize>,
@@ -106,6 +107,7 @@ impl CudaSession {
             pool,
             snaps: VecDeque::new(),
             base: None,
+            episode: None,
             has_last: false,
             mtp_window: None,
             mtp_force_accept: None,
@@ -124,6 +126,8 @@ pub struct Session {
     snapshots: VecDeque<(SnapshotId, Live)>,
     /// The state after the system prompt, kept for the whole session so a new task can start from it.
     base: Option<Live>,
+    /// The moving episodic ("Upper Sash") checkpoint; initialized to `base` and advanced after each episode.
+    episode: Option<Live>,
     #[cfg(feature = "cuda")]
     cuda: CudaSession,
     next_id: u64,
@@ -148,6 +152,7 @@ impl Session {
             live,
             snapshots: VecDeque::new(),
             base: None,
+            episode: None,
             #[cfg(feature = "cuda")]
             cuda: CudaSession::new(cuda_pool),
             next_id: 0,
@@ -528,7 +533,8 @@ impl Session {
         Ok(())
     }
 
-    /// Marks the current state (the system prompt) as the starting point for new tasks.
+    /// Marks the current state (the system prompt) as the starting point for new tasks, and initializes the moving
+    /// episodic checkpoint to the same boundary.
     pub fn set_base(&mut self) -> Result<()> {
         self.add(&[])?;
         #[cfg(feature = "cuda")]
@@ -536,15 +542,18 @@ impl Session {
             let meta = self.capture_cuda_meta();
             if let (Some(pool), Some(cs)) = (self.cuda.pool.as_mut(), self.live.state.cuda.as_ref()) {
                 pool.save_base(cs)?;
-                self.cuda.base = Some(meta);
+                pool.save_episode(cs)?;
+                self.cuda.base = Some(meta.clone());
+                self.cuda.episode = Some(meta);
                 return Ok(());
             }
         }
         self.base = Some(self.live.clone());
+        self.episode = self.base.clone();
         Ok(())
     }
 
-    /// Forgets everything after the starting point.
+    /// Forgets everything after the starting point (and resets the moving episodic checkpoint back to `base`).
     pub fn restart(&mut self) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let Some(pool) = self.cuda.pool.as_mut() {
@@ -555,11 +564,56 @@ impl Session {
             }
             if let Some(cs) = self.live.state.cuda.as_mut() {
                 pool.restore_base(cs)?;
+                pool.save_episode(cs)?;
             }
+            self.cuda.episode = Some(meta.clone());
             self.apply_cuda_meta(&meta);
             return Ok(());
         }
         self.live = self.base.clone().context("no starting point was set")?;
+        self.episode = self.base.clone();
+        self.snapshots.clear();
+        Ok(())
+    }
+
+    /// Advances the moving episodic ("Upper Sash") checkpoint to the current state and clears earlier rollback
+    /// snapshots so no rollback can truncate below the new episodic prefix.
+    pub fn set_episode(&mut self) -> Result<()> {
+        self.add(&[])?;
+        #[cfg(feature = "cuda")]
+        if self.cuda.pool.is_some() && self.live.state.cuda.is_some() {
+            let meta = self.capture_cuda_meta();
+            if let (Some(pool), Some(cs)) = (self.cuda.pool.as_mut(), self.live.state.cuda.as_ref()) {
+                for s in self.cuda.snaps.drain(..) {
+                    pool.release_slot(s.slot);
+                }
+                pool.save_episode(cs)?;
+                self.cuda.episode = Some(meta);
+                return Ok(());
+            }
+        }
+        self.snapshots.clear();
+        self.episode = Some(self.live.clone());
+        Ok(())
+    }
+
+    /// Forgets everything after the current episodic checkpoint (dropping Lower Sash visual frames while preserving
+    /// the system prompt and committed Upper Sash episodes bit-exactly).
+    pub fn restart_episode(&mut self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(pool) = self.cuda.pool.as_mut() {
+            let meta = self.cuda.episode.clone().or_else(|| self.cuda.base.clone()).context("no starting point was set")?;
+            self.cuda.mtp_window = None;
+            for s in self.cuda.snaps.drain(..) {
+                pool.release_slot(s.slot);
+            }
+            if let Some(cs) = self.live.state.cuda.as_mut() {
+                pool.restore_episode(cs)?;
+            }
+            self.apply_cuda_meta(&meta);
+            return Ok(());
+        }
+        self.live = self.episode.clone().or_else(|| self.base.clone()).context("no starting point was set")?;
         self.snapshots.clear();
         Ok(())
     }
@@ -567,6 +621,20 @@ impl Session {
     /// Tokens held, including one written but not read back yet.
     pub fn tokens(&self) -> usize {
         self.live.state.tokens + self.live.unread.is_some() as usize
+    }
+
+    /// Tokens held up through the current episodic checkpoint (`0` if unset).
+    pub fn episode_tokens(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if self.cuda.pool.is_some() {
+            return self
+                .cuda
+                .episode
+                .as_ref()
+                .or(self.cuda.base.as_ref())
+                .map_or(0, |m| m.tokens + m.unread.is_some() as usize);
+        }
+        self.episode.as_ref().or(self.base.as_ref()).map_or(0, |l| l.state.tokens + l.unread.is_some() as usize)
     }
 
     fn state_and_last_values(&self) -> Result<Vec<Tensor>> {

@@ -546,10 +546,29 @@ fn m3_mlx_mind_matches_candle_real_through_stream_and_given() {
         assert_eq!(c_mind.write().unwrap(), m_mind.write().unwrap());
     }
 
-    // 3. Restart compaction back to base, verify identical next 8 tokens.
+    // 3. Sawtooth episode checkpoint parity: advance episode, add Lower Sash tokens, rewind to episode, verify identical next 8 tokens.
+    c_mind.restart_episode().unwrap();
+    m_mind.restart_episode().unwrap();
+    c_mind.read(&[engine::stream::Part::Text(vec![11, 22, 33, 44])]).unwrap();
+    m_mind.read(&[engine::stream::Part::Text(vec![11, 22, 33, 44])]).unwrap();
+    c_mind.set_episode().unwrap();
+    m_mind.set_episode().unwrap();
+    assert_eq!(c_mind.episode_tokens(), m_mind.episode_tokens());
+    c_mind.read(&[engine::stream::Part::Text(vec![55, 66, 77, 88, 99])]).unwrap();
+    m_mind.read(&[engine::stream::Part::Text(vec![55, 66, 77, 88, 99])]).unwrap();
+    c_mind.restart_episode().unwrap();
+    m_mind.restart_episode().unwrap();
+    assert_eq!(c_mind.context_tokens(), m_mind.context_tokens());
+    assert_eq!(c_mind.context_tokens(), c_mind.episode_tokens());
+    for _ in 0..8 {
+        assert_eq!(c_mind.write().unwrap(), m_mind.write().unwrap());
+    }
+
+    // 3b. Restart compaction back to base, verify identical next 8 tokens and episode reset.
     c_mind.restart().unwrap();
     m_mind.restart().unwrap();
     assert_eq!(c_mind.context_tokens(), m_mind.context_tokens());
+    assert_eq!(c_mind.episode_tokens(), m_mind.episode_tokens());
     for _ in 0..8 {
         assert_eq!(c_mind.write().unwrap(), m_mind.write().unwrap());
     }
@@ -592,8 +611,11 @@ fn m3_mlx_mind_matches_candle_real_through_stream_and_given() {
         fn mark(&mut self) -> Self::Mark { self.inner.mark() }
         fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> { self.inner.back(to) }
         fn context_tokens(&self) -> usize { self.inner.context_tokens() }
+        fn episode_tokens(&self) -> usize { self.inner.episode_tokens() }
         fn set_base(&mut self) -> anyhow::Result<()> { self.inner.set_base() }
         fn restart(&mut self) -> anyhow::Result<()> { self.inner.restart() }
+        fn set_episode(&mut self) -> anyhow::Result<()> { self.inner.set_episode() }
+        fn restart_episode(&mut self) -> anyhow::Result<()> { self.inner.restart_episode() }
     }
 
     let mut stream = Stream::new(FoldMind { inner: m_mind, vocab }, tok.clone(), &sys, Settings::default(), None).unwrap();

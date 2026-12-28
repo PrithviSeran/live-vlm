@@ -2087,17 +2087,21 @@ fn canvas_large_call_output_events_and_deterministic_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Verifies `Settings::with_live()` defaults (generous 64K/96K compaction, 12-crop refresh cadence,
-/// concise `Adaptive { followup_max: 96 }` thinking) and that the repeat-loop guard catches both
-/// incrementing-ID `canvas_draw`/`remove #draw-N` cycles and jittered near-identical click loops.
+/// Verifies `Settings::with_live()` defaults (16K idle / 26K hard / 12K Upper Sash sawtooth compaction — safely
+/// bounded inside the 32,768-token static CUDA/MLX KV slabs, 12-crop refresh cadence, concise `Adaptive { followup_max: 96 }`
+/// thinking) and that the repeat-loop guard catches both incrementing-ID `canvas_draw`/`remove #draw-N` cycles and
+/// jittered near-identical click loops.
 #[test]
 fn live_defaults_and_normalized_repeat_loop_guard() {
     use engine::action::CanvasDraw;
     use engine::stream::ThinkMode;
 
     let live = Settings::default().with_live();
-    assert_eq!(live.compact_idle_tokens, 64_000);
-    assert_eq!(live.compact_hard_tokens, 96_000);
+    assert_eq!(live.compact_idle_tokens, 16_000);
+    assert_eq!(live.compact_hard_tokens, 26_000);
+    assert_eq!(live.compact_upper_tokens, 12_000);
+    assert!(live.compact_hard_tokens < 32_768, "hard limit must stay safely below 32K static KV slab cap");
+    assert!(live.compact_upper_tokens < live.compact_idle_tokens);
     assert_eq!(live.full_refresh_every, 12);
     assert_eq!(live.think_mode, ThinkMode::Adaptive { followup_max: 96 });
 
@@ -2155,4 +2159,155 @@ fn live_defaults_and_normalized_repeat_loop_guard() {
     r2.until(8.0);
     assert_eq!(r2.acts().len(), 2, "expected jittered click loop to stop after 2 repeats, got {:?}", r2.acts());
     assert!(r2.stream.mind.transcript().contains("already ran click"), "expected period-1 repeat nudge");
+}
+
+/// Verifies advancing sawtooth compaction: multiple idle compactions promote text-only episodes (including tool
+/// outputs and unclipped >240-char user facts) natively into the Upper Sash as alternating user/assistant turns,
+/// strip all older screenshots so only the fresh Region 0 remains in the Lower Sash, and never trigger a full
+/// `base_slot` reset while the Upper Sash stays below `compact_upper_tokens`.
+#[test]
+fn sawtooth_compaction_advances_upper_sash_and_drops_old_screenshots() {
+    let c = Clock::default();
+    let long_fact = format!("Remember invoice ID INV-2026-9941 for Acme Corp {} and confirm.", "details ".repeat(35));
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, &long_fact),
+        frame(2.0, &[(150, 150, 220)]),
+        typed(2.5, "Run the canvas check."),
+        frame(4.5, &[(300, 300, 180)]),
+        typed(5.0, "What was the invoice ID and tool output?"),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("What was the invoice ID and tool output?") {
+            // Both earlier episodes must live natively in the Upper Sash, with only 1 live screenshot (Region 0)!
+            assert!(body.contains("Episode 1:"), "missing Episode 1 in Upper Sash: {body}");
+            assert!(body.contains("Episode 2:"), "missing Episode 2 in Upper Sash: {body}");
+            assert!(body.contains("INV-2026-9941"), "missing unclipped invoice ID from Episode 1: {body}");
+            assert!(body.contains("and confirm."), "long user fact (>240 chars) was prematurely clipped: {body}");
+            assert!(body.contains("Saved Ep1 invoice."), "missing Episode 1 assistant reply: {body}");
+            assert!(body.contains("balance=$4,210.50"), "missing PerformedOutput tool output from Episode 2: {body}");
+            let (upper_sash, lower_sash) = body.split_once("Region 0 [0, 0, 1000, 1000]:").expect("missing fresh Region 0");
+            assert_eq!(upper_sash.matches("<|vision_start|>").count(), 0, "Upper Sash must contain zero screenshots: {upper_sash}");
+            assert!(lower_sash.matches("<|vision_start|>").count() <= 2, "unexpected stale frames in Lower Sash: {lower_sash}");
+            format!("{pre}Invoice INV-2026-9941 with balance $4,210.50.<|im_end|>")
+        } else if body.contains("balance=$4,210.50") {
+            format!("{pre}Canvas check returned $4,210.50.<|im_end|>")
+        } else if body.contains("Run the canvas check.") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(0)))
+        } else if body.contains("INV-2026-9941") {
+            format!("{pre}Saved Ep1 invoice.<|im_end|>")
+        } else {
+            format!("{pre}<|im_end|>")
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = SYSTEM.len() + 650;
+    set.compact_hard_tokens = 10_000;
+    set.compact_upper_tokens = SYSTEM.len() + 400;
+    let mut r = Run::set(mind, &c, events, None, set);
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, .. } => vec![(now + 0.05, Event::PerformedOutput { id: *id, at: now + 0.05, output: "balance=$4,210.50".into() })],
+        _ => vec![],
+    });
+    r.until(9.0);
+
+    assert!(r.stream.episode_compactions >= 2, "expected >=2 sawtooth episode compactions, got {}", r.stream.episode_compactions);
+    assert_eq!(r.stream.full_compactions, 0, "expected 0 full base resets while Upper Sash is under budget");
+    assert_eq!(r.stream.compactions, r.stream.episode_compactions + r.stream.full_compactions);
+    assert!(r.sent().0.contains("Invoice INV-2026-9941 with balance $4,210.50."), "got: {:?}", r.sent().0);
+    check_format(&r.stream.mind.transcript());
+}
+
+/// Verifies that when the text-only Upper Sash exceeds `compact_upper_tokens`, compaction cleanly rolls back to
+/// `base_slot`, emits a structured `Session handoff:` preserving goal + conversation + failed/refused approaches,
+/// and resumes sawtooth compaction afterward.
+#[test]
+fn sawtooth_upper_sash_overflow_rolls_up_to_base_and_preserves_failed_approaches() {
+    let c = Clock::default();
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Deploy the staging build and verify the dashboard metrics."),
+        frame(2.5, &[(100, 100, 200)]),
+        typed(3.0, "Check the error log from the second service and summarize."),
+        frame(5.0, &[(200, 200, 180)]),
+        typed(5.5, "Give me the final status update."),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Give me the final status update.") {
+            assert!(body.contains("Session handoff:"), "expected Upper Sash overflow rollup to base: {body}");
+            assert!(body.contains("Failed / refused approaches"), "missing failed approaches section in handoff: {body}");
+            assert!(body.contains("permission denied on /etc/hosts"), "missing refusal reason in handoff: {body}");
+            format!("{pre}All caught up.<|im_end|>")
+        } else if body.contains("permission denied on /etc/hosts") {
+            format!("{pre}Noted refusal on /etc/hosts.<|im_end|>")
+        } else if body.contains("Deploy the staging build") && !body.contains("Check the error log") {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((400, 400)).call_in(Some(0)))
+        } else if body.contains("Check the error log") {
+            format!("{pre}Checked the second service log: {}<|im_end|>", "ok ".repeat(40))
+        } else {
+            format!("{pre}<|im_end|>")
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    // Tight Upper Sash ceiling forces Episode 1 into Upper Sash, then Episode 2 overflows Upper Sash -> full rollup.
+    set.compact_idle_tokens = SYSTEM.len() + 500;
+    set.compact_hard_tokens = 10_000;
+    set.compact_upper_tokens = SYSTEM.len() + 60;
+    let mut r = Run::set(mind, &c, events, None, set);
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, .. } => vec![(now + 0.05, Event::Refused { id: *id, why: "permission denied on /etc/hosts".into() })],
+        _ => vec![],
+    });
+    r.until(9.0);
+
+    assert!(r.stream.episode_compactions >= 1, "expected initial episode compaction");
+    assert!(r.stream.full_compactions >= 1, "expected Upper Sash overflow full compaction");
+    assert!(r.sent().0.contains("All caught up."), "got: {:?}", r.sent().0);
+    check_format(&r.stream.mind.transcript());
+}
+
+/// Verifies that a multi-compaction sawtooth session recorded via `Recorder` replays line-for-line identically.
+#[test]
+fn sawtooth_compaction_replays_deterministically() {
+    use engine::recorder::{Recorder, replay};
+
+    let dir = std::env::temp_dir().join(format!("sawtooth-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = Clock::default();
+    let events = vec![
+        frame(0.0, &[]),
+        typed(0.5, "Track item ALPHA-1."),
+        frame(2.0, &[(120, 120, 210)]),
+        typed(2.5, "Track item BETA-2."),
+        frame(4.0, &[(220, 220, 190)]),
+        typed(4.5, "List both items."),
+    ];
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("List both items.") {
+            format!("{pre}ALPHA-1 and BETA-2.<|im_end|>")
+        } else if body.contains("BETA-2") {
+            format!("{pre}Got BETA-2.<|im_end|>")
+        } else {
+            format!("{pre}Got ALPHA-1.<|im_end|>")
+        }
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.compact_idle_tokens = SYSTEM.len() + 500;
+    set.compact_hard_tokens = 10_000;
+    set.compact_upper_tokens = SYSTEM.len() + 300;
+    let rec = Recorder::folder(&dir).expect("open recorder");
+    let mut r = Run::set(mind, &c, events, Some(rec), set.clone()).with_a_client();
+    r.until(8.0);
+    assert!(r.stream.episode_compactions >= 2, "expected >=2 episode compactions");
+    drop(r);
+
+    let lines = replay(&dir, TOK.clone(), &SYSTEM, set).expect("sawtooth compaction recording replays identically");
+    assert!(lines > 20);
+    let _ = std::fs::remove_dir_all(&dir);
 }

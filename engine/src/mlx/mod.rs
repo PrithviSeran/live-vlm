@@ -10,7 +10,7 @@ pub mod weights;
 use crate::behave::Given;
 use crate::config::Config;
 use crate::mlx::ffi::{Array, DType};
-use crate::mlx::model::{MlxBaseState, MlxModel, MlxSnapshotRing, MlxState};
+use crate::mlx::model::{MlxBaseState, MlxModel, MlxSnapshotRing, MlxState, MlxStateSnapshot};
 use crate::mlx::vision::{MlxEncoded, MlxVision};
 use crate::mlx::weights::MlxWeights;
 use crate::model::{Positions, text_positions};
@@ -74,6 +74,7 @@ pub struct MlxMind {
     random: u64,
     snapshots: MlxSnapshotRing<LiveMeta>,
     base: Option<(MlxBaseState, LiveMeta)>,
+    episode: Option<(MlxStateSnapshot, LiveMeta)>,
 }
 
 impl MlxMind {
@@ -107,6 +108,7 @@ impl MlxMind {
             random: seed,
             snapshots: MlxSnapshotRing::new(8),
             base: None,
+            episode: None,
         })
     }
 
@@ -269,10 +271,18 @@ impl Mind for MlxMind {
         self.state.tokens + self.unread.is_some() as usize
     }
 
+    fn episode_tokens(&self) -> usize {
+        self.episode.as_ref().map_or_else(
+            || self.base.as_ref().map_or(0, |(b, m)| b.snap.tokens + m.unread.is_some() as usize),
+            |(s, m)| s.tokens + m.unread.is_some() as usize,
+        )
+    }
+
     fn set_base(&mut self) -> Result<()> {
         self.flush_unread()?;
         let base_state = self.state.save_base()?;
         let meta = self.capture_meta()?;
+        self.episode = Some((base_state.snap.clone(), meta.clone()));
         self.base = Some((base_state, meta));
         Ok(())
     }
@@ -281,8 +291,29 @@ impl Mind for MlxMind {
         let (base_state, meta) = self.base.clone().context("no starting point was set")?;
         self.state.restore_base(&base_state)?;
         self.apply_meta(&meta)?;
+        self.episode = Some((base_state.snap, meta));
         self.snapshots.clear();
         Ok(())
+    }
+
+    fn set_episode(&mut self) -> Result<()> {
+        self.flush_unread()?;
+        self.snapshots.clear();
+        let snap = self.state.snapshot()?;
+        let meta = self.capture_meta()?;
+        self.episode = Some((snap, meta));
+        Ok(())
+    }
+
+    fn restart_episode(&mut self) -> Result<()> {
+        if let Some((snap, meta)) = self.episode.clone() {
+            self.state.restore(&snap)?;
+            self.apply_meta(&meta)?;
+            self.snapshots.clear();
+            Ok(())
+        } else {
+            self.restart()
+        }
     }
 }
 

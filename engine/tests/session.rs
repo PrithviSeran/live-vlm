@@ -181,3 +181,64 @@ fn restart_is_bit_exact_across_rows_reallocation_and_repeated_cycles() {
     assert_eq!(ga, gb);
     identical(&a, &b);
 }
+
+/// Verifies moving episodic checkpoints (`set_episode` / `restart_episode` / `episode_tokens`) match an untouched
+/// reference session bit-for-bit across Lower Sash growth past `Rows` reallocation, interleaved images, rollbacks,
+/// multi-episode promotion, and final full `restart()` back to `base`.
+#[test]
+fn episode_checkpoint_advances_bit_exactly_across_reallocation_and_full_restart() {
+    let s = setup();
+    let (mut a, mut ref_ep, mut ref_base) = (s.session(), s.session(), s.session());
+
+    // System prompt base (50 tokens).
+    a.add_text(&s.ids[..50]).unwrap();
+    a.set_base().unwrap();
+    ref_ep.add_text(&s.ids[..50]).unwrap();
+    ref_base.add_text(&s.ids[..50]).unwrap();
+    assert_eq!(a.episode_tokens(), 50);
+
+    // Episode 1: flood Lower Sash with images + text past 256-row reallocation, rewind to episode (= base), promote Ep 1.
+    a.add(&[Piece::Image(&s.picture(6, 6, 1.0)), Piece::Text(&s.ids[50..300])]).unwrap();
+    assert!(a.tokens() > 300);
+    a.restart_episode().unwrap();
+    assert_eq!(a.tokens(), 50);
+    identical(&a, &ref_ep);
+
+    a.add_text(&s.ids[50..90]).unwrap();
+    a.set_episode().unwrap();
+    ref_ep.add_text(&s.ids[50..90]).unwrap();
+    assert_eq!(a.episode_tokens(), 90);
+    identical(&a, &ref_ep);
+
+    // Episode 2: flood Lower Sash again with images + snapshots + rollback, rewind to Ep 1, verify bit-exact match,
+    // then promote Ep 2.
+    a.add(&[Piece::Image(&s.picture(7, 7, 2.0)), Piece::Text(&s.ids[90..300])]).unwrap();
+    let snap = a.snapshot();
+    a.add_text(&s.ids[..120]).unwrap();
+    let _ = a.write(Pick::Best).unwrap();
+    a.rollback(snap).unwrap();
+    a.add(&[Piece::Image(&s.picture(5, 5, 3.0)), Piece::Text(&s.ids[..80])]).unwrap();
+
+    a.restart_episode().unwrap();
+    assert_eq!(a.tokens(), 90);
+    assert!(a.rollback(snap).is_err(), "stale snapshot must be cleared by restart_episode()");
+    identical(&a, &ref_ep);
+
+    a.add_text(&s.ids[90..135]).unwrap();
+    a.set_episode().unwrap();
+    ref_ep.add_text(&s.ids[90..135]).unwrap();
+    assert_eq!(a.episode_tokens(), 135);
+
+    // Generation right after advancing Episode 2 must match untouched `ref_ep` token-for-token.
+    let (ga, gb): (Vec<_>, Vec<_>) = (0..10).map(|_| (a.write(Pick::Best).unwrap(), ref_ep.write(Pick::Best).unwrap())).unzip();
+    assert_eq!(ga, gb);
+    identical(&a, &ref_ep);
+
+    // Full restart() back to base must reset both live state and episode checkpoint back to 50 tokens.
+    a.restart().unwrap();
+    assert_eq!(a.tokens(), 50);
+    assert_eq!(a.episode_tokens(), 50);
+    identical(&a, &ref_base);
+    a.restart_episode().unwrap();
+    identical(&a, &ref_base);
+}

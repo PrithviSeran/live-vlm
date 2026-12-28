@@ -121,6 +121,7 @@ struct Playback {
     chances: VecDeque<f32>,
     tokens: usize,
     base: usize,
+    episode: usize,
 }
 
 impl Mind for Playback {
@@ -159,12 +160,25 @@ impl Mind for Playback {
     fn context_tokens(&self) -> usize {
         self.tokens
     }
+    fn episode_tokens(&self) -> usize {
+        self.episode
+    }
     fn set_base(&mut self) -> Result<()> {
         self.base = self.tokens;
+        self.episode = self.tokens;
         Ok(())
     }
     fn restart(&mut self) -> Result<()> {
         self.tokens = self.base;
+        self.episode = self.base;
+        Ok(())
+    }
+    fn set_episode(&mut self) -> Result<()> {
+        self.episode = self.tokens;
+        Ok(())
+    }
+    fn restart_episode(&mut self) -> Result<()> {
+        self.tokens = self.episode;
         Ok(())
     }
 }
@@ -178,7 +192,7 @@ pub fn replay(folder: &Path, tok: Arc<Tokenizer>, system: &[u32], set: Settings)
     let wrote = values.iter().filter_map(|v| Some(v.get("wrote")?.as_u64()? as u32)).collect();
     let chances = values.iter().filter_map(|v| Some(v.get("chance")?.as_f64()? as f32)).collect();
     let (recorder, log) = Recorder::memory();
-    let mut s = Stream::new(Playback { wrote, chances, tokens: 0, base: 0 }, tok, system, set, Some(recorder))?;
+    let mut s = Stream::new(Playback { wrote, chances, tokens: 0, base: 0, episode: 0 }, tok, system, set, Some(recorder))?;
     for v in &values {
         if let Some(now) = v.get("step").and_then(Value::as_f64) {
             s.step(now)?;
