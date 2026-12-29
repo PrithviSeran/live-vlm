@@ -252,13 +252,9 @@ extern_typed! {
         eps: f32, stream: *mut c_void,
     ) -> c_int;
 
-    fn qwen4_verify_silu_mul_v(qwen4_verify_silu_mul_v_f32, qwen4_verify_silu_mul_v_bf16)(
-        gate_up: *const c_void, out: *mut c_void, inner: c_int, v_tokens: c_int, stream: *mut c_void,
-    ) -> c_int;
-
     fn qwen4_verify_moe_v(qwen4_verify_moe_v_f32, qwen4_verify_moe_v_bf16)(
         x: *const c_void, router_sg: *const c_void, gate_up: *const c_void, down: *const c_void,
-        shared_out: *const c_void,
+        shared_gate_up: *const c_void, shared_down: *const c_void,
         top_idx: *mut u32, top_w: *mut f32, shared_w: *mut f32,
         unique_e: *mut u32, unique_mask: *mut u32, unique_slot: *mut u8, num_unique: *mut c_int,
         inter: *mut c_void, part_out: *mut c_void, out: *mut c_void,

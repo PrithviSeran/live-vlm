@@ -320,15 +320,13 @@ impl CudaMtpPlan {
         let p_moe_top_idx = arena.alloc_u32(&dev, v_tokens * max_top_k)?;
         let p_moe_top_w = arena.alloc_f32(&dev, v_tokens * max_top_k)?;
         let p_moe_shared_w = arena.alloc_f32(&dev, v_tokens)?;
-        let p_moe_unique_e = arena.alloc_u32(&dev, v_tokens * max_top_k)?;
-        let p_moe_unique_mask = arena.alloc_u32(&dev, v_tokens * max_top_k)?;
-        let p_moe_unique_slot = arena.alloc_u8(&dev, v_tokens * max_top_k * MTP_MAX_V)?;
+        let max_moe_unique = v_tokens * max_top_k + 1;
+        let p_moe_unique_e = arena.alloc_u32(&dev, max_moe_unique)?;
+        let p_moe_unique_mask = arena.alloc_u32(&dev, max_moe_unique)?;
+        let p_moe_unique_slot = arena.alloc_u8(&dev, max_moe_unique * MTP_MAX_V)?;
         let p_moe_num_unique = arena.alloc_i32(&dev, 4)?;
         let p_moe_inter = arena.alloc_u8(&dev, v_tokens * (max_top_k + 1) * max_moe_inner * dtype_bytes)?;
-        let p_moe_part = arena.alloc_u8(&dev, v_tokens * max_top_k * hidden * dtype_bytes)?;
-        let p_moe_shared_gu = arena.alloc_u8(&dev, v_tokens * 2 * max_moe_inner * dtype_bytes)?;
-        let p_moe_shared_inter = arena.alloc_u8(&dev, v_tokens * max_moe_inner * dtype_bytes)?;
-        let p_moe_shared_out = arena.alloc_u8(&dev, v_tokens * hidden * dtype_bytes)?;
+        let p_moe_part = arena.alloc_u8(&dev, v_tokens * (max_top_k + 1) * hidden * dtype_bytes)?;
 
         let p_logits = arena.alloc_u8(&dev, v_tokens * vocab * dtype_bytes)?;
         let am_blocks = (v_tokens * 64).max(1024);
@@ -528,8 +526,6 @@ impl CudaMtpPlan {
             if !w_moe {
                 w_moe = true;
                 gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
-                gemm(1, p_layer_in, l.moe.shared_gu, p_moe_shared_gu, v_tokens, 2 * l.moe.inner, hidden)?;
-                gemm(1, p_moe_shared_inter, l.moe.shared_down, p_moe_shared_out, v_tokens, hidden, l.moe.inner)?;
             }
         }
         gemm(1, p_sm_normed, pinned.last_mix.db, p_sm_db, v_tokens, pinned.last_mix.lowrank, wide)?;
@@ -693,17 +689,11 @@ impl CudaMtpPlan {
 
                 run_sm(&l.moe_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens)?;
                 gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
-                gemm(1, p_layer_in, l.moe.shared_gu, p_moe_shared_gu, v_tokens, 2 * l.moe.inner, hidden)?;
-                let rc_silu = unsafe {
-                    super::qwen4_verify_silu_mul_v(dtype, p_moe_shared_gu as *const c_void, p_moe_shared_inter as *mut c_void, l.moe.inner as c_int, v_tokens as c_int, raw_stream)
-                };
-                check_cuda(rc_silu, "verify_silu_mul_v")?;
-                gemm(1, p_moe_shared_inter, l.moe.shared_down, p_moe_shared_out, v_tokens, hidden, l.moe.inner)?;
                 let rc_moe = unsafe {
                     super::qwen4_verify_moe_v(
                         dtype, p_layer_in as *const c_void, p_moe_router as *const c_void,
                         l.moe.gate_up as *const c_void, l.moe.down as *const c_void,
-                        p_moe_shared_out as *const c_void,
+                        l.moe.shared_gu as *const c_void, l.moe.shared_down as *const c_void,
                         p_moe_top_idx as *mut u32, p_moe_top_w as *mut f32, p_moe_shared_w as *mut f32,
                         p_moe_unique_e as *mut u32, p_moe_unique_mask as *mut u32,
                         p_moe_unique_slot as *mut u8, p_moe_num_unique as *mut c_int,

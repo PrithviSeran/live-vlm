@@ -785,133 +785,157 @@ __global__ void verify_attn_combine_gate_v_kernel(
     out[(static_cast<size_t>(t) * heads + h) * dim + d] = qwen4::from_f32<T>(attn_val * gate);
 }
 
-// ---------------------------------------------------------------- 5. Verify (T = V) Deduplicated MoE
+// ---------------------------------------------------------------- 5. Verify (T = V) Deduplicated MoE (routed + shared fused)
 
 template <typename T>
-__global__ void verify_silu_mul_v_kernel(const T* __restrict__ gate_up, T* __restrict__ out, int inner, int v_tokens) {
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
-    if (t >= v_tokens || n >= inner) return;
-    const T* row = gate_up + static_cast<size_t>(t) * 2 * inner;
-    out[static_cast<size_t>(t) * inner + n] = qwen4::from_f32<T>(qwen4::silu_f32(qwen4::to_f32(row[n])) * qwen4::to_f32(row[inner + n]));
-}
-
-template <typename T>
-__global__ void verify_moe_route_group_v_kernel(
+__global__ void verify_moe_route_v_kernel(
     const T* __restrict__ router_sg,
     uint32_t* __restrict__ top_idx,
     float* __restrict__ top_w,
     float* __restrict__ shared_w,
-    uint32_t* __restrict__ unique_e,
-    uint32_t* __restrict__ unique_mask,
-    uint8_t* __restrict__ unique_slot,
-    int32_t* __restrict__ num_unique,
     int num_experts,
     int top_k,
     int v_tokens
 ) {
+    const int t = blockIdx.x;
+    if (t >= v_tokens) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int stride = num_experts + 1;
+    const T* row = router_sg + static_cast<size_t>(t) * stride;
 
     __shared__ float smem_v[8];
     __shared__ int smem_i[8];
     __shared__ uint32_t picked_idx[32];
     __shared__ float picked_prob[32];
 
-    for (int t = 0; t < v_tokens; ++t) {
-        const T* row = router_sg + static_cast<size_t>(t) * stride;
+    float local_max = -INFINITY;
+    for (int e = tid; e < num_experts; e += blockDim.x) {
+        local_max = fmaxf(local_max, qwen4::to_f32(row[e]));
+    }
+    const float row_max = qwen4::block_reduce_max(local_max);
 
-        float local_max = -INFINITY;
+    float local_sum = 0.0f;
+    if (isfinite(row_max)) {
         for (int e = tid; e < num_experts; e += blockDim.x) {
-            local_max = fmaxf(local_max, qwen4::to_f32(row[e]));
+            local_sum += expf(qwen4::to_f32(row[e]) - row_max);
         }
-        const float row_max = qwen4::block_reduce_max(local_max);
+    }
+    const float bsum = qwen4::block_reduce_sum(local_sum);
+    const float inv_sum = (isfinite(row_max) && bsum > 0.0f) ? (1.0f / bsum) : 0.0f;
 
-        float local_sum = 0.0f;
-        for (int e = tid; e < num_experts; e += blockDim.x) {
-            local_sum += isfinite(row_max) ? expf(qwen4::to_f32(row[e]) - row_max) : 0.0f;
-        }
-        const float bsum = qwen4::block_reduce_sum(local_sum);
-        const float inv_sum = (bsum > 0.0f) ? (1.0f / bsum) : 0.0f;
+    const bool single_cached = (num_experts <= 256);
+    float cached_p = -INFINITY;
+    bool taken = false;
+    if (single_cached && tid < num_experts) {
+        cached_p = isfinite(row_max) ? (expf(qwen4::to_f32(row[tid]) - row_max) * inv_sum) : 0.0f;
+    }
 
-        float cached_p = 0.0f;
-        if (num_experts <= 256 && tid < num_experts) {
-            cached_p = isfinite(row_max) ? (expf(qwen4::to_f32(row[tid]) - row_max) * inv_sum) : 0.0f;
-        }
-
-        for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -INFINITY;
+        int best_i = INT_MAX;
+        if (single_cached) {
+            if (tid < num_experts && !taken) {
+                best_v = cached_p;
+                best_i = tid;
+            }
+        } else {
             auto is_taken = [&](int e) {
                 for (int p = 0; p < k; ++p) {
                     if (picked_idx[p] == static_cast<uint32_t>(e)) return true;
                 }
                 return false;
             };
-            float best_v = -INFINITY;
-            int best_i = INT_MAX;
-            if (num_experts <= 256) {
-                if (tid < num_experts && !is_taken(tid)) {
-                    best_v = cached_p;
-                    best_i = tid;
-                }
-            } else {
-                for (int e = tid; e < num_experts; e += blockDim.x) {
-                    if (!is_taken(e)) {
-                        const float prob = isfinite(row_max) ? (expf(qwen4::to_f32(row[e]) - row_max) * inv_sum) : 0.0f;
-                        if (mtp_better_score(prob, e, best_v, best_i)) { best_v = prob; best_i = e; }
-                    }
+            for (int e = tid; e < num_experts; e += blockDim.x) {
+                if (!is_taken(e)) {
+                    const float prob = isfinite(row_max) ? (expf(qwen4::to_f32(row[e]) - row_max) * inv_sum) : 0.0f;
+                    if (mtp_better_score(prob, e, best_v, best_i)) { best_v = prob; best_i = e; }
                 }
             }
-            mtp_warp_reduce_argmax(best_v, best_i);
-            if (lane == 0) { smem_v[warp] = best_v; smem_i[warp] = best_i; }
-            __syncthreads();
-            if (warp == 0) {
-                float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
-                int wi = (lane < 8) ? smem_i[lane] : INT_MAX;
-                mtp_warp_reduce_argmax(wv, wi);
-                if (lane == 0) {
-                    if (wi < 0 || wi >= num_experts) { wi = 0; wv = 0.0f; }
-                    picked_idx[k] = static_cast<uint32_t>(wi);
-                    picked_prob[k] = isnan(wv) ? 0.0f : wv;
-                }
-            }
-            __syncthreads();
         }
-
-        if (tid == 0) {
-            float wsum = 0.0f;
-            for (int k = 0; k < top_k; ++k) wsum += picked_prob[k];
-            const float inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
-            const size_t base = static_cast<size_t>(t) * top_k;
-            for (int k = 0; k < top_k; ++k) {
-                top_idx[base + k] = picked_idx[k];
-                top_w[base + k] = picked_prob[k] * inv;
+        mtp_warp_reduce_argmax(best_v, best_i);
+        if (lane == 0) { smem_v[warp] = best_v; smem_i[warp] = best_i; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
+            int wi = (lane < 8) ? smem_i[lane] : INT_MAX;
+            mtp_warp_reduce_argmax(wv, wi);
+            if (lane == 0) {
+                if (wi < 0 || wi >= num_experts) { wi = 0; wv = 0.0f; }
+                picked_idx[k] = static_cast<uint32_t>(wi);
+                picked_prob[k] = isnan(wv) ? 0.0f : wv;
             }
-            shared_w[t] = qwen4::sigmoid_f32(qwen4::to_f32(row[num_experts]));
         }
         __syncthreads();
+        if (single_cached && tid == static_cast<int>(picked_idx[k])) {
+            taken = true;
+            cached_p = -INFINITY;
+        }
     }
 
     if (tid == 0) {
-        int u_cnt = 0;
-        for (int t = 0; t < v_tokens; ++t) {
-            for (int k = 0; k < top_k; ++k) {
-                const uint32_t e = top_idx[static_cast<size_t>(t) * top_k + k];
-                int found = -1;
-                for (int u = 0; u < u_cnt; ++u) {
-                    if (unique_e[u] == e) { found = u; break; }
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) wsum += picked_prob[k];
+        const float inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        const size_t base = static_cast<size_t>(t) * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            top_idx[base + k] = picked_idx[k];
+            top_w[base + k] = picked_prob[k] * inv;
+        }
+        shared_w[t] = qwen4::sigmoid_f32(qwen4::to_f32(row[num_experts]));
+    }
+}
+
+__global__ void verify_moe_group_v_kernel(
+    const uint32_t* __restrict__ top_idx,
+    uint32_t* __restrict__ unique_e,
+    uint32_t* __restrict__ unique_mask,
+    uint8_t* __restrict__ unique_slot,
+    int32_t* __restrict__ num_unique,
+    int top_k,
+    int v_tokens
+) {
+    const int lane = threadIdx.x;
+    __shared__ uint32_t s_ue[MTP_MAX_V * 32];
+    int u_cnt = 0;
+
+    for (int t = 0; t < v_tokens; ++t) {
+        for (int k = 0; k < top_k; ++k) {
+            const uint32_t e = top_idx[static_cast<size_t>(t) * top_k + k];
+            int found = -1;
+            for (int base = 0; base < u_cnt; base += 32) {
+                const int u_idx = base + lane;
+                const unsigned match = __ballot_sync(0xffffffffu, u_idx < u_cnt && s_ue[u_idx] == e);
+                if (match != 0u) {
+                    found = base + (__ffs(match) - 1);
+                    break;
                 }
-                if (found < 0) {
-                    found = u_cnt++;
+            }
+            if (found < 0) {
+                found = u_cnt++;
+                if (lane == 0) {
+                    s_ue[found] = e;
                     unique_e[found] = e;
                     unique_mask[found] = 0u;
                 }
+                __syncwarp();
+            }
+            if (lane == 0) {
                 unique_mask[found] |= (1u << t);
                 unique_slot[found * MTP_MAX_V + t] = static_cast<uint8_t>(k);
             }
         }
-        *num_unique = u_cnt;
+    }
+
+    // Append shared expert as sentinel `UINT32_MAX` at slot `top_k` for all `v_tokens`.
+    if (lane == 0) {
+        unique_e[u_cnt] = UINT32_MAX;
+        unique_mask[u_cnt] = (1u << v_tokens) - 1u;
+        for (int t = 0; t < v_tokens; ++t) {
+            unique_slot[u_cnt * MTP_MAX_V + t] = static_cast<uint8_t>(top_k);
+        }
+        *num_unique = u_cnt + 1;
     }
 }
 
@@ -919,6 +943,7 @@ template <typename T>
 __global__ void verify_moe_gate_up_silu_v_kernel(
     const T* __restrict__ x,
     const T* __restrict__ gate_up,
+    const T* __restrict__ shared_gate_up,
     const uint32_t* __restrict__ unique_e,
     const uint32_t* __restrict__ unique_mask,
     const uint8_t* __restrict__ unique_slot,
@@ -926,187 +951,649 @@ __global__ void verify_moe_gate_up_silu_v_kernel(
     T* __restrict__ inter,
     int hidden,
     int inner,
-    int top_k
+    int top_k,
+    int v_tokens
 ) {
-    const int u = blockIdx.y;
-    if (u >= *num_unique) return;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    T* sx = reinterpret_cast<T*>(smem_raw);
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + warp;
-    if (row >= inner) return;
-
-    const uint32_t e = unique_e[u];
-    const uint32_t mask = unique_mask[u];
-    const int cnt = __popc(mask);
-
-    const size_t e_base = static_cast<size_t>(e) * 2 * inner * hidden;
-    const T* w_g = gate_up + e_base + static_cast<size_t>(row) * hidden;
-    const T* w_u = gate_up + e_base + static_cast<size_t>(inner + row) * hidden;
-    const bool use_vec8 = (sizeof(T) == 2) && ((hidden & 7) == 0)
-        && qwen4::is_aligned16(w_g) && qwen4::is_aligned16(w_u) && qwen4::is_aligned16(x);
-
-    if (cnt == 1) {
-        const int t0 = __ffs(mask) - 1;
-        const int s0 = static_cast<int>(unique_slot[u * MTP_MAX_V + t0]);
-        const T* x0 = x + static_cast<size_t>(t0) * hidden;
-        float ag = 0.0f, au = 0.0f;
-        bool vec = false;
-        if constexpr (sizeof(T) == 2) {
-            if (use_vec8) {
-                const int n8 = hidden >> 3;
-                const uint4* wg8 = reinterpret_cast<const uint4*>(w_g);
-                const uint4* wu8 = reinterpret_cast<const uint4*>(w_u);
-                const uint4* x8 = reinterpret_cast<const uint4*>(x0);
-                for (int j = lane; j < n8; j += 32) {
-                    const uint4 gv = wg8[j], uv = wu8[j], xv = x8[j];
-                    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
-                    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
-                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 xf = __bfloat1622float2(x2[c]);
-                        const float2 gf = __bfloat1622float2(g2[c]);
-                        const float2 uf = __bfloat1622float2(u2[c]);
-                        ag = fmaf(xf.x, gf.x, ag); ag = fmaf(xf.y, gf.y, ag);
-                        au = fmaf(xf.x, uf.x, au); au = fmaf(xf.y, uf.y, au);
-                    }
-                }
-                vec = true;
-            }
-        }
-        if (!vec) {
-            for (int j = lane; j < hidden; j += 32) {
-                const float xv = qwen4::to_f32(x0[j]);
-                ag = fmaf(xv, qwen4::to_f32(w_g[j]), ag);
-                au = fmaf(xv, qwen4::to_f32(w_u[j]), au);
-            }
-        }
-        ag = qwen4::warp_reduce_sum(ag);
-        au = qwen4::warp_reduce_sum(au);
-        if (lane == 0) inter[(static_cast<size_t>(t0) * top_k + s0) * inner + row] = qwen4::from_f32<T>(qwen4::silu_f32(ag) * au);
-        return;
-    }
-
-    if (cnt == 2) {
-        const int t0 = __ffs(mask) - 1;
-        const int t1 = __ffs(mask & ~(1u << t0)) - 1;
-        const int s0 = static_cast<int>(unique_slot[u * MTP_MAX_V + t0]);
-        const int s1 = static_cast<int>(unique_slot[u * MTP_MAX_V + t1]);
-        const T* x0 = x + static_cast<size_t>(t0) * hidden;
-        const T* x1 = x + static_cast<size_t>(t1) * hidden;
-        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-        bool vec = false;
-        if constexpr (sizeof(T) == 2) {
-            if (use_vec8) {
-                const int n8 = hidden >> 3;
-                const uint4* wg8 = reinterpret_cast<const uint4*>(w_g);
-                const uint4* wu8 = reinterpret_cast<const uint4*>(w_u);
-                const uint4* x0_8 = reinterpret_cast<const uint4*>(x0);
-                const uint4* x1_8 = reinterpret_cast<const uint4*>(x1);
-                for (int j = lane; j < n8; j += 32) {
-                    const uint4 gv = wg8[j], uv = wu8[j], xv0 = x0_8[j], xv1 = x1_8[j];
-                    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
-                    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
-                    const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-                    const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 gf = __bfloat1622float2(g2[c]);
-                        const float2 uf = __bfloat1622float2(u2[c]);
-                        const float2 xf0 = __bfloat1622float2(x2_0[c]);
-                        const float2 xf1 = __bfloat1622float2(x2_1[c]);
-                        ag0 = fmaf(xf0.x, gf.x, ag0); ag0 = fmaf(xf0.y, gf.y, ag0);
-                        au0 = fmaf(xf0.x, uf.x, au0); au0 = fmaf(xf0.y, uf.y, au0);
-                        ag1 = fmaf(xf1.x, gf.x, ag1); ag1 = fmaf(xf1.y, gf.y, ag1);
-                        au1 = fmaf(xf1.x, uf.x, au1); au1 = fmaf(xf1.y, uf.y, au1);
-                    }
-                }
-                vec = true;
-            }
-        }
-        if (!vec) {
-            for (int j = lane; j < hidden; j += 32) {
-                const float gv = qwen4::to_f32(w_g[j]), uv = qwen4::to_f32(w_u[j]);
-                const float v0 = qwen4::to_f32(x0[j]), v1 = qwen4::to_f32(x1[j]);
-                ag0 = fmaf(v0, gv, ag0); au0 = fmaf(v0, uv, au0);
-                ag1 = fmaf(v1, gv, ag1); au1 = fmaf(v1, uv, au1);
-            }
-        }
-        ag0 = qwen4::warp_reduce_sum(ag0); au0 = qwen4::warp_reduce_sum(au0);
-        ag1 = qwen4::warp_reduce_sum(ag1); au1 = qwen4::warp_reduce_sum(au1);
-        if (lane == 0) {
-            inter[(static_cast<size_t>(t0) * top_k + s0) * inner + row] = qwen4::from_f32<T>(qwen4::silu_f32(ag0) * au0);
-            inter[(static_cast<size_t>(t1) * top_k + s1) * inner + row] = qwen4::from_f32<T>(qwen4::silu_f32(ag1) * au1);
-        }
-        return;
-    }
-
-    float acc_g[MTP_MAX_V], acc_u[MTP_MAX_V];
-    #pragma unroll
-    for (int t = 0; t < MTP_MAX_V; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
-
-    bool vec = false;
+    const int tid = threadIdx.x;
+    const int total_x = v_tokens * hidden;
     if constexpr (sizeof(T) == 2) {
-        if (use_vec8) {
-            const int n8 = hidden >> 3;
-            const uint4* wg8 = reinterpret_cast<const uint4*>(w_g);
-            const uint4* wu8 = reinterpret_cast<const uint4*>(w_u);
-            for (int j = lane; j < n8; j += 32) {
-                const uint4 gv = wg8[j], uv = wu8[j];
-                const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
-                const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
-                float2 gf[4], uf[4];
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) { gf[c] = __bfloat1622float2(g2[c]); uf[c] = __bfloat1622float2(u2[c]); }
-                #pragma unroll
-                for (int t = 0; t < MTP_MAX_V; ++t) {
-                    if (mask & (1u << t)) {
-                        const uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * hidden)[j];
+        if ((total_x & 7) == 0 && qwen4::is_aligned16(x) && qwen4::is_aligned16(sx)) {
+            const int n8 = total_x >> 3;
+            const uint4* x8 = reinterpret_cast<const uint4*>(x);
+            uint4* sx8 = reinterpret_cast<uint4*>(sx);
+            for (int j = tid; j < n8; j += blockDim.x) {
+                sx8[j] = x8[j];
+            }
+        } else {
+            for (int j = tid; j < total_x; j += blockDim.x) {
+                sx[j] = x[j];
+            }
+        }
+    } else {
+        for (int j = tid; j < total_x; j += blockDim.x) {
+            sx[j] = x[j];
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nu = *num_unique;
+    const int row_tiles = (inner + 7) / 8;
+    const int total_work = nu * row_tiles;
+    const int active_slots = top_k + 1;
+    const size_t H = static_cast<size_t>(hidden);
+    const size_t I = static_cast<size_t>(inner);
+
+    for (int work = blockIdx.x; work < total_work; work += gridDim.x) {
+        const int u = work / row_tiles;
+        const int rtile = work - u * row_tiles;
+        const int row0 = rtile * 8 + warp * 2;
+        const int row1 = row0 + 1;
+        if (row0 >= inner) continue;
+        const bool has_r1 = (row1 < inner);
+
+        const uint32_t e = unique_e[u];
+        const uint32_t mask = unique_mask[u];
+        const T* w_base = (e == UINT32_MAX)
+            ? shared_gate_up
+            : (gate_up + static_cast<size_t>(e) * (2 * I) * H);
+        const T* w_g0 = w_base + static_cast<size_t>(row0) * H;
+        const T* w_u0 = w_base + static_cast<size_t>(inner + row0) * H;
+        const T* w_g1 = has_r1 ? (w_base + static_cast<size_t>(row1) * H) : nullptr;
+        const T* w_u1 = has_r1 ? (w_base + static_cast<size_t>(inner + row1) * H) : nullptr;
+
+        const bool use_vec8 = (sizeof(T) == 2) && ((hidden & 7) == 0)
+            && qwen4::is_aligned16(sx) && qwen4::is_aligned16(w_g0) && qwen4::is_aligned16(w_u0);
+
+        int toks[MTP_MAX_V];
+        int slots[MTP_MAX_V];
+        int cnt = 0;
+        uint32_t m = mask;
+        while (m) {
+            const int t = __ffs(m) - 1;
+            toks[cnt] = t;
+            slots[cnt] = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
+            ++cnt;
+            m &= (m - 1u);
+        }
+
+        if (cnt == 1) {
+            const int t0 = toks[0];
+            const int s0 = slots[0];
+            const T* x0 = sx + static_cast<size_t>(t0) * H;
+            float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+            bool vec = false;
+            if constexpr (sizeof(T) == 2) {
+                if (use_vec8) {
+                    const int n8 = hidden >> 3;
+                    const uint4* x8 = reinterpret_cast<const uint4*>(x0);
+                    const uint4* wg0_8 = reinterpret_cast<const uint4*>(w_g0);
+                    const uint4* wu0_8 = reinterpret_cast<const uint4*>(w_u0);
+                    if (has_r1) {
+                        const uint4* wg1_8 = reinterpret_cast<const uint4*>(w_g1);
+                        const uint4* wu1_8 = reinterpret_cast<const uint4*>(w_u1);
+                        #pragma unroll 4
+                        for (int j = lane; j < n8; j += 32) {
+                            const uint4 xv = x8[j];
+                            const uint4 g0v = __ldg(wg0_8 + j), u0v = __ldg(wu0_8 + j);
+                            const uint4 g1v = __ldg(wg1_8 + j), u1v = __ldg(wu1_8 + j);
+                            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                            const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0v);
+                            const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0v);
+                            const __nv_bfloat162* g1_2 = reinterpret_cast<const __nv_bfloat162*>(&g1v);
+                            const __nv_bfloat162* u1_2 = reinterpret_cast<const __nv_bfloat162*>(&u1v);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 xf = __bfloat1622float2(x2[c]);
+                                const float2 g0f = __bfloat1622float2(g0_2[c]);
+                                const float2 u0f = __bfloat1622float2(u0_2[c]);
+                                const float2 g1f = __bfloat1622float2(g1_2[c]);
+                                const float2 u1f = __bfloat1622float2(u1_2[c]);
+                                ag0 = fmaf(xf.x, g0f.x, ag0); ag0 = fmaf(xf.y, g0f.y, ag0);
+                                au0 = fmaf(xf.x, u0f.x, au0); au0 = fmaf(xf.y, u0f.y, au0);
+                                ag1 = fmaf(xf.x, g1f.x, ag1); ag1 = fmaf(xf.y, g1f.y, ag1);
+                                au1 = fmaf(xf.x, u1f.x, au1); au1 = fmaf(xf.y, u1f.y, au1);
+                            }
+                        }
+                    } else {
+                        #pragma unroll 4
+                        for (int j = lane; j < n8; j += 32) {
+                            const uint4 xv = x8[j];
+                            const uint4 g0v = __ldg(wg0_8 + j), u0v = __ldg(wu0_8 + j);
+                            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                            const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0v);
+                            const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0v);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 xf = __bfloat1622float2(x2[c]);
+                                const float2 g0f = __bfloat1622float2(g0_2[c]);
+                                const float2 u0f = __bfloat1622float2(u0_2[c]);
+                                ag0 = fmaf(xf.x, g0f.x, ag0); ag0 = fmaf(xf.y, g0f.y, ag0);
+                                au0 = fmaf(xf.x, u0f.x, au0); au0 = fmaf(xf.y, u0f.y, au0);
+                            }
+                        }
+                    }
+                    vec = true;
+                }
+            }
+            if (!vec) {
+                if (has_r1) {
+                    for (int j = lane; j < hidden; j += 32) {
+                        const float xv = qwen4::to_f32(x0[j]);
+                        ag0 = fmaf(xv, qwen4::to_f32(w_g0[j]), ag0);
+                        au0 = fmaf(xv, qwen4::to_f32(w_u0[j]), au0);
+                        ag1 = fmaf(xv, qwen4::to_f32(w_g1[j]), ag1);
+                        au1 = fmaf(xv, qwen4::to_f32(w_u1[j]), au1);
+                    }
+                } else {
+                    for (int j = lane; j < hidden; j += 32) {
+                        const float xv = qwen4::to_f32(x0[j]);
+                        ag0 = fmaf(xv, qwen4::to_f32(w_g0[j]), ag0);
+                        au0 = fmaf(xv, qwen4::to_f32(w_u0[j]), au0);
+                    }
+                }
+            }
+            ag0 = qwen4::warp_reduce_sum(ag0);
+            au0 = qwen4::warp_reduce_sum(au0);
+            if (lane == 0) {
+                inter[(static_cast<size_t>(t0) * active_slots + s0) * I + row0] =
+                    qwen4::from_f32<T>(qwen4::silu_f32(ag0) * au0);
+            }
+            if (has_r1) {
+                ag1 = qwen4::warp_reduce_sum(ag1);
+                au1 = qwen4::warp_reduce_sum(au1);
+                if (lane == 0) {
+                    inter[(static_cast<size_t>(t0) * active_slots + s0) * I + row1] =
+                        qwen4::from_f32<T>(qwen4::silu_f32(ag1) * au1);
+                }
+            }
+            continue;
+        }
+
+        if (cnt == 2) {
+            const int t0 = toks[0], t1 = toks[1];
+            const int s0 = slots[0], s1 = slots[1];
+            const T* x0 = sx + static_cast<size_t>(t0) * H;
+            const T* x1 = sx + static_cast<size_t>(t1) * H;
+            float ag0_0 = 0.0f, au0_0 = 0.0f, ag0_1 = 0.0f, au0_1 = 0.0f;
+            float ag1_0 = 0.0f, au1_0 = 0.0f, ag1_1 = 0.0f, au1_1 = 0.0f;
+            bool vec = false;
+            if constexpr (sizeof(T) == 2) {
+                if (use_vec8) {
+                    const int n8 = hidden >> 3;
+                    const uint4* x0_8 = reinterpret_cast<const uint4*>(x0);
+                    const uint4* x1_8 = reinterpret_cast<const uint4*>(x1);
+                    const uint4* wg0_8 = reinterpret_cast<const uint4*>(w_g0);
+                    const uint4* wu0_8 = reinterpret_cast<const uint4*>(w_u0);
+                    if (has_r1) {
+                        const uint4* wg1_8 = reinterpret_cast<const uint4*>(w_g1);
+                        const uint4* wu1_8 = reinterpret_cast<const uint4*>(w_u1);
+                        #pragma unroll 4
+                        for (int j = lane; j < n8; j += 32) {
+                            const uint4 xv0 = x0_8[j], xv1 = x1_8[j];
+                            const uint4 g0v = __ldg(wg0_8 + j), u0v = __ldg(wu0_8 + j);
+                            const uint4 g1v = __ldg(wg1_8 + j), u1v = __ldg(wu1_8 + j);
+                            const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                            const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                            const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0v);
+                            const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0v);
+                            const __nv_bfloat162* g1_2 = reinterpret_cast<const __nv_bfloat162*>(&g1v);
+                            const __nv_bfloat162* u1_2 = reinterpret_cast<const __nv_bfloat162*>(&u1v);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 xf0 = __bfloat1622float2(x2_0[c]);
+                                const float2 xf1 = __bfloat1622float2(x2_1[c]);
+                                const float2 g0f = __bfloat1622float2(g0_2[c]);
+                                const float2 u0f = __bfloat1622float2(u0_2[c]);
+                                const float2 g1f = __bfloat1622float2(g1_2[c]);
+                                const float2 u1f = __bfloat1622float2(u1_2[c]);
+                                ag0_0 = fmaf(xf0.x, g0f.x, ag0_0); ag0_0 = fmaf(xf0.y, g0f.y, ag0_0);
+                                au0_0 = fmaf(xf0.x, u0f.x, au0_0); au0_0 = fmaf(xf0.y, u0f.y, au0_0);
+                                ag0_1 = fmaf(xf1.x, g0f.x, ag0_1); ag0_1 = fmaf(xf1.y, g0f.y, ag0_1);
+                                au0_1 = fmaf(xf1.x, u0f.x, au0_1); au0_1 = fmaf(xf1.y, u0f.y, au0_1);
+                                ag1_0 = fmaf(xf0.x, g1f.x, ag1_0); ag1_0 = fmaf(xf0.y, g1f.y, ag1_0);
+                                au1_0 = fmaf(xf0.x, u1f.x, au1_0); au1_0 = fmaf(xf0.y, u1f.y, au1_0);
+                                ag1_1 = fmaf(xf1.x, g1f.x, ag1_1); ag1_1 = fmaf(xf1.y, g1f.y, ag1_1);
+                                au1_1 = fmaf(xf1.x, u1f.x, au1_1); au1_1 = fmaf(xf1.y, u1f.y, au1_1);
+                            }
+                        }
+                    } else {
+                        #pragma unroll 4
+                        for (int j = lane; j < n8; j += 32) {
+                            const uint4 xv0 = x0_8[j], xv1 = x1_8[j];
+                            const uint4 g0v = __ldg(wg0_8 + j), u0v = __ldg(wu0_8 + j);
+                            const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                            const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                            const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0v);
+                            const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0v);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 xf0 = __bfloat1622float2(x2_0[c]);
+                                const float2 xf1 = __bfloat1622float2(x2_1[c]);
+                                const float2 g0f = __bfloat1622float2(g0_2[c]);
+                                const float2 u0f = __bfloat1622float2(u0_2[c]);
+                                ag0_0 = fmaf(xf0.x, g0f.x, ag0_0); ag0_0 = fmaf(xf0.y, g0f.y, ag0_0);
+                                au0_0 = fmaf(xf0.x, u0f.x, au0_0); au0_0 = fmaf(xf0.y, u0f.y, au0_0);
+                                ag0_1 = fmaf(xf1.x, g0f.x, ag0_1); ag0_1 = fmaf(xf1.y, g0f.y, ag0_1);
+                                au0_1 = fmaf(xf1.x, u0f.x, au0_1); au0_1 = fmaf(xf1.y, u0f.y, au0_1);
+                            }
+                        }
+                    }
+                    vec = true;
+                }
+            }
+            if (!vec) {
+                for (int j = lane; j < hidden; j += 32) {
+                    const float v0 = qwen4::to_f32(x0[j]), v1 = qwen4::to_f32(x1[j]);
+                    const float g0 = qwen4::to_f32(w_g0[j]), u0 = qwen4::to_f32(w_u0[j]);
+                    ag0_0 = fmaf(v0, g0, ag0_0); au0_0 = fmaf(v0, u0, au0_0);
+                    ag0_1 = fmaf(v1, g0, ag0_1); au0_1 = fmaf(v1, u0, au0_1);
+                    if (has_r1) {
+                        const float g1 = qwen4::to_f32(w_g1[j]), u1 = qwen4::to_f32(w_u1[j]);
+                        ag1_0 = fmaf(v0, g1, ag1_0); au1_0 = fmaf(v0, u1, au1_0);
+                        ag1_1 = fmaf(v1, g1, ag1_1); au1_1 = fmaf(v1, u1, au1_1);
+                    }
+                }
+            }
+            ag0_0 = qwen4::warp_reduce_sum(ag0_0); au0_0 = qwen4::warp_reduce_sum(au0_0);
+            ag0_1 = qwen4::warp_reduce_sum(ag0_1); au0_1 = qwen4::warp_reduce_sum(au0_1);
+            if (lane == 0) {
+                inter[(static_cast<size_t>(t0) * active_slots + s0) * I + row0] =
+                    qwen4::from_f32<T>(qwen4::silu_f32(ag0_0) * au0_0);
+                inter[(static_cast<size_t>(t1) * active_slots + s1) * I + row0] =
+                    qwen4::from_f32<T>(qwen4::silu_f32(ag0_1) * au0_1);
+            }
+            if (has_r1) {
+                ag1_0 = qwen4::warp_reduce_sum(ag1_0); au1_0 = qwen4::warp_reduce_sum(au1_0);
+                ag1_1 = qwen4::warp_reduce_sum(ag1_1); au1_1 = qwen4::warp_reduce_sum(au1_1);
+                if (lane == 0) {
+                    inter[(static_cast<size_t>(t0) * active_slots + s0) * I + row1] =
+                        qwen4::from_f32<T>(qwen4::silu_f32(ag1_0) * au1_0);
+                    inter[(static_cast<size_t>(t1) * active_slots + s1) * I + row1] =
+                        qwen4::from_f32<T>(qwen4::silu_f32(ag1_1) * au1_1);
+                }
+            }
+            continue;
+        }
+
+        // General cnt >= 3 (including shared expert where cnt == v_tokens).
+        float acc_g0[MTP_MAX_V], acc_u0[MTP_MAX_V];
+        float acc_g1[MTP_MAX_V], acc_u1[MTP_MAX_V];
+        #pragma unroll
+        for (int i = 0; i < MTP_MAX_V; ++i) {
+            acc_g0[i] = 0.0f; acc_u0[i] = 0.0f;
+            acc_g1[i] = 0.0f; acc_u1[i] = 0.0f;
+        }
+
+        bool vec = false;
+        if constexpr (sizeof(T) == 2) {
+            if (use_vec8) {
+                const int n8 = hidden >> 3;
+                const uint4* wg0_8 = reinterpret_cast<const uint4*>(w_g0);
+                const uint4* wu0_8 = reinterpret_cast<const uint4*>(w_u0);
+                const uint4* wg1_8 = has_r1 ? reinterpret_cast<const uint4*>(w_g1) : nullptr;
+                const uint4* wu1_8 = has_r1 ? reinterpret_cast<const uint4*>(w_u1) : nullptr;
+                #pragma unroll 2
+                for (int j = lane; j < n8; j += 32) {
+                    const uint4 g0v = __ldg(wg0_8 + j), u0v = __ldg(wu0_8 + j);
+                    const uint4 g1v = has_r1 ? __ldg(wg1_8 + j) : make_uint4(0, 0, 0, 0);
+                    const uint4 u1v = has_r1 ? __ldg(wu1_8 + j) : make_uint4(0, 0, 0, 0);
+                    const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0v);
+                    const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0v);
+                    const __nv_bfloat162* g1_2 = reinterpret_cast<const __nv_bfloat162*>(&g1v);
+                    const __nv_bfloat162* u1_2 = reinterpret_cast<const __nv_bfloat162*>(&u1v);
+                    for (int i = 0; i < cnt; ++i) {
+                        const uint4 xv = reinterpret_cast<const uint4*>(sx + static_cast<size_t>(toks[i]) * H)[j];
                         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                        float ag0 = acc_g0[i], au0 = acc_u0[i];
+                        float ag1 = acc_g1[i], au1 = acc_u1[i];
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
                             const float2 xf = __bfloat1622float2(x2[c]);
-                            acc_g[t] = fmaf(xf.x, gf[c].x, acc_g[t]); acc_g[t] = fmaf(xf.y, gf[c].y, acc_g[t]);
-                            acc_u[t] = fmaf(xf.x, uf[c].x, acc_u[t]); acc_u[t] = fmaf(xf.y, uf[c].y, acc_u[t]);
+                            const float2 g0f = __bfloat1622float2(g0_2[c]);
+                            const float2 u0f = __bfloat1622float2(u0_2[c]);
+                            ag0 = fmaf(xf.x, g0f.x, ag0); ag0 = fmaf(xf.y, g0f.y, ag0);
+                            au0 = fmaf(xf.x, u0f.x, au0); au0 = fmaf(xf.y, u0f.y, au0);
+                            if (has_r1) {
+                                const float2 g1f = __bfloat1622float2(g1_2[c]);
+                                const float2 u1f = __bfloat1622float2(u1_2[c]);
+                                ag1 = fmaf(xf.x, g1f.x, ag1); ag1 = fmaf(xf.y, g1f.y, ag1);
+                                au1 = fmaf(xf.x, u1f.x, au1); au1 = fmaf(xf.y, u1f.y, au1);
+                            }
                         }
+                        acc_g0[i] = ag0; acc_u0[i] = au0;
+                        acc_g1[i] = ag1; acc_u1[i] = au1;
+                    }
+                }
+                vec = true;
+            }
+        }
+        if (!vec) {
+            for (int j = lane; j < hidden; j += 32) {
+                const float g0 = qwen4::to_f32(w_g0[j]), u0 = qwen4::to_f32(w_u0[j]);
+                const float g1 = has_r1 ? qwen4::to_f32(w_g1[j]) : 0.0f;
+                const float u1 = has_r1 ? qwen4::to_f32(w_u1[j]) : 0.0f;
+                for (int i = 0; i < cnt; ++i) {
+                    const float xv = qwen4::to_f32(sx[static_cast<size_t>(toks[i]) * H + j]);
+                    acc_g0[i] = fmaf(xv, g0, acc_g0[i]);
+                    acc_u0[i] = fmaf(xv, u0, acc_u0[i]);
+                    if (has_r1) {
+                        acc_g1[i] = fmaf(xv, g1, acc_g1[i]);
+                        acc_u1[i] = fmaf(xv, u1, acc_u1[i]);
                     }
                 }
             }
-            vec = true;
         }
-    }
-    if (!vec) {
-        for (int j = lane; j < hidden; j += 32) {
-            const float gv = qwen4::to_f32(w_g[j]), uv = qwen4::to_f32(w_u[j]);
-            #pragma unroll
-            for (int t = 0; t < MTP_MAX_V; ++t) {
-                if (mask & (1u << t)) {
-                    const float xv = qwen4::to_f32(x[static_cast<size_t>(t) * hidden + j]);
-                    acc_g[t] = fmaf(xv, gv, acc_g[t]);
-                    acc_u[t] = fmaf(xv, uv, acc_u[t]);
-                }
-            }
-        }
-    }
 
-    #pragma unroll
-    for (int t = 0; t < MTP_MAX_V; ++t) {
-        if (mask & (1u << t)) {
-            const float g_sum = qwen4::warp_reduce_sum(acc_g[t]);
-            const float u_sum = qwen4::warp_reduce_sum(acc_u[t]);
+        for (int i = 0; i < cnt; ++i) {
+            const float g0 = qwen4::warp_reduce_sum(acc_g0[i]);
+            const float u0 = qwen4::warp_reduce_sum(acc_u0[i]);
+            const size_t base_out = (static_cast<size_t>(toks[i]) * active_slots + slots[i]) * I;
             if (lane == 0) {
-                const int slot = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
-                inter[(static_cast<size_t>(t) * top_k + slot) * inner + row] = qwen4::from_f32<T>(qwen4::silu_f32(g_sum) * u_sum);
+                inter[base_out + row0] = qwen4::from_f32<T>(qwen4::silu_f32(g0) * u0);
+            }
+            if (has_r1) {
+                const float g1 = qwen4::warp_reduce_sum(acc_g1[i]);
+                const float u1 = qwen4::warp_reduce_sum(acc_u1[i]);
+                if (lane == 0) {
+                    inter[base_out + row1] = qwen4::from_f32<T>(qwen4::silu_f32(g1) * u1);
+                }
             }
         }
     }
 }
 
-template <typename T>
-__global__ void verify_moe_down_v_kernel(
+__host__ __device__ __forceinline__ size_t round_up_16(size_t b) {
+    return (b + 15u) & ~static_cast<size_t>(15u);
+}
+
+template <typename T, bool SubWarp8>
+__global__ void verify_moe_down_reduce_v_kernel(
     const T* __restrict__ inter,
     const T* __restrict__ down,
+    const T* __restrict__ shared_down,
+    const float* __restrict__ top_w,
+    const float* __restrict__ shared_w,
+    const uint32_t* __restrict__ unique_e,
+    const uint32_t* __restrict__ unique_mask,
+    const uint8_t* __restrict__ unique_slot,
+    const int32_t* __restrict__ num_unique,
+    T* __restrict__ out,
+    int hidden,
+    int inner,
+    int top_k,
+    int v_tokens
+) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    const int active_slots = top_k + 1;
+    const int max_u = v_tokens * top_k + 1;
+    const size_t total_inter_elems = static_cast<size_t>(v_tokens) * active_slots * inner;
+    const size_t off_w = round_up_16(total_inter_elems * sizeof(T));
+    const size_t off_ue = off_w + round_up_16(static_cast<size_t>(v_tokens) * active_slots * sizeof(float));
+    const size_t off_um = off_ue + round_up_16(static_cast<size_t>(max_u) * sizeof(uint32_t));
+    const size_t off_us = off_um + round_up_16(static_cast<size_t>(max_u) * sizeof(uint32_t));
+
+    T* s_inter = reinterpret_cast<T*>(smem_raw);
+    float* s_w = reinterpret_cast<float*>(smem_raw + off_w);
+    uint32_t* s_ue = reinterpret_cast<uint32_t*>(smem_raw + off_ue);
+    uint32_t* s_um = reinterpret_cast<uint32_t*>(smem_raw + off_um);
+    uint8_t* s_us = reinterpret_cast<uint8_t*>(smem_raw + off_us);
+
+    const int tid = threadIdx.x;
+    const int nu = *num_unique;
+
+    // Stage `inter` into SMEM.
+    if constexpr (sizeof(T) == 2) {
+        if ((total_inter_elems & 7u) == 0u && qwen4::is_aligned16(inter) && qwen4::is_aligned16(s_inter)) {
+            const int n8 = static_cast<int>(total_inter_elems >> 3);
+            const uint4* in8 = reinterpret_cast<const uint4*>(inter);
+            uint4* s8 = reinterpret_cast<uint4*>(s_inter);
+            for (int j = tid; j < n8; j += blockDim.x) {
+                s8[j] = in8[j];
+            }
+        } else {
+            for (int j = tid; j < static_cast<int>(total_inter_elems); j += blockDim.x) {
+                s_inter[j] = inter[j];
+            }
+        }
+    } else {
+        for (int j = tid; j < static_cast<int>(total_inter_elems); j += blockDim.x) {
+            s_inter[j] = inter[j];
+        }
+    }
+
+    // Stage routing weights (routed + shared) and unique expert table into SMEM.
+    const int total_w = v_tokens * active_slots;
+    for (int idx = tid; idx < total_w; idx += blockDim.x) {
+        const int t = idx / active_slots;
+        const int slot = idx - t * active_slots;
+        s_w[idx] = (slot < top_k) ? top_w[t * top_k + slot] : shared_w[t];
+    }
+    for (int u = tid; u < nu; u += blockDim.x) {
+        s_ue[u] = unique_e[u];
+        s_um[u] = unique_mask[u];
+    }
+    const int total_us = nu * MTP_MAX_V;
+    for (int idx = tid; idx < total_us; idx += blockDim.x) {
+        s_us[idx] = unique_slot[idx];
+    }
+    __syncthreads();
+
+    const size_t H = static_cast<size_t>(hidden);
+    const size_t I = static_cast<size_t>(inner);
+    float total[MTP_MAX_V];
+    #pragma unroll
+    for (int t = 0; t < MTP_MAX_V; ++t) total[t] = 0.0f;
+
+    if constexpr (SubWarp8 && sizeof(T) == 2) {
+        const int sub_warp = tid >> 3;
+        const int sub_lane = tid & 7;
+        const int row = blockIdx.x * 8 + sub_warp;
+        const int n8 = inner >> 3;
+
+        if (row < hidden) {
+            for (int u = 0; u < nu; ++u) {
+                const uint32_t e = s_ue[u];
+                const uint32_t mask = s_um[u];
+                const T* w_row = (e == UINT32_MAX)
+                    ? (shared_down + static_cast<size_t>(row) * I)
+                    : (down + (static_cast<size_t>(e) * H + static_cast<size_t>(row)) * I);
+                const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
+
+                int toks[MTP_MAX_V];
+                int slots[MTP_MAX_V];
+                int cnt = 0;
+                uint32_t m = mask;
+                while (m) {
+                    const int t = __ffs(m) - 1;
+                    toks[cnt] = t;
+                    slots[cnt] = static_cast<int>(s_us[u * MTP_MAX_V + t]);
+                    ++cnt;
+                    m &= (m - 1u);
+                }
+
+                if (cnt == 1) {
+                    const int t0 = toks[0], slot0 = slots[0];
+                    const uint4* iv0 = reinterpret_cast<const uint4*>(s_inter + (static_cast<size_t>(t0) * active_slots + slot0) * I);
+                    float acc0 = 0.0f;
+                    #pragma unroll 4
+                    for (int i = sub_lane; i < n8; i += 8) {
+                        const uint4 wraw = __ldg(wv8 + i);
+                        const uint4 iraw = iv0[i];
+                        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                        const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&iraw);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float2 wf = __bfloat1622float2(w2[c]);
+                            const float2 ivf = __bfloat1622float2(i2[c]);
+                            acc0 = fmaf(ivf.x, wf.x, acc0);
+                            acc0 = fmaf(ivf.y, wf.y, acc0);
+                        }
+                    }
+                    total[t0] = fmaf(s_w[t0 * active_slots + slot0], acc0, total[t0]);
+                } else if (cnt == 2) {
+                    const int t0 = toks[0], slot0 = slots[0];
+                    const int t1 = toks[1], slot1 = slots[1];
+                    const uint4* iv0 = reinterpret_cast<const uint4*>(s_inter + (static_cast<size_t>(t0) * active_slots + slot0) * I);
+                    const uint4* iv1 = reinterpret_cast<const uint4*>(s_inter + (static_cast<size_t>(t1) * active_slots + slot1) * I);
+                    float acc0 = 0.0f, acc1 = 0.0f;
+                    #pragma unroll 4
+                    for (int i = sub_lane; i < n8; i += 8) {
+                        const uint4 wraw = __ldg(wv8 + i);
+                        const uint4 iraw0 = iv0[i];
+                        const uint4 iraw1 = iv1[i];
+                        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                        const __nv_bfloat162* i2_0 = reinterpret_cast<const __nv_bfloat162*>(&iraw0);
+                        const __nv_bfloat162* i2_1 = reinterpret_cast<const __nv_bfloat162*>(&iraw1);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float2 wf = __bfloat1622float2(w2[c]);
+                            const float2 ivf0 = __bfloat1622float2(i2_0[c]);
+                            const float2 ivf1 = __bfloat1622float2(i2_1[c]);
+                            acc0 = fmaf(ivf0.x, wf.x, acc0); acc0 = fmaf(ivf0.y, wf.y, acc0);
+                            acc1 = fmaf(ivf1.x, wf.x, acc1); acc1 = fmaf(ivf1.y, wf.y, acc1);
+                        }
+                    }
+                    total[t0] = fmaf(s_w[t0 * active_slots + slot0], acc0, total[t0]);
+                    total[t1] = fmaf(s_w[t1 * active_slots + slot1], acc1, total[t1]);
+                } else {
+                    float acc[MTP_MAX_V];
+                    #pragma unroll
+                    for (int ci = 0; ci < MTP_MAX_V; ++ci) acc[ci] = 0.0f;
+                    #pragma unroll 4
+                    for (int i = sub_lane; i < n8; i += 8) {
+                        const uint4 wraw = __ldg(wv8 + i);
+                        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                        float2 wf[4];
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) wf[c] = __bfloat1622float2(w2[c]);
+                        for (int ci = 0; ci < cnt; ++ci) {
+                            const uint4* iv = reinterpret_cast<const uint4*>(
+                                s_inter + (static_cast<size_t>(toks[ci]) * active_slots + slots[ci]) * I
+                            );
+                            const uint4 iraw = iv[i];
+                            const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&iraw);
+                            float a = acc[ci];
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 ivf = __bfloat1622float2(i2[c]);
+                                a = fmaf(ivf.x, wf[c].x, a);
+                                a = fmaf(ivf.y, wf[c].y, a);
+                            }
+                            acc[ci] = a;
+                        }
+                    }
+                    for (int ci = 0; ci < cnt; ++ci) {
+                        const int t = toks[ci];
+                        total[t] = fmaf(s_w[t * active_slots + slots[ci]], acc[ci], total[t]);
+                    }
+                }
+            }
+        }
+
+        for (int t = 0; t < v_tokens; ++t) {
+            float val = total[t];
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                val += __shfl_xor_sync(0xffffffffu, val, offset);
+            }
+            if (row < hidden && sub_lane == 0) {
+                out[static_cast<size_t>(t) * H + static_cast<size_t>(row)] = qwen4::from_f32<T>(val);
+            }
+        }
+    } else {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int row = blockIdx.x * 4 + warp;
+        if (row >= hidden) return;
+
+        for (int u = 0; u < nu; ++u) {
+            const uint32_t e = s_ue[u];
+            const uint32_t mask = s_um[u];
+            const T* w_row = (e == UINT32_MAX)
+                ? (shared_down + static_cast<size_t>(row) * I)
+                : (down + (static_cast<size_t>(e) * H + static_cast<size_t>(row)) * I);
+
+            int toks[MTP_MAX_V];
+            int slots[MTP_MAX_V];
+            int cnt = 0;
+            uint32_t m = mask;
+            while (m) {
+                const int t = __ffs(m) - 1;
+                toks[cnt] = t;
+                slots[cnt] = static_cast<int>(s_us[u * MTP_MAX_V + t]);
+                ++cnt;
+                m &= (m - 1u);
+            }
+
+            float acc[MTP_MAX_V];
+            #pragma unroll
+            for (int ci = 0; ci < MTP_MAX_V; ++ci) acc[ci] = 0.0f;
+
+            bool vec = false;
+            if constexpr (sizeof(T) == 2) {
+                if ((inner & 7) == 0 && qwen4::is_aligned16(s_inter) && qwen4::is_aligned16(w_row)) {
+                    const int n8 = inner >> 3;
+                    const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
+                    for (int i = lane; i < n8; i += 32) {
+                        const uint4 wraw = __ldg(wv8 + i);
+                        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                        float2 wf[4];
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) wf[c] = __bfloat1622float2(w2[c]);
+                        for (int ci = 0; ci < cnt; ++ci) {
+                            const uint4* iv = reinterpret_cast<const uint4*>(
+                                s_inter + (static_cast<size_t>(toks[ci]) * active_slots + slots[ci]) * I
+                            );
+                            const uint4 iraw = iv[i];
+                            const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&iraw);
+                            float a = acc[ci];
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float2 ivf = __bfloat1622float2(i2[c]);
+                                a = fmaf(ivf.x, wf[c].x, a);
+                                a = fmaf(ivf.y, wf[c].y, a);
+                            }
+                            acc[ci] = a;
+                        }
+                    }
+                    vec = true;
+                }
+            }
+            if (!vec) {
+                for (int j = lane; j < inner; j += 32) {
+                    const float wv = qwen4::to_f32(w_row[j]);
+                    for (int ci = 0; ci < cnt; ++ci) {
+                        const size_t in_off = (static_cast<size_t>(toks[ci]) * active_slots + slots[ci]) * I;
+                        acc[ci] = fmaf(qwen4::to_f32(s_inter[in_off + j]), wv, acc[ci]);
+                    }
+                }
+            }
+            for (int ci = 0; ci < cnt; ++ci) {
+                const int t = toks[ci];
+                total[t] = fmaf(s_w[t * active_slots + slots[ci]], acc[ci], total[t]);
+            }
+        }
+
+        for (int t = 0; t < v_tokens; ++t) {
+            const float val = qwen4::warp_reduce_sum(total[t]);
+            if (lane == 0) {
+                out[static_cast<size_t>(t) * H + static_cast<size_t>(row)] = qwen4::from_f32<T>(val);
+            }
+        }
+    }
+}
+
+// Fallback down + reduce kernels when `inter` + metadata SMEM > 48 KB (e.g., K >= 5 in F32/BF16).
+template <typename T>
+__global__ void verify_moe_down_v_fallback_kernel(
+    const T* __restrict__ inter,
+    const T* __restrict__ down,
+    const T* __restrict__ shared_down,
     const uint32_t* __restrict__ unique_e,
     const uint32_t* __restrict__ unique_mask,
     const uint8_t* __restrict__ unique_slot,
@@ -1126,124 +1613,23 @@ __global__ void verify_moe_down_v_kernel(
 
     const uint32_t e = unique_e[u];
     const uint32_t mask = unique_mask[u];
-    const int cnt = __popc(mask);
-
-    const T* w_d = down + (static_cast<size_t>(e) * hidden + row) * inner;
-    const bool use_vec8 = (sizeof(T) == 2) && ((inner & 7) == 0)
-        && qwen4::is_aligned16(w_d) && qwen4::is_aligned16(inter);
-
-    if (cnt == 1) {
-        const int t0 = __ffs(mask) - 1;
-        const int s0 = static_cast<int>(unique_slot[u * MTP_MAX_V + t0]);
-        const T* in0 = inter + (static_cast<size_t>(t0) * top_k + s0) * inner;
-        float acc = 0.0f;
-        bool vec = false;
-        if constexpr (sizeof(T) == 2) {
-            if (use_vec8) {
-                acc = qwen4::dot_bf16_vec8(in0, w_d, inner >> 3, lane, 32);
-                vec = true;
-            }
-        }
-        if (!vec) {
-            for (int j = lane; j < inner; j += 32) acc = fmaf(qwen4::to_f32(in0[j]), qwen4::to_f32(w_d[j]), acc);
-        }
-        acc = qwen4::warp_reduce_sum(acc);
-        if (lane == 0) part_out[(static_cast<size_t>(t0) * top_k + s0) * hidden + row] = qwen4::from_f32<T>(acc);
-        return;
-    }
-
-    if (cnt == 2) {
-        const int t0 = __ffs(mask) - 1;
-        const int t1 = __ffs(mask & ~(1u << t0)) - 1;
-        const int s0 = static_cast<int>(unique_slot[u * MTP_MAX_V + t0]);
-        const int s1 = static_cast<int>(unique_slot[u * MTP_MAX_V + t1]);
-        const T* in0 = inter + (static_cast<size_t>(t0) * top_k + s0) * inner;
-        const T* in1 = inter + (static_cast<size_t>(t1) * top_k + s1) * inner;
-        float acc0 = 0.0f, acc1 = 0.0f;
-        bool vec = false;
-        if constexpr (sizeof(T) == 2) {
-            if (use_vec8) {
-                const int n8 = inner >> 3;
-                const uint4* wd8 = reinterpret_cast<const uint4*>(w_d);
-                const uint4* x0_8 = reinterpret_cast<const uint4*>(in0);
-                const uint4* x1_8 = reinterpret_cast<const uint4*>(in1);
-                for (int j = lane; j < n8; j += 32) {
-                    const uint4 dv = wd8[j], xv0 = x0_8[j], xv1 = x1_8[j];
-                    const __nv_bfloat162* d2 = reinterpret_cast<const __nv_bfloat162*>(&dv);
-                    const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
-                    const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 df = __bfloat1622float2(d2[c]);
-                        const float2 xf0 = __bfloat1622float2(x2_0[c]);
-                        const float2 xf1 = __bfloat1622float2(x2_1[c]);
-                        acc0 = fmaf(xf0.x, df.x, acc0); acc0 = fmaf(xf0.y, df.y, acc0);
-                        acc1 = fmaf(xf1.x, df.x, acc1); acc1 = fmaf(xf1.y, df.y, acc1);
-                    }
-                }
-                vec = true;
-            }
-        }
-        if (!vec) {
-            for (int j = lane; j < inner; j += 32) {
-                const float dv = qwen4::to_f32(w_d[j]);
-                acc0 = fmaf(qwen4::to_f32(in0[j]), dv, acc0);
-                acc1 = fmaf(qwen4::to_f32(in1[j]), dv, acc1);
-            }
-        }
-        acc0 = qwen4::warp_reduce_sum(acc0);
-        acc1 = qwen4::warp_reduce_sum(acc1);
-        if (lane == 0) {
-            part_out[(static_cast<size_t>(t0) * top_k + s0) * hidden + row] = qwen4::from_f32<T>(acc0);
-            part_out[(static_cast<size_t>(t1) * top_k + s1) * hidden + row] = qwen4::from_f32<T>(acc1);
-        }
-        return;
-    }
+    const int active_slots = top_k + 1;
+    const T* w_d = (e == UINT32_MAX)
+        ? (shared_down + static_cast<size_t>(row) * inner)
+        : (down + (static_cast<size_t>(e) * hidden + row) * inner);
 
     float acc[MTP_MAX_V];
     #pragma unroll
     for (int t = 0; t < MTP_MAX_V; ++t) acc[t] = 0.0f;
 
-    bool vec = false;
-    if constexpr (sizeof(T) == 2) {
-        if (use_vec8) {
-            const int n8 = inner >> 3;
-            const uint4* wd8 = reinterpret_cast<const uint4*>(w_d);
-            for (int j = lane; j < n8; j += 32) {
-                const uint4 dv = wd8[j];
-                const __nv_bfloat162* d2 = reinterpret_cast<const __nv_bfloat162*>(&dv);
-                float2 df[4];
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) df[c] = __bfloat1622float2(d2[c]);
-                #pragma unroll
-                for (int t = 0; t < MTP_MAX_V; ++t) {
-                    if (mask & (1u << t)) {
-                        const int slot = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
-                        const size_t in_off = (static_cast<size_t>(t) * top_k + slot) * inner;
-                        const uint4 xv = reinterpret_cast<const uint4*>(inter + in_off)[j];
-                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                        #pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            const float2 xf = __bfloat1622float2(x2[c]);
-                            acc[t] = fmaf(xf.x, df[c].x, acc[t]);
-                            acc[t] = fmaf(xf.y, df[c].y, acc[t]);
-                        }
-                    }
-                }
-            }
-            vec = true;
-        }
-    }
-    if (!vec) {
-        for (int j = lane; j < inner; j += 32) {
-            const float dv = qwen4::to_f32(w_d[j]);
-            #pragma unroll
-            for (int t = 0; t < MTP_MAX_V; ++t) {
-                if (mask & (1u << t)) {
-                    const int slot = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
-                    const size_t in_off = (static_cast<size_t>(t) * top_k + slot) * inner;
-                    acc[t] = fmaf(qwen4::to_f32(inter[in_off + j]), dv, acc[t]);
-                }
+    for (int j = lane; j < inner; j += 32) {
+        const float dv = qwen4::to_f32(w_d[j]);
+        #pragma unroll
+        for (int t = 0; t < MTP_MAX_V; ++t) {
+            if (mask & (1u << t)) {
+                const int slot = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
+                const size_t in_off = (static_cast<size_t>(t) * active_slots + slot) * inner;
+                acc[t] = fmaf(qwen4::to_f32(inter[in_off + j]), dv, acc[t]);
             }
         }
     }
@@ -1254,17 +1640,16 @@ __global__ void verify_moe_down_v_kernel(
             const float sum = qwen4::warp_reduce_sum(acc[t]);
             if (lane == 0) {
                 const int slot = static_cast<int>(unique_slot[u * MTP_MAX_V + t]);
-                part_out[(static_cast<size_t>(t) * top_k + slot) * hidden + row] = qwen4::from_f32<T>(sum);
+                part_out[(static_cast<size_t>(t) * active_slots + slot) * hidden + row] = qwen4::from_f32<T>(sum);
             }
         }
     }
 }
 
 template <typename T>
-__global__ void verify_moe_reduce_v_kernel(
+__global__ void verify_moe_reduce_v_fallback_kernel(
     const T* __restrict__ part_out,
     const float* __restrict__ top_w,
-    const T* __restrict__ shared_out,
     const float* __restrict__ shared_w,
     T* __restrict__ out,
     int hidden,
@@ -1275,10 +1660,12 @@ __global__ void verify_moe_reduce_v_kernel(
     const int t = blockIdx.y;
     if (t >= v_tokens || d >= hidden) return;
 
-    float sum = shared_w[t] * qwen4::to_f32(shared_out[static_cast<size_t>(t) * hidden + d]);
-    const size_t t_base = static_cast<size_t>(t) * top_k;
+    const int active_slots = top_k + 1;
+    const size_t slot_base = static_cast<size_t>(t) * active_slots;
+    float sum = shared_w[t] * qwen4::to_f32(part_out[(slot_base + top_k) * hidden + d]);
+    const size_t w_base = static_cast<size_t>(t) * top_k;
     for (int k = 0; k < top_k; ++k) {
-        sum = fmaf(top_w[t_base + k], qwen4::to_f32(part_out[(t_base + k) * hidden + d]), sum);
+        sum = fmaf(top_w[w_base + k], qwen4::to_f32(part_out[(slot_base + k) * hidden + d]), sum);
     }
     out[static_cast<size_t>(t) * hidden + d] = qwen4::from_f32<T>(sum);
 }
@@ -1626,30 +2013,67 @@ int launch_verify_attn_v(
 
 template <typename T>
 int launch_verify_moe_v(
-    const T* x, const T* router_sg, const T* gate_up, const T* down, const T* shared_out,
+    const T* x, const T* router_sg, const T* gate_up, const T* down,
+    const T* shared_gate_up, const T* shared_down,
     uint32_t* top_idx, float* top_w, float* shared_w,
     uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
     T* inter, T* part_out, T* out,
     int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
 ) {
-    verify_moe_route_group_v_kernel<T><<<1, 256, 0, stream>>>(
-        router_sg, top_idx, top_w, shared_w, unique_e, unique_mask, unique_slot, num_unique, num_experts, top_k, v_tokens
+    verify_moe_route_v_kernel<T><<<v_tokens, 256, 0, stream>>>(
+        router_sg, top_idx, top_w, shared_w, num_experts, top_k, v_tokens
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    const int max_u = v_tokens * top_k;
-    verify_moe_gate_up_silu_v_kernel<T><<<dim3((inner + 7) / 8, max_u), 256, 0, stream>>>(
-        x, gate_up, unique_e, unique_mask, unique_slot, num_unique, inter, hidden, inner, top_k
+    verify_moe_group_v_kernel<<<1, 32, 0, stream>>>(
+        top_idx, unique_e, unique_mask, unique_slot, num_unique, top_k, v_tokens
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    verify_moe_down_v_kernel<T><<<dim3((hidden + 7) / 8, max_u), 256, 0, stream>>>(
-        inter, down, unique_e, unique_mask, unique_slot, num_unique, part_out, hidden, inner, top_k
+    const int max_u = v_tokens * top_k + 1;
+    const int row_tiles = (inner + 7) / 8;
+    const int total_max_work = max_u * row_tiles;
+    const int gu_blocks = (total_max_work < 528) ? total_max_work : 528;
+    const size_t gu_smem = static_cast<size_t>(v_tokens) * hidden * sizeof(T);
+    verify_moe_gate_up_silu_v_kernel<T><<<gu_blocks, 128, gu_smem, stream>>>(
+        x, gate_up, shared_gate_up, unique_e, unique_mask, unique_slot, num_unique,
+        inter, hidden, inner, top_k, v_tokens
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    verify_moe_reduce_v_kernel<T><<<dim3((hidden + 255) / 256, v_tokens), 256, 0, stream>>>(
-        part_out, top_w, shared_out, shared_w, out, hidden, top_k, v_tokens
+    const int active_slots = top_k + 1;
+    const size_t dn_smem =
+        round_up_16(static_cast<size_t>(v_tokens) * active_slots * inner * sizeof(T))
+        + round_up_16(static_cast<size_t>(v_tokens) * active_slots * sizeof(float))
+        + round_up_16(static_cast<size_t>(max_u) * sizeof(uint32_t))
+        + round_up_16(static_cast<size_t>(max_u) * sizeof(uint32_t))
+        + round_up_16(static_cast<size_t>(max_u) * MTP_MAX_V * sizeof(uint8_t));
+
+    if (dn_smem <= 48u * 1024u) {
+        const bool use_sub8 = (sizeof(T) == 2) && ((inner & 63) == 0)
+            && ((reinterpret_cast<uintptr_t>(down) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(shared_down) & 15u) == 0u);
+        if (use_sub8) {
+            verify_moe_down_reduce_v_kernel<T, true><<<(hidden + 7) / 8, 64, dn_smem, stream>>>(
+                inter, down, shared_down, top_w, shared_w, unique_e, unique_mask, unique_slot, num_unique,
+                out, hidden, inner, top_k, v_tokens
+            );
+        } else {
+            verify_moe_down_reduce_v_kernel<T, false><<<(hidden + 3) / 4, 128, dn_smem, stream>>>(
+                inter, down, shared_down, top_w, shared_w, unique_e, unique_mask, unique_slot, num_unique,
+                out, hidden, inner, top_k, v_tokens
+            );
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    verify_moe_down_v_fallback_kernel<T><<<dim3((hidden + 7) / 8, max_u), 256, 0, stream>>>(
+        inter, down, shared_down, unique_e, unique_mask, unique_slot, num_unique, part_out, hidden, inner, top_k
+    );
+    QWEN4_CUDA_CHECK_LAST();
+
+    verify_moe_reduce_v_fallback_kernel<T><<<dim3((hidden + 255) / 256, v_tokens), 256, 0, stream>>>(
+        part_out, top_w, shared_w, out, hidden, top_k, v_tokens
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -1896,25 +2320,16 @@ int qwen4_verify_attn_v_bf16(
     );
 }
 
-int qwen4_verify_silu_mul_v_f32(const float* gate_up, float* out, int inner, int v_tokens, cudaStream_t stream) {
-    verify_silu_mul_v_kernel<float><<<dim3((inner + 255) / 256, v_tokens), 256, 0, stream>>>(gate_up, out, inner, v_tokens);
-    return static_cast<int>(cudaGetLastError());
-}
-
-int qwen4_verify_silu_mul_v_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int inner, int v_tokens, cudaStream_t stream) {
-    verify_silu_mul_v_kernel<__nv_bfloat16><<<dim3((inner + 255) / 256, v_tokens), 256, 0, stream>>>(gate_up, out, inner, v_tokens);
-    return static_cast<int>(cudaGetLastError());
-}
-
 int qwen4_verify_moe_v_f32(
-    const float* x, const float* router_sg, const float* gate_up, const float* down, const float* shared_out,
+    const float* x, const float* router_sg, const float* gate_up, const float* down,
+    const float* shared_gate_up, const float* shared_down,
     uint32_t* top_idx, float* top_w, float* shared_w,
     uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
     float* inter, float* part_out, float* out,
     int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
 ) {
     return launch_verify_moe_v<float>(
-        x, router_sg, gate_up, down, shared_out, top_idx, top_w, shared_w,
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, top_idx, top_w, shared_w,
         unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
         hidden, inner, num_experts, top_k, v_tokens, stream
     );
@@ -1922,14 +2337,14 @@ int qwen4_verify_moe_v_f32(
 
 int qwen4_verify_moe_v_bf16(
     const __nv_bfloat16* x, const __nv_bfloat16* router_sg, const __nv_bfloat16* gate_up, const __nv_bfloat16* down,
-    const __nv_bfloat16* shared_out,
+    const __nv_bfloat16* shared_gate_up, const __nv_bfloat16* shared_down,
     uint32_t* top_idx, float* top_w, float* shared_w,
     uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
     __nv_bfloat16* inter, __nv_bfloat16* part_out, __nv_bfloat16* out,
     int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
 ) {
     return launch_verify_moe_v<__nv_bfloat16>(
-        x, router_sg, gate_up, down, shared_out, top_idx, top_w, shared_w,
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, top_idx, top_w, shared_w,
         unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
         hidden, inner, num_experts, top_k, v_tokens, stream
     );
