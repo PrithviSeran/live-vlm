@@ -241,7 +241,8 @@ fn add_back(streams: &Tensor, out: &Tensor, back: &Tensor) -> Result<Tensor> {
 struct Recurrent {
     /// Packed native `[qkv_dim + z_dim + 2 * heads, hidden]` weight (`in_proj_{qkv,z,a,b}` stacked for 1 GEMM).
     in_proj_all: Tensor,
-    out: Linear,
+    /// Native `[hidden, heads * vd]` output projection weight.
+    out_w: Tensor,
     conv: Tensor,
     decay: Tensor,
     dt_bias: Tensor,
@@ -255,7 +256,6 @@ struct Recurrent {
 
 impl Recurrent {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
         let qkv_w = w.get(&format!("{name}.in_proj_qkv.weight"))?;
         let z_w = w.get(&format!("{name}.in_proj_z.weight"))?;
@@ -264,7 +264,7 @@ impl Recurrent {
         let in_proj_all = Tensor::cat(&[&qkv_w, &z_w, &a_w, &b_w], 0)?;
         Ok(Self {
             in_proj_all,
-            out: lin("out_proj")?,
+            out_w: w.get(&format!("{name}.out_proj.weight"))?,
             conv: conv_weight(w, &format!("{name}.conv1d"))?,
             decay: f32_of("A_log")?.exp()?,
             dt_bias: f32_of("dt_bias")?,
@@ -314,7 +314,7 @@ impl Recurrent {
         *memory = new;
         let y = rms(&y.transpose(0, 1)?.contiguous()?, self.eps)?.broadcast_mul(&self.norm)?;
         let gate = sigmoid(&z.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
-        self.out.forward(&(y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?)
+        Ok((y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?.matmul(&self.out_w.t()?)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -333,14 +333,15 @@ impl Recurrent {
                 cs, rec_idx, self.key_heads, self.heads, self.kd, self.vd, self.eps,
             )?
         };
-        self.out.forward(&gated)
+        Ok(gated.matmul(&self.out_w.t()?)?)
     }
 }
 
 struct Attention {
     /// Packed native `[q_dim + 2*kv_dim + search_dim_total, hidden]` weight (`q_proj`, `k_proj`, `v_proj`, `index_qk_proj`).
     qkv_search_proj: Tensor,
-    out: Linear,
+    /// Native `[hidden, heads * dim]` output projection weight.
+    out_w: Tensor,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     search_q_norm: RmsNorm,
@@ -356,7 +357,6 @@ struct Attention {
 
 impl Attention {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), 1, c.rms_norm_eps);
         let q_w = w.get(&format!("{name}.q_proj.weight"))?;
         let k_w = w.get(&format!("{name}.k_proj.weight"))?;
@@ -365,7 +365,7 @@ impl Attention {
         let qkv_search_proj = Tensor::cat(&[&q_w, &k_w, &v_w, &s_w], 0)?;
         Ok(Self {
             qkv_search_proj,
-            out: lin("o_proj")?,
+            out_w: w.get(&format!("{name}.o_proj.weight"))?,
             q_norm: norm("q_norm")?,
             k_norm: norm("k_norm")?,
             search_q_norm: norm("indexer.q_layernorm")?,
@@ -382,8 +382,7 @@ impl Attention {
 
     #[cfg(feature = "cuda")]
     fn supports_cuda_graph(&self) -> bool {
-        !self.out.has_bias()
-            && self.dim <= 256
+        self.dim <= 256
             && self.search_dim <= 256
             && self.group > 0
             && self.limit >= self.group
@@ -397,7 +396,7 @@ impl Attention {
     fn to_spec(&self) -> crate::cuda::graph::AttentionSpec {
         crate::cuda::graph::AttentionSpec {
             qkv_search_proj: self.qkv_search_proj.clone(),
-            out_w: self.out.weight().clone(),
+            out_w: self.out_w.clone(),
             q_scale: self.q_norm.scale().clone(),
             k_scale: self.k_norm.scale().clone(),
             sq_scale: self.search_q_norm.scale().clone(),
@@ -443,7 +442,7 @@ impl Attention {
             self.group,
             self.q_norm.eps(),
         )?;
-        self.out.forward(&y)
+        Ok(y.matmul(&self.out_w.t()?)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,13 +496,13 @@ impl Attention {
             &q.transpose(0, 1)?.contiguous()?, &kv(keys)?, &kv(values)?, &scores, self.limit, self.group,
         )?;
         let y = (y.transpose(0, 1)?.contiguous()?.flatten_from(1)? * sigmoid(&gate)?)?;
-        self.out.forward(&y)
+        Ok(y.matmul(&self.out_w.t()?)?)
     }
 }
 
 struct Moe {
-    /// Stacked `[E + 1, hidden]` weight (`[0..E]` = router, `[E]` = `shared_expert_gate`), transposed to `[hidden, E + 1]` for 1 GEMM.
-    router_and_sg: Linear,
+    /// Stacked native `[E + 1, hidden]` weight (`[0..E]` = router, `[E]` = `shared_expert_gate`).
+    router_and_sg_w: Tensor,
     experts: Experts,
     top_k: usize,
     /// Stacked `[2 * shared_inner, hidden]` (`[0..shared_inner]` = gate, `[shared_inner..]` = up) in native layout.
@@ -524,7 +523,7 @@ impl Moe {
 
         let router_w = w.get(&format!("{name}.gate.weight"))?;
         let sg_w = w.get(&format!("{name}.shared_expert_gate.weight"))?;
-        let router_and_sg = Linear::new(Tensor::cat(&[&router_w, &sg_w], 0)?.t()?.contiguous()?, None);
+        let router_and_sg_w = Tensor::cat(&[&router_w, &sg_w], 0)?;
 
         let s_gate = w.get(&format!("{name}.shared_expert.gate_proj.weight"))?;
         let s_up = w.get(&format!("{name}.shared_expert.up_proj.weight"))?;
@@ -534,7 +533,7 @@ impl Moe {
         let shared_matches_moe = shared_down.dim(1)? == experts.down.dim(2)?;
 
         Ok(Self {
-            router_and_sg,
+            router_and_sg_w,
             experts,
             top_k: c.num_experts_per_tok,
             shared_gate_up,
@@ -547,13 +546,13 @@ impl Moe {
 
     #[cfg(feature = "cuda")]
     fn supports_cuda_graph(&self) -> bool {
-        !self.router_and_sg.has_bias() && self.shared_matches_moe
+        self.shared_matches_moe
     }
 
     #[cfg(feature = "cuda")]
     fn to_spec(&self) -> Result<crate::cuda::graph::MoeSpec> {
         Ok(crate::cuda::graph::MoeSpec {
-            router_and_sg_w: self.router_and_sg.weight().clone(),
+            router_and_sg_w: self.router_and_sg_w.clone(),
             gate_up: self.experts.gate_up.clone(),
             down: self.experts.down.clone(),
             shared_gate_up: self.shared_gate_up.clone(),
@@ -565,7 +564,7 @@ impl Moe {
     }
 
     fn forward(&self, x: &Tensor, ops: &dyn Ops) -> Result<Tensor> {
-        let logits_and_sg = self.router_and_sg.forward(x)?;
+        let logits_and_sg = x.matmul(&self.router_and_sg_w.t()?)?;
         #[cfg(feature = "cuda")]
         if ops.use_fused_cuda()
             && self.shared_matches_moe
@@ -853,8 +852,9 @@ struct Layer {
 struct MtpHead {
     pre_fc_norm_embedding: RmsNorm,
     pre_fc_norm_hidden: RmsNorm,
-    fc_embedding: Linear,
-    fc_hidden: Linear,
+    /// Native `[hidden, hidden]` projection weights.
+    fc_embedding_w: Tensor,
+    fc_hidden_w: Tensor,
     mix_in: StreamMix,
     attn: Attention,
     /// Packed `[2 * kv_dim + search_dim, hidden]` slice (`[K, V, SK]`) of `attn.qkv_search_proj`
@@ -888,8 +888,8 @@ impl MtpHead {
         Ok(Some(Self {
             pre_fc_norm_embedding: RmsNorm::load(w, "mtp.pre_fc_norm_embedding", 1, c.rms_norm_eps)?,
             pre_fc_norm_hidden: RmsNorm::load(w, "mtp.pre_fc_norm_hidden", 1, c.rms_norm_eps)?,
-            fc_embedding: Linear::load(w, "mtp.fc_embedding", false)?,
-            fc_hidden: Linear::load(w, "mtp.fc_hidden", false)?,
+            fc_embedding_w: w.get("mtp.fc_embedding.weight")?,
+            fc_hidden_w: w.get("mtp.fc_hidden.weight")?,
             mix_in: StreamMix::load(w, "mtp.layers.0.attn_hyper_connection", c, true)?,
             attn,
             kv_sk_proj,
@@ -905,11 +905,11 @@ impl MtpHead {
     #[cfg(feature = "cuda")]
     fn fuse_input(&self, x: &Tensor, h_hc: &Tensor) -> Result<Tensor> {
         let t = x.dim(0)?;
-        let e = self.fc_embedding.forward(&self.pre_fc_norm_embedding.forward(x)?)?;
+        let e = self.pre_fc_norm_embedding.forward(x)?.matmul(&self.fc_embedding_w.t()?)?;
         let h_norm = self.pre_fc_norm_hidden.forward(h_hc)?;
-        let h_proj = self
-            .fc_hidden
-            .forward(&h_norm.reshape((t * self.hc_count, self.hidden))?)?
+        let h_proj = h_norm
+            .reshape((t * self.hc_count, self.hidden))?
+            .matmul(&self.fc_hidden_w.t()?)?
             .reshape((t, self.hc_count, self.hidden))?;
         Ok(h_proj.broadcast_add(&e.unsqueeze(1)?)?.reshape((t, self.hc_count * self.hidden))?)
     }
@@ -1006,7 +1006,7 @@ impl Model {
             && layers.iter().all(|l| {
                 let ngram_ok = l.ngram.as_ref().is_none_or(|n| !n.key.has_bias() && !n.value.has_bias());
                 let mixer_ok = match &l.mixer {
-                    Mixer::Recurrent(r) => !r.out.has_bias() && r.kd <= 128,
+                    Mixer::Recurrent(r) => r.kd <= 128,
                     Mixer::Attention(a) => a.supports_cuda_graph(),
                 };
                 ngram_ok && mixer_ok && l.moe.supports_cuda_graph()
@@ -1021,9 +1021,7 @@ impl Model {
                     .fold(0usize, usize::max);
                 let max_topk = layers.iter().map(|l| l.moe.top_k).fold(m.moe.top_k, usize::max);
                 let ngram_keep = c.ple_conv_kernel_size.saturating_sub(1) * c.ngram_size;
-                let ok = !m.fc_embedding.has_bias()
-                    && !m.fc_hidden.has_bias()
-                    && m.attn.supports_cuda_graph()
+                let ok = m.attn.supports_cuda_graph()
                     && m.moe.supports_cuda_graph()
                     && max_topk <= 32
                     && c.linear_conv_kernel_dim.saturating_sub(1) <= 8
@@ -1250,7 +1248,7 @@ impl Model {
             let mixer = match &l.mixer {
                 Mixer::Recurrent(r) => MixerSpec::Recurrent(RecurrentSpec {
                     in_proj_all: r.in_proj_all.clone(),
-                    out_w: r.out.weight().clone(),
+                    out_w: r.out_w.clone(),
                     conv_w: r.conv.clone(),
                     decay: r.decay.clone(),
                     dt_bias: r.dt_bias.clone(),
@@ -1291,8 +1289,8 @@ impl Model {
         Ok(crate::cuda::mtp::MtpPlanSpec {
             pre_fc_norm_emb_scale: mtp.pre_fc_norm_embedding.scale().clone(),
             pre_fc_norm_hid_scale: mtp.pre_fc_norm_hidden.scale().clone(),
-            fc_embedding_w: mtp.fc_embedding.weight().clone(),
-            fc_hidden_w: mtp.fc_hidden.weight().clone(),
+            fc_embedding_w: mtp.fc_embedding_w.clone(),
+            fc_hidden_w: mtp.fc_hidden_w.clone(),
             mix_in: mtp.mix_in.to_spec(),
             attn: mtp.attn.to_spec(),
             kv_sk_proj: mtp.kv_sk_proj.clone(),

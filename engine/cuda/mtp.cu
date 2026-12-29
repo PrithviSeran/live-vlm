@@ -377,15 +377,15 @@ __global__ void verify_gdn_state_v_kernel(
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int tid = ty * 16 + tx;
-    const int v = blockIdx.y * 16 + tx;
+    const int v0 = blockIdx.y * 32 + tx * 2;
 
     const int kh = h / (heads / key_heads);
     const int keys_total = key_heads * kd;
     const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(kd) * static_cast<size_t>(vd);
     const size_t step_stride = static_cast<size_t>(kd + vd + 2);
 
-    float s_reg[8];
-    qwen4::gdn_load_state_16x16(state_inout, h_off, kd, vd, v, ty, s_reg);
+    float2 s_reg[8];
+    qwen4::gdn_load_state_16x32(state_inout, h_off, kd, vd, v0, ty, s_reg);
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
@@ -411,16 +411,19 @@ __global__ void verify_gdn_state_v_kernel(
                 c_dst[kd + vd + 1] = s_beta;
             }
         }
-        if (ty == 0 && v < vd) c_dst[kd + v] = v_raw[v];
+        if (ty == 0 && v0 < vd) {
+            c_dst[kd + v0] = v_raw[v0];
+            if (v0 + 1 < vd) c_dst[kd + v0 + 1] = v_raw[v0 + 1];
+        }
 
-        qwen4::gdn_rank1_step_16x16<true>(
-            s_reg, s_q, s_k, v_raw, s_g, s_beta, kd, vd, tx, ty, v,
+        qwen4::gdn_rank1_step_16x32<true>(
+            s_reg, s_q, s_k, v_raw, s_g, s_beta, kd, vd, tx, ty, v0,
             y_out + (static_cast<size_t>(t) * heads + h) * vd
         );
         __syncthreads();
     }
 
-    qwen4::gdn_store_state_16x16(state_inout, h_off, kd, vd, v, ty, s_reg);
+    qwen4::gdn_store_state_16x32(state_inout, h_off, kd, vd, v0, ty, s_reg);
 }
 
 template <typename T>
@@ -442,13 +445,55 @@ __global__ void verify_gdn_epilogue_v_kernel(
     T* out_row = gated_out + (static_cast<size_t>(t) * heads + h) * vd;
 
     float sum_sq = 0.0f;
-    for (int j = threadIdx.x; j < vd; j += blockDim.x) {
-        const float yv = y_row[j];
-        sum_sq = fmaf(yv, yv, sum_sq);
+    if ((vd & 3) == 0 && qwen4::is_aligned16(y_row)) {
+        const int n4 = vd >> 2;
+        const float4* y4 = reinterpret_cast<const float4*>(y_row);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = y4[i];
+            sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+        }
+    } else {
+        for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+            const float yv = y_row[j];
+            sum_sq = fmaf(yv, yv, sum_sq);
+        }
     }
     const float inv = 1.0f / sqrtf(qwen4::block_reduce_sum(sum_sq) / static_cast<float>(vd) + eps);
-    for (int j = threadIdx.x; j < vd; j += blockDim.x) {
-        out_row[j] = qwen4::from_f32<T>(y_row[j] * inv * norm_w[j] * qwen4::sigmoid_f32(qwen4::to_f32(z_row[j])));
+
+    bool vec_out = false;
+    if constexpr (sizeof(T) == 2) {
+        if ((vd & 7) == 0 && qwen4::is_aligned16(y_row) && qwen4::is_aligned16(z_row)
+            && qwen4::is_aligned16(out_row) && qwen4::is_aligned16(norm_w)) {
+            const int n8 = vd >> 3;
+            const float4* y4 = reinterpret_cast<const float4*>(y_row);
+            const float4* w4 = reinterpret_cast<const float4*>(norm_w);
+            const uint4* z8 = reinterpret_cast<const uint4*>(z_row);
+            uint4* o8 = reinterpret_cast<uint4*>(out_row);
+            for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+                const float4 y0 = y4[2 * i], y1 = y4[2 * i + 1];
+                const float4 w0 = w4[2 * i], w1 = w4[2 * i + 1];
+                const uint4 zr = z8[i];
+                const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&zr);
+                const float ya[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+                const float wa[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                uint4 out_r;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_r);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 zf = __bfloat1622float2(z2[c]);
+                    const float v0 = (ya[2 * c] * inv * wa[2 * c]) * qwen4::sigmoid_f32(zf.x);
+                    const float v1 = (ya[2 * c + 1] * inv * wa[2 * c + 1]) * qwen4::sigmoid_f32(zf.y);
+                    o2[c] = __float22bfloat162_rn(make_float2(v0, v1));
+                }
+                o8[i] = out_r;
+            }
+            vec_out = true;
+        }
+    }
+    if (!vec_out) {
+        for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+            out_row[j] = qwen4::from_f32<T>(y_row[j] * inv * norm_w[j] * qwen4::sigmoid_f32(qwen4::to_f32(z_row[j])));
+        }
     }
 }
 
@@ -2032,15 +2077,15 @@ __global__ void commit_gdn_range_kernel(
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int tid = ty * 16 + tx;
-    const int v = blockIdx.y * 16 + tx;
+    const int v0 = blockIdx.y * 32 + tx * 2;
 
     float* state = reinterpret_cast<float*>(dst_active_buf + rec_mem_offsets[r]);
     const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(kd) * static_cast<size_t>(vd);
     const size_t step_stride = static_cast<size_t>(kd + vd + 2);
     const size_t layer_stride = static_cast<size_t>(v_stride_tokens) * heads * step_stride;
 
-    float s_reg[8];
-    qwen4::gdn_load_state_16x16(state, h_off, kd, vd, v, ty, s_reg);
+    float2 s_reg[8];
+    qwen4::gdn_load_state_16x32(state, h_off, kd, vd, v0, ty, s_reg);
 
     __shared__ float s_k[128];
     __shared__ float s_g;
@@ -2055,11 +2100,11 @@ __global__ void commit_gdn_range_kernel(
         }
         __syncthreads();
 
-        qwen4::gdn_rank1_step_16x16<false>(s_reg, nullptr, s_k, c_src + kd, s_g, s_beta, kd, vd, tx, ty, v, nullptr);
+        qwen4::gdn_rank1_step_16x32<false>(s_reg, nullptr, s_k, c_src + kd, s_g, s_beta, kd, vd, tx, ty, v0, nullptr);
         __syncthreads();
     }
 
-    qwen4::gdn_store_state_16x16(state, h_off, kd, vd, v, ty, s_reg);
+    qwen4::gdn_store_state_16x32(state, h_off, kd, vd, v0, ty, s_reg);
 }
 
 template <typename T, int MaxHist>
@@ -2170,7 +2215,7 @@ int launch_verify_gdn_v(
         proj, past_inout, conv_w, mixed_f32, commit_qkv, proj_cols, qkv_dim, kernel_size, v_tokens
     );
     QWEN4_CUDA_CHECK_LAST();
-    verify_gdn_state_v_kernel<T><<<dim3(heads, (vd + 15) / 16), dim3(16, 16), 0, stream>>>(
+    verify_gdn_state_v_kernel<T><<<dim3(heads, (vd + 31) / 32), dim3(16, 16), 0, stream>>>(
         mixed_f32, proj, decay_w, dt_bias, state_inout, y_f32, commit_steps,
         proj_cols, qkv_dim, key_heads, heads, kd, vd, qkv_dim + z_dim, qkv_dim + z_dim + heads, v_tokens
     );
@@ -2309,7 +2354,7 @@ int launch_commit_range(
 ) {
     if (start_step >= end_step) return 0;
     if (num_rec > 0) {
-        commit_gdn_range_kernel<<<dim3(num_rec * heads, (vd + 15) / 16), dim3(16, 16), 0, stream>>>(
+        commit_gdn_range_kernel<<<dim3(num_rec * heads, (vd + 31) / 32), dim3(16, 16), 0, stream>>>(
             dst_active_buf, rec_mem_offsets, commit_gdn_steps,
             num_rec, heads, kd, vd, v_stride_tokens, start_step, end_step
         );

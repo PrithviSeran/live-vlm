@@ -322,6 +322,10 @@ unsafe extern "C" {
 
     fn qwen4_cublas_create(out_handle: *mut *mut c_void, workspace: *mut c_void, ws_bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cublas_destroy(handle: *mut c_void) -> c_int;
+    fn qwen4_gemv_bf16(
+        x: *const c_void, w: *const c_void, y: *mut c_void,
+        m: c_int, n: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
     fn qwen4_cublas_set_stream(handle: *mut c_void, stream: *mut c_void) -> c_int;
     fn qwen4_cublas_gemm(
         handle: *mut c_void, trans_w: c_int, x: *const c_void, w: *const c_void, y: *mut c_void,
@@ -1251,6 +1255,31 @@ pub fn stream_mix_verify_v(
         cuda_tensor(&dev, mixed, (tokens, hidden)),
         back.map(|b| cuda_tensor(&dev, b, (tokens, streams))),
     ))
+}
+
+/// Native `[N, K]` row-major BF16 GEMV (`y[M, N] = x[M, K] @ w[N, K]^T`, strict FP32 accumulation) (P2.7E).
+pub fn gemv_bf16(x: &Tensor, w_nk: &Tensor) -> Result<Tensor> {
+    let (x, w_nk) = (contig(x)?, contig(w_nk)?);
+    ensure!(x.dtype() == DType::BF16 && w_nk.dtype() == DType::BF16, "gemv_bf16 requires BF16 tensors");
+    let (m, k) = x.dims2()?;
+    let (n, wk) = w_nk.dims2()?;
+    ensure!(k == wk && m > 0 && n > 0 && k > 0, "gemv_bf16 shape mismatch: x={:?}, w={:?}", x.dims(), w_nk.dims());
+    let ((xs, xl), (ws, wl)) = (x.storage_and_layout(), w_nk.storage_and_layout());
+    let (xc, wc) = (as_cuda(&xs, "gemv_bf16")?, as_cuda(&ws, "gemv_bf16")?);
+    let dev = xc.device.clone();
+    check_same_device(&dev, &[wc], "gemv_bf16")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut y_slice = alloc_slice(&dev, DType::BF16, m * n)?;
+    {
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, DType::BF16)?;
+        let (wp, _gw) = storage_const_ptr(wc, wl, &stream, DType::BF16)?;
+        let (yp, _gy) = slice_mut_ptr(&mut y_slice, &stream);
+        let rc = unsafe { qwen4_gemv_bf16(xp, wp, yp, m as c_int, n as c_int, k as c_int, stream_ptr(&stream)) };
+        check_cuda(rc, "qwen4_gemv_bf16")?;
+    }
+    Ok(cuda_tensor(&dev, y_slice, (m, n)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -378,6 +378,9 @@ impl CudaMtpPlan {
         let gemm = |trans_w: c_int, x: u64, w: u64, y: u64, m_rows: usize, n_cols: usize, k_dim: usize| {
             cublas.gemm(trans_w, x, w, y, m_rows, n_cols, k_dim, dtype)
         };
+        let linear_nk = |x: u64, w_nk: u64, y: u64, m_rows: usize, n_cols: usize, k_dim: usize| {
+            cublas.linear_nk(x, w_nk, y, m_rows, n_cols, k_dim, dtype, raw_stream)
+        };
 
         let run_sm_v = |sm: &SmPtrs, h_ptr: u64, out_ptr: u64, back_ptr: *mut c_void, tokens: usize, prenormed: bool| -> Result<()> {
             let rc = unsafe {
@@ -436,15 +439,15 @@ impl CudaMtpPlan {
 
         // 1-token MTP draft layer body (fused StreamMix + add_back_hc_norm + full Attention + MoE + LM head + argmax).
         let emit_mtp_draft_step = |step_params_addr: u64, save_tail_0: bool, step_idx: usize| -> Result<()> {
-            gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
-            gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
+            linear_nk(p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
+            linear_nk(p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
             let rc_fuse = unsafe {
                 super::qwen4_mtp_fuse_add(dtype, p_e_proj as *const c_void, p_h_proj as *const c_void, p_h_a as *mut c_void, hidden as c_int, wide as c_int, raw_stream)
             };
             check_cuda(rc_fuse, "mtp_fuse_add")?;
 
             run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, p_sm_back as *mut c_void, false)?;
-            gemm(1, p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
+            linear_nk(p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
             let rc_a = unsafe {
                 super::qwen4_graph_attn_1tok(
                     dtype, step_params_addr as *const c_void, p_attn_proj as *const c_void, p_cos as *const c_void, p_sin as *const c_void,
@@ -463,11 +466,11 @@ impl CudaMtpPlan {
             if save_tail_0 {
                 memcpy_d2d_async(p_mtp_tail_per_step as *mut c_void, mtp_tail_ptr as *const c_void, cs.layout.attn_tail_bytes, raw_stream)?;
             }
-            gemm(0, p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
+            linear_nk(p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
             run_add_back_hc_norm(p_h_a, p_h_b, &mtp_moe_in, 1)?;
 
             run_sm_1tok(&mtp_moe_in, p_h_b, p_layer_in as *mut c_void, p_sm_back as *mut c_void, true)?;
-            gemm(0, p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
+            linear_nk(p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
             let rc_moe = unsafe {
                 super::qwen4_moe_decode_fused(
                     dtype, p_layer_in as *const c_void, p_moe_router as *const c_void,
@@ -492,12 +495,12 @@ impl CudaMtpPlan {
         };
 
         // 1. Warm up every distinct cuBLAS GEMM shape on cap_stream before graph capture.
-        gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
-        gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
-        gemm(1, p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
-        gemm(1, p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
-        gemm(0, p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
-        gemm(0, p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
+        linear_nk(p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
+        linear_nk(p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
+        linear_nk(p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
+        linear_nk(p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
+        linear_nk(p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
+        linear_nk(p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
         gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
         let (mut w_rec, mut w_attn, mut w_moe) = (false, false, false);
         for l in &pinned.layers {
@@ -509,19 +512,19 @@ impl CudaMtpPlan {
                 MixerPtrs::Rec(r) if !w_rec => {
                     w_rec = true;
                     let proj_cols = 2 * r.key_heads * r.kd + 2 * r.heads * r.vd + 2 * r.heads;
-                    gemm(1, p_layer_in, r.in_proj_all, p_gdn_proj, v_tokens, proj_cols, hidden)?;
-                    gemm(0, p_gdn_gated, r.out_w, p_layer_out, v_tokens, hidden, r.heads * r.vd)?;
+                    linear_nk(p_layer_in, r.in_proj_all, p_gdn_proj, v_tokens, proj_cols, hidden)?;
+                    linear_nk(p_gdn_gated, r.out_w, p_layer_out, v_tokens, hidden, r.heads * r.vd)?;
                 }
                 MixerPtrs::Attn(a) if !w_attn => {
                     w_attn = true;
-                    gemm(1, p_layer_in, a.qkv_search_proj, p_attn_proj, v_tokens, a.proj_cols(), hidden)?;
-                    gemm(0, p_attn_out, a.out_w, p_layer_out, v_tokens, hidden, a.heads * a.dim)?;
+                    linear_nk(p_layer_in, a.qkv_search_proj, p_attn_proj, v_tokens, a.proj_cols(), hidden)?;
+                    linear_nk(p_attn_out, a.out_w, p_layer_out, v_tokens, hidden, a.heads * a.dim)?;
                 }
                 _ => {}
             }
             if !w_moe {
                 w_moe = true;
-                gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
+                linear_nk(p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
             }
         }
         gemm(0, p_commit_last_hidden, pinned.lm_head_p, p_logits, v_tokens, vocab, hidden)?;
@@ -564,14 +567,14 @@ impl CudaMtpPlan {
                 )
             };
             check_cuda(rc_prep, "mtp_catchup_prep")?;
-            gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
-            gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
+            linear_nk(p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
+            linear_nk(p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
             let rc_fuse = unsafe {
                 super::qwen4_mtp_fuse_add(dtype, p_e_proj as *const c_void, p_h_proj as *const c_void, p_h_a as *mut c_void, hidden as c_int, wide as c_int, raw_stream)
             };
             check_cuda(rc_fuse, "mtp_catchup_fuse_add")?;
             run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, std::ptr::null_mut(), false)?;
-            gemm(1, p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
+            linear_nk(p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
             let rc_kv = unsafe {
                 super::qwen4_graph_attn_kv_only_1tok(
                     dtype, step_p_addr as *const c_void, p_attn_proj as *const c_void,
@@ -637,7 +640,7 @@ impl CudaMtpPlan {
                 match &l.mixer {
                     MixerPtrs::Rec(r) => {
                         let proj_cols = 2 * r.key_heads * r.kd + 2 * r.heads * r.vd + 2 * r.heads;
-                        gemm(1, p_layer_in, r.in_proj_all, p_gdn_proj, v_tokens, proj_cols, hidden)?;
+                        linear_nk(p_layer_in, r.in_proj_all, p_gdn_proj, v_tokens, proj_cols, hidden)?;
                         let mem_ptr = (act_base + cs.layout.rec_mem_offsets[r.rec_idx] as u64) as *mut f32;
                         let conv_ptr = (act_base + cs.layout.rec_conv_offsets[r.rec_idx] as u64) as *mut c_void;
                         let commit_qkv_ptr = (p_commit_gdn_qkv + r.rec_idx as u64 * gdn_layer_qkv_bytes) as *mut c_void;
@@ -653,10 +656,10 @@ impl CudaMtpPlan {
                             )
                         };
                         check_cuda(rc_gdn, "verify_gdn_v")?;
-                        gemm(0, p_gdn_gated, r.out_w, p_layer_out, v_tokens, hidden, r.heads * r.vd)?;
+                        linear_nk(p_gdn_gated, r.out_w, p_layer_out, v_tokens, hidden, r.heads * r.vd)?;
                     }
                     MixerPtrs::Attn(a) => {
-                        gemm(1, p_layer_in, a.qkv_search_proj, p_attn_proj, v_tokens, a.proj_cols(), hidden)?;
+                        linear_nk(p_layer_in, a.qkv_search_proj, p_attn_proj, v_tokens, a.proj_cols(), hidden)?;
                         let k_ptr = (k_base + (a.attn_idx * cs.layout.kv_layer_bytes) as u64) as *mut c_void;
                         let v_ptr = (v_base + (a.attn_idx * cs.layout.kv_layer_bytes) as u64) as *mut c_void;
                         let idx_ptr = (idx_base + (a.attn_idx * cs.layout.index_layer_elems * 4) as u64) as *mut f32;
@@ -678,14 +681,14 @@ impl CudaMtpPlan {
                             )
                         };
                         check_cuda(rc_a, "verify_attn_v")?;
-                        gemm(0, p_attn_out, a.out_w, p_layer_out, v_tokens, hidden, a.heads * a.dim)?;
+                        linear_nk(p_attn_out, a.out_w, p_layer_out, v_tokens, hidden, a.heads * a.dim)?;
                     }
                 }
                 run_add_back_hc_norm(cur_h, alt_h, &l.moe_in, v_tokens)?;
                 std::mem::swap(&mut cur_h, &mut alt_h);
 
                 run_sm_v(&l.moe_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens, true)?;
-                gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
+                linear_nk(p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
                 let rc_moe = unsafe {
                     super::qwen4_verify_moe_v(
                         dtype, p_layer_in as *const c_void, p_moe_router as *const c_void,

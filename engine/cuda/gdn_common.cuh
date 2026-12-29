@@ -4,41 +4,79 @@
 
 namespace qwen4 {
 
-// Coalesced HBM -> register load of S[h, kd, vd] for a (16, 16) block (kd <= 128).
-__device__ __forceinline__ void gdn_load_state_16x16(
+__device__ __forceinline__ bool is_aligned8(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u;
+}
+
+// Coalesced 128-byte (16 tx * float2 = 32 vd cols) HBM -> register load of S[h, kd, vd] for a (16, 16) block (kd <= 128).
+__device__ __forceinline__ void gdn_load_state_16x32(
     const float* __restrict__ state_in,
     size_t h_off,
     int kd,
     int vd,
-    int v,
+    int v0,
     int ty,
-    float s_reg[8]
+    float2 s_reg[8]
 ) {
-    if (v < vd) {
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            const int k = ty + m * 16;
-            s_reg[m] = (k < kd) ? state_in[h_off + static_cast<size_t>(k) * vd + v] : 0.0f;
-        }
-    }
-}
-
-// Coalesced register -> HBM store of S[h, kd, vd] for a (16, 16) block (kd <= 128).
-__device__ __forceinline__ void gdn_store_state_16x16(
-    float* __restrict__ state_out,
-    size_t h_off,
-    int kd,
-    int vd,
-    int v,
-    int ty,
-    const float s_reg[8]
-) {
-    if (v < vd) {
+    const bool vec2 = ((vd & 1) == 0) && is_aligned8(state_in + h_off);
+    if (vec2 && v0 < vd) {
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const int k = ty + m * 16;
             if (k < kd) {
-                state_out[h_off + static_cast<size_t>(k) * vd + v] = s_reg[m];
+                s_reg[m] = *reinterpret_cast<const float2*>(state_in + h_off + static_cast<size_t>(k) * vd + v0);
+            } else {
+                s_reg[m] = make_float2(0.0f, 0.0f);
+            }
+        }
+    } else if (v0 < vd) {
+        const bool has_v1 = (v0 + 1 < vd);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int k = ty + m * 16;
+            if (k < kd) {
+                const size_t off = h_off + static_cast<size_t>(k) * vd + v0;
+                s_reg[m] = make_float2(state_in[off], has_v1 ? state_in[off + 1] : 0.0f);
+            } else {
+                s_reg[m] = make_float2(0.0f, 0.0f);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            s_reg[m] = make_float2(0.0f, 0.0f);
+        }
+    }
+}
+
+// Coalesced 128-byte (16 tx * float2 = 32 vd cols) register -> HBM store of S[h, kd, vd] for a (16, 16) block (kd <= 128).
+__device__ __forceinline__ void gdn_store_state_16x32(
+    float* __restrict__ state_out,
+    size_t h_off,
+    int kd,
+    int vd,
+    int v0,
+    int ty,
+    const float2 s_reg[8]
+) {
+    const bool vec2 = ((vd & 1) == 0) && is_aligned8(state_out + h_off);
+    if (vec2 && v0 < vd) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int k = ty + m * 16;
+            if (k < kd) {
+                *reinterpret_cast<float2*>(state_out + h_off + static_cast<size_t>(k) * vd + v0) = s_reg[m];
+            }
+        }
+    } else if (v0 < vd) {
+        const bool has_v1 = (v0 + 1 < vd);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int k = ty + m * 16;
+            if (k < kd) {
+                const size_t off = h_off + static_cast<size_t>(k) * vd + v0;
+                state_out[off] = s_reg[m].x;
+                if (has_v1) state_out[off + 1] = s_reg[m].y;
             }
         }
     }
@@ -113,11 +151,12 @@ __device__ __forceinline__ void gdn_prep_qk_gb_16x16(
     __syncthreads();
 }
 
-// Single rank-1 DeltaNet update on register-resident S_reg[8] in a (16, 16) block.
-// When `ComputeY` is true, also computes and writes `y_dst[v] = q^T S_new[:, v]`.
+// Single rank-1 DeltaNet update on register-resident float2 S_reg[8] in a (16, 16) block (32 vd cols/block).
+// Uses warp-assisted 4-step parallel tree reduction across ty = 0..15 (1 __syncthreads() per reduction).
+// When `ComputeY` is true, also computes and writes `y_dst[v0..v0+1] = q^T S_new[:, v0..v0+1]`.
 template <bool ComputeY>
-__device__ __forceinline__ void gdn_rank1_step_16x16(
-    float s_reg[8],
+__device__ __forceinline__ void gdn_rank1_step_16x32(
+    float2 s_reg[8],
     const float s_q[128],
     const float s_k[128],
     const float* __restrict__ v_row,
@@ -127,62 +166,96 @@ __device__ __forceinline__ void gdn_rank1_step_16x16(
     int vd,
     int tx,
     int ty,
-    int v,
+    int v0,
     float* __restrict__ y_dst
 ) {
-    __shared__ float s_red[16][17];
-    __shared__ float s_written[16];
+    __shared__ float2 s_red[8][17];
+    __shared__ float2 s_written[16];
+    const int tid = ty * 16 + tx;
+    const bool has_v1 = (v0 + 1 < vd);
 
-    float pred_part = 0.0f;
-    if (v < vd) {
+    float2 pred_part = make_float2(0.0f, 0.0f);
+    if (v0 < vd) {
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const int k = ty + m * 16;
             if (k < kd) {
-                const float sk = g * s_reg[m];
+                const float2 sk = make_float2(g * s_reg[m].x, g * s_reg[m].y);
                 s_reg[m] = sk;
-                pred_part = fmaf(s_k[k], sk, pred_part);
+                const float kk = s_k[k];
+                pred_part.x = fmaf(kk, sk.x, pred_part.x);
+                pred_part.y = fmaf(kk, sk.y, pred_part.y);
             }
         }
     }
-    s_red[ty][tx] = pred_part;
-    __syncthreads();
 
-    if (ty == 0 && v < vd) {
-        float pred = 0.0f;
-        #pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            pred += s_red[r][tx];
-        }
-        s_written[tx] = beta * (v_row[v] - pred);
+    // Step 1: fold adjacent ty pairs (2w, 2w+1) inside each warp via xor-16 shuffle.
+    pred_part.x += __shfl_xor_sync(0xffffffffu, pred_part.x, 16);
+    pred_part.y += __shfl_xor_sync(0xffffffffu, pred_part.y, 16);
+    if ((ty & 1) == 0) {
+        s_red[ty >> 1][tx] = pred_part;
     }
     __syncthreads();
 
-    float y_part = 0.0f;
-    if (v < vd) {
-        const float w = s_written[tx];
+    // Steps 2-4: parallel tree reduction across the 8 warp sums inside warp 0 (ty == 0 & ty == 1).
+    if (tid < 32) {
+        const int base_w = ty * 4;
+        const float2 a = s_red[base_w][tx];
+        const float2 b = s_red[base_w + 1][tx];
+        const float2 c = s_red[base_w + 2][tx];
+        const float2 d = s_red[base_w + 3][tx];
+        float sx = (a.x + b.x) + (c.x + d.x);
+        float sy = (a.y + b.y) + (c.y + d.y);
+        sx += __shfl_xor_sync(0xffffffffu, sx, 16);
+        sy += __shfl_xor_sync(0xffffffffu, sy, 16);
+        if (ty == 0 && v0 < vd) {
+            const float w0 = beta * (v_row[v0] - sx);
+            const float w1 = has_v1 ? (beta * (v_row[v0 + 1] - sy)) : 0.0f;
+            s_written[tx] = make_float2(w0, w1);
+        }
+    }
+    __syncthreads();
+
+    float2 y_part = make_float2(0.0f, 0.0f);
+    if (v0 < vd) {
+        const float2 w = s_written[tx];
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const int k = ty + m * 16;
             if (k < kd) {
-                const float sn = fmaf(s_k[k], w, s_reg[m]);
+                const float kk = s_k[k];
+                const float2 sn = make_float2(fmaf(kk, w.x, s_reg[m].x), fmaf(kk, w.y, s_reg[m].y));
                 s_reg[m] = sn;
                 if constexpr (ComputeY) {
-                    y_part = fmaf(s_q[k], sn, y_part);
+                    const float qk = s_q[k];
+                    y_part.x = fmaf(qk, sn.x, y_part.x);
+                    y_part.y = fmaf(qk, sn.y, y_part.y);
                 }
             }
         }
     }
+
     if constexpr (ComputeY) {
-        s_red[ty][tx] = y_part;
+        y_part.x += __shfl_xor_sync(0xffffffffu, y_part.x, 16);
+        y_part.y += __shfl_xor_sync(0xffffffffu, y_part.y, 16);
+        if ((ty & 1) == 0) {
+            s_red[ty >> 1][tx] = y_part;
+        }
         __syncthreads();
-        if (ty == 0 && v < vd) {
-            float y_val = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < 16; ++r) {
-                y_val += s_red[r][tx];
+        if (tid < 32) {
+            const int base_w = ty * 4;
+            const float2 a = s_red[base_w][tx];
+            const float2 b = s_red[base_w + 1][tx];
+            const float2 c = s_red[base_w + 2][tx];
+            const float2 d = s_red[base_w + 3][tx];
+            float sx = (a.x + b.x) + (c.x + d.x);
+            float sy = (a.y + b.y) + (c.y + d.y);
+            sx += __shfl_xor_sync(0xffffffffu, sx, 16);
+            sy += __shfl_xor_sync(0xffffffffu, sy, 16);
+            if (ty == 0 && v0 < vd) {
+                y_dst[v0] = sx;
+                if (has_v1) y_dst[v0 + 1] = sy;
             }
-            y_dst[v] = y_val;
         }
     }
 }

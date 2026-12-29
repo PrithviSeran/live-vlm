@@ -190,6 +190,28 @@ impl CublasHandle {
             "qwen4_cublas_gemm",
         )
     }
+
+    /// Native `[N, K]` linear projection (`y[m, n] = x[m, k] @ w_nk[n, k]^T`):
+    /// dispatches small-M BF16 (`1 <= m <= 8`) to our high-bandwidth `qwen4_gemv_bf16` kernel
+    /// and falls back to cuBLAS `trans_w = 1` for F32 / unaligned / `m > 8`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_nk(
+        &self, x: u64, w_nk: u64, y: u64, m: usize, n: usize, k: usize, dtype: DType, stream: *mut c_void,
+    ) -> Result<()> {
+        if dtype == DType::BF16 && (1..=8).contains(&m) && (k & 7) == 0 && (x & 15) == 0 && (w_nk & 15) == 0 {
+            check_cuda(
+                unsafe {
+                    super::qwen4_gemv_bf16(
+                        x as *const c_void, w_nk as *const c_void, y as *mut c_void,
+                        m as c_int, n as c_int, k as c_int, stream,
+                    )
+                },
+                "qwen4_gemv_bf16",
+            )
+        } else {
+            self.gemm(1, x, w_nk, y, m, n, k, dtype)
+        }
+    }
 }
 
 impl Drop for CublasHandle {
@@ -759,6 +781,9 @@ impl CudaDecodePlan {
             let gemm1 = |trans_w: c_int, x: u64, w: u64, y: u64, n: usize, k: usize| {
                 cublas.gemm(trans_w, x, w, y, 1, n, k, dtype)
             };
+            let linear1_nk = |x: u64, w_nk: u64, y: u64, n: usize, k: usize| {
+                cublas.linear_nk(x, w_nk, y, 1, n, k, dtype, raw_stream)
+            };
 
             // 1. Warm up every distinct cuBLAS GEMM shape before capture (caches cuBLASLt heuristics).
             let (mut warmed_rec, mut warmed_attn, mut warmed_moe, mut warmed_ngram) = (false, false, false, false);
@@ -773,19 +798,19 @@ impl CudaDecodePlan {
                 match &l.mixer {
                     MixerPtrs::Rec(r) if !warmed_rec => {
                         let (qkv, z) = (2 * r.key_heads * r.kd + r.heads * r.vd, r.heads * r.vd);
-                        gemm1(1, p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
-                        gemm1(0, p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
+                        linear1_nk(p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
+                        linear1_nk(p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
                         warmed_rec = true;
                     }
                     MixerPtrs::Attn(a) if !warmed_attn => {
-                        gemm1(1, p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
-                        gemm1(0, p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
+                        linear1_nk(p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
+                        linear1_nk(p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
                         warmed_attn = true;
                     }
                     _ => {}
                 }
                 if !warmed_moe {
-                    gemm1(0, p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
+                    linear1_nk(p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
                     warmed_moe = true;
                 }
             }
@@ -887,7 +912,7 @@ impl CudaDecodePlan {
                     match &l.mixer {
                         MixerPtrs::Rec(r) => {
                             let (qkv, z) = (2 * r.key_heads * r.kd + r.heads * r.vd, r.heads * r.vd);
-                            gemm1(1, p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
+                            linear1_nk(p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
                             let mem_ptr = (act_base + state.layout.rec_mem_offsets[r.rec_idx] as u64) as *mut c_void;
                             let conv_ptr = if r.kernel_size > 1 {
                                 (act_base + state.layout.rec_conv_offsets[r.rec_idx] as u64) as *mut c_void
@@ -903,10 +928,10 @@ impl CudaDecodePlan {
                                 )
                             };
                             check_cuda(rc, "graph_gdn")?;
-                            gemm1(0, p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
+                            linear1_nk(p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
                         }
                         MixerPtrs::Attn(a) => {
-                            gemm1(1, p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
+                            linear1_nk(p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
                             let k_ptr = (k_base + (a.attn_idx * state.layout.kv_layer_bytes) as u64) as *mut c_void;
                             let v_ptr = (v_base + (a.attn_idx * state.layout.kv_layer_bytes) as u64) as *mut c_void;
                             let idx_ptr = (idx_base + (a.attn_idx * state.layout.index_layer_elems * 4) as u64) as *mut f32;
@@ -923,7 +948,7 @@ impl CudaDecodePlan {
                                 )
                             };
                             check_cuda(rc, "graph_attn_1tok")?;
-                            gemm1(0, p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
+                            linear1_nk(p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
                         }
                     }
 
@@ -932,7 +957,7 @@ impl CudaDecodePlan {
                     std::mem::swap(&mut cur_h, &mut alt_h);
 
                     run_sm(&l.moe_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void, true)?;
-                    gemm1(0, p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
+                    linear1_nk(p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
                     let rc_moe = unsafe {
                         super::qwen4_moe_decode_fused(
                             dtype, p_mixed as *const c_void, p_moe_router as *const c_void,
