@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
-    let (mut ears, mut answers, mut once, mut live, mut regions) = (None, None, false, false, false);
+    let (mut ears, mut answers, mut once, mut live, mut quiet_idle, mut regions) = (None, None, false, false, false, false);
     let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (None, None, None, false, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
@@ -60,6 +60,10 @@ fn main() -> Result<()> {
         }
         if a == "--live" {
             live = true;
+            continue;
+        }
+        if a == "--quiet-idle" {
+            quiet_idle = true;
             continue;
         }
         if a == "--voice-mode" {
@@ -114,6 +118,9 @@ fn main() -> Result<()> {
         }
     }
     let mut set = if live { Settings::default().with_live() } else { Settings::default() };
+    if quiet_idle {
+        set.quiet_when_idle = true;
+    }
     if regions {
         set.frame_mode = FrameMode::Regions;
     }

@@ -1399,7 +1399,8 @@ fn live_holds_frames_while_speaking_and_stays_quiet_when_idle() {
             "</think>Unprompted!<|im_end|>".into()
         }
     });
-    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.quiet_when_idle = true;
     let mut r = Run::set(mind, &c, events, None, set).with_a_client();
     // Before speech starts: baseline Frame 0 warmed, idle motion ignored, zero openings.
     r.until(1.9);
@@ -1520,7 +1521,8 @@ fn live_forces_full_screen_refresh_on_user_turn_after_crops_and_every_n_crops() 
             format!("</think><tool_call>{}</tool_call><|im_end|>", Action::Click((120, 120)).call_in(Some(0)))
         }
     });
-    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.quiet_when_idle = true;
     let mut r = Run::set(mind, &c, events, None, set).with_a_client();
     r.until(8.0);
     let t = r.stream.mind.transcript();
@@ -1593,7 +1595,8 @@ fn live_diff_threshold_ignores_faint_global_vibrancy_jitter() {
     }
     let events = vec![shows(0.0, base), typed(0.5, "What changed?"), shows(0.4, Arc::new(jittered))];
     let mind = scripted(&c, Speeds::TARGET, |_| "</think>A small bar appeared.<|im_end|>".into());
-    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.quiet_when_idle = true;
     let mut r = Run::set(mind, &c, events, None, set).with_a_client();
     r.until(4.0);
 
@@ -2339,7 +2342,8 @@ fn wait_tool_pauses_internally_without_client_action_and_bounds_repeats() {
             format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Wait(1200).call())
         }
     });
-    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.quiet_when_idle = true;
     let mut r = Run::set(mind, &c, events, None, set).with_a_client();
     r.until(6.0);
 
@@ -2535,20 +2539,16 @@ fn client_native_zoom_delivers_crop_and_falls_back_cleanly_on_refused() {
 }
 
 #[test]
-fn live_watch_tracks_continuous_frames_across_silent_turns_and_stops_on_command() {
+fn always_live_reacts_to_screen_changes_without_keywords_and_rewinds_silent_turns() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let c = Clock::default();
     let turns = Arc::new(AtomicUsize::new(0));
     let turns_c = turns.clone();
     let mind = scripted(&c, Speeds::TARGET, move |ctx| {
         let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
-        let body = after_system(ctx);
-        if body.contains("stop watching") {
-            return format!("{pre}Stopped watching.<|im_end|>");
-        }
         let n = turns_c.fetch_add(1, Ordering::SeqCst);
         match n {
-            // Turn 0 (user prompt): draw initial label "2".
+            // Turn 0 (ordinary prompt, ZERO watch keywords): draw initial label "2".
             0 => {
                 let draw = Action::CanvasDraw(engine::action::CanvasDraw {
                     shape: "text".into(),
@@ -2559,9 +2559,9 @@ fn live_watch_tracks_continuous_frames_across_silent_turns_and_stops_on_command(
                 });
                 format!("{pre}<tool_call>{}</tool_call><|im_end|>", draw.call())
             }
-            // Turn 1 (frame after draw, fingers still 2): emit [silent] with 0 tool calls — previously killed active!
+            // Turn 1 (frame after draw, unchanged): emit [silent] with 0 tool calls.
             1 => format!("{pre}[silent]<|im_end|>"),
-            // Turn 2 (user changes fingers later without speaking): updates label to "5" automatically!
+            // Turn 2 (later meaningful screen change with NO voice prompt): updates label to "5"!
             2 => {
                 let draw = Action::CanvasDraw(engine::action::CanvasDraw {
                     shape: "text".into(),
@@ -2572,69 +2572,74 @@ fn live_watch_tracks_continuous_frames_across_silent_turns_and_stops_on_command(
                 });
                 format!("{pre}<tool_call>{}</tool_call><|im_end|>", draw.call())
             }
+            // Subsequent background screen change: stays cleanly [silent] with zero speech.
             _ => format!("{pre}[silent]<|im_end|>"),
         }
     });
 
     let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
-    set.watch_min_squares = 4;
+    assert!(!set.quiet_when_idle, "with_live() must be always-live by default");
+    set.passive_min_squares = 4;
     let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
     let f0 = screen(&[]);
     let f1 = screen(&[(200, 200, 220), (300, 200, 220)]);
     let f2 = screen(&[(200, 200, 220), (300, 200, 220), (500, 400, 240), (600, 400, 240)]);
     let f3 = screen(&[(800, 200, 240), (800, 400, 240)]);
 
+    // Frame 0 warms silently without triggering an unprompted opening on connect.
     s.deliver(Event::Frame(Frame { at: 0.0, image: f0 }), 0.0).unwrap();
-    s.deliver(Event::Typed("Watch my fingers and update the label on your own.".into()), 0.1).unwrap();
+    for step in 0..40 {
+        s.step(0.01 * step as f64).unwrap();
+    }
+    assert_eq!(turns.load(Ordering::SeqCst), 0, "Frame 0 warmup must not blurt on connect");
 
-    let mut now = 0.1;
+    // Ordinary prompt with NO special "watch" keywords.
+    s.deliver(Event::Typed("Label the fingers.".into()), 0.5).unwrap();
+
+    let mut now = 0.5;
     let mut drawn: Vec<String> = vec![];
+    let mut quiet_outs = 0usize;
     let mut sent_f1 = false;
     let mut sent_f2 = false;
-    let mut sent_stop = false;
     let mut sent_f3 = false;
-    let mut turns_after_stop = 0usize;
 
     for _ in 0..8000 {
         let (worked, out) = s.step(now).unwrap();
         for o in out {
-            if let Out::Act { id, action: Action::CanvasDraw(d) } = o {
-                if let Some(txt) = d.text {
-                    drawn.push(txt);
+            match o {
+                Out::Act { id, action: Action::CanvasDraw(d) } => {
+                    if let Some(txt) = d.text {
+                        drawn.push(txt);
+                    }
+                    s.deliver(
+                        Event::PerformedOutput { id, at: now + 0.02, output: "drew text #draw-1".into() },
+                        now + 0.02,
+                    )
+                    .unwrap();
                 }
-                s.deliver(
-                    Event::PerformedOutput { id, at: now + 0.02, output: "drew text #draw-1".into() },
-                    now + 0.02,
-                )
-                .unwrap();
+                Out::Quiet => quiet_outs += 1,
+                _ => {}
             }
         }
-        if drawn.len() == 1 && !sent_f1 && now > 1.0 {
-            // Unchanged fingers after draw -> triggers turn 1 ([silent], 0 tool calls).
+        if drawn.len() == 1 && !sent_f1 && now > 1.5 {
             sent_f1 = true;
             s.deliver(Event::Frame(Frame { at: now, image: f1.clone() }), now).unwrap();
         }
-        if sent_f1 && turns.load(Ordering::SeqCst) >= 2 && !sent_f2 && now > 3.0 {
-            // Later finger change with NO user speech -> Live Watch must wake and draw "5"!
+        if sent_f1 && turns.load(Ordering::SeqCst) >= 2 && !sent_f2 && now > 3.5 {
             sent_f2 = true;
             s.deliver(Event::Frame(Frame { at: now, image: f2.clone() }), now).unwrap();
         }
-        if drawn.len() == 2 && !sent_stop && now > 5.0 {
-            sent_stop = true;
-            s.deliver(Event::Typed("Okay, stop watching.".into()), now).unwrap();
-        }
-        if sent_stop && !sent_f3 && now > 7.0 {
+        if drawn.len() == 2 && !sent_f3 && now > 5.5 {
             sent_f3 = true;
-            turns_after_stop = turns.load(Ordering::SeqCst);
             s.deliver(Event::Frame(Frame { at: now, image: f3.clone() }), now).unwrap();
         }
-        if sent_f3 && now > 9.0 && !worked {
+        if sent_f3 && now > 8.0 && !worked {
             break;
         }
         now += if worked { 0.005 } else { 0.05 };
     }
-    assert_eq!(drawn, vec!["2", "5"], "Live Watch must survive a [silent] zero-action turn and react to later frames");
-    assert_eq!(turns.load(Ordering::SeqCst), turns_after_stop, "frames after 'stop watching' must stay idle");
+    assert_eq!(drawn, vec!["2", "5"], "always-live engine must react to later screen changes with zero watch keywords");
+    assert!(quiet_outs >= 2, "routine unchanged/background frames must cleanly emit Out::Quiet via [silent], got {quiet_outs}");
 }
 
 #[test]
