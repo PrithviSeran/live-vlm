@@ -291,6 +291,11 @@ pub struct Settings {
     /// When true, `Action::Zoom` requests a native-resolution crop from the connected client via `Out::Zoom`
     /// (falling back seamlessly to local `shown.crop_and_scale_box` if the client refuses).
     pub client_native_zoom: bool,
+    /// Continuous Live Watch duration in seconds after a user watch request or live canvas draw (`0.0` disables).
+    /// While armed, screen changes continue waking the model across `calls == 0` / `[silent]` turns.
+    pub watch_ttl_s: f64,
+    /// Minimum changed 32×32 squares required to wake the model on passive Live Watch frames (`0` allows any change).
+    pub watch_min_squares: usize,
 }
 
 impl Default for Settings {
@@ -318,15 +323,18 @@ impl Default for Settings {
             silent_sentinel: false,
             allow_zoom: false,
             client_native_zoom: false,
+            watch_ttl_s: 0.0,
+            watch_min_squares: 0,
         }
     }
 }
 
 impl Settings {
-    /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, repeat-loop protection,
-    /// periodic full-screen refreshes, advancing sawtooth compaction (16K idle / 26K hard / 12K Upper Sash — safely
-    /// bounded inside the 32,768-token static CUDA/MLX KV slabs while preserving multi-minute visual memory and
-    /// long-horizon text episodes natively), and concise follow-up thinking so the model can verify each action.
+    /// Live-desktop guards: perceptual diff threshold, unbroken spoken turns, idle standby, continuous Live Watch
+    /// for active monitoring/canvas tasks, repeat-loop protection, periodic full-screen refreshes, advancing sawtooth
+    /// compaction (16K idle / 26K hard / 12K Upper Sash — safely bounded inside the 32,768-token static CUDA/MLX KV
+    /// slabs while preserving multi-minute visual memory and long-horizon text episodes natively), and concise
+    /// follow-up thinking so the model can verify each action.
     pub fn with_live(mut self) -> Self {
         self.diff_threshold = 5.0;
         self.target_change = 24.0;
@@ -340,6 +348,8 @@ impl Settings {
         self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
         self.full_refresh_every = 12;
         self.silent_sentinel = true;
+        self.watch_ttl_s = 120.0;
+        self.watch_min_squares = 10;
         self
     }
 }
@@ -497,6 +507,11 @@ pub struct Stream<M: Mind> {
     asked: bool,
     /// A user task is currently in flight (used when `set.quiet_when_idle` is enabled).
     active: bool,
+    /// Continuous Live Watch deadline: while `now < deadline`, visual changes keep waking the model across no-action
+    /// / `[silent]` turns (e.g., live Photo Booth counting, screen monitoring, real-time canvas annotation).
+    watch_until: Option<f64>,
+    /// Earliest timestamp for the next passive Live Watch frame read after a zero-action / `[silent]` turn.
+    watch_cooldown_until: f64,
     /// Recent resolved actions since the last user input (used to catch both single-action repeats and 2..=5-step cycles).
     recent_actions: VecDeque<Action>,
     /// Active repeated cycle (1..=5 actions) after the first nudge; emitting any action in it stops the loop immediately.
@@ -602,6 +617,8 @@ impl<M: Mind> Stream<M> {
             news: false,
             asked: false,
             active: false,
+            watch_until: None,
+            watch_cooldown_until: f64::NEG_INFINITY,
             recent_actions: VecDeque::new(),
             repeat_cycle: vec![],
             loop_compact_pending: false,
@@ -664,7 +681,7 @@ impl<M: Mind> Stream<M> {
                 // The newest picture is all that is needed: whatever an older one showed and this one still shows is
                 // in the difference from what the model has read.
                 if (self.set.hold_frames_while_hearing && self.hearing)
-                    || (self.set.quiet_when_idle && !self.active && self.shown.has().is_some())
+                    || (self.set.quiet_when_idle && !self.active && !self.is_watching(now) && self.shown.has().is_some())
                 {
                     self.dropped_frames += self.encoded.take().is_some() as usize;
                 }
@@ -699,7 +716,7 @@ impl<M: Mind> Stream<M> {
                         self.push_conversation(format!("Tool output: {note}"));
                     }
                     self.results.push_back((!clipped.is_empty()).then_some(clipped));
-                    let wait = if self.last_action_nonblocking { self.set.patience.min(0.12) } else { self.set.patience };
+                    let wait = if self.last_action_nonblocking { self.set.patience.min(0.25) } else { self.set.patience };
                     let deadline = now + wait;
                     self.settle = Some(self.settle.map_or(deadline, |prev| prev.max(deadline)));
                     if self.pending.is_empty()
@@ -853,7 +870,7 @@ impl<M: Mind> Stream<M> {
         }
         self.deliver(Event::Frame(frame), now)?;
         self.looked = false;
-        while self.read_frame()? {}
+        while self.read_frame(now)? {}
         self.news = false;
         self.looked = false;
         self.settle = None;
@@ -883,9 +900,84 @@ impl<M: Mind> Stream<M> {
         }
     }
 
+    /// Whether continuous Live Watch mode is currently armed at timestamp `now`.
+    fn is_watching(&self, now: f64) -> bool {
+        self.watch_until.is_some_and(|until| now < until)
+    }
+
+    /// Arms or disarms continuous Live Watch mode based on explicit user phrasing (e.g. "do it on your own",
+    /// "keep watching", "as I change..." vs "stop watching", "that's enough").
+    fn update_watch_from_user(&mut self, text: &str, now: f64) {
+        if self.set.watch_ttl_s <= 0.0 {
+            return;
+        }
+        let lower = text.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        const STOP_CUES: &[&str] = &[
+            "stop watching",
+            "stop tracking",
+            "stop counting",
+            "stop labeling",
+            "stop updating",
+            "stop monitoring",
+            "you can stop",
+            "that's enough",
+            "that is enough",
+            "never mind",
+            "nevermind",
+            "stop now",
+        ];
+        if lower == "stop" || lower == "stop." || STOP_CUES.iter().any(|c| lower.contains(c)) {
+            self.watch_until = None;
+            self.watch_cooldown_until = f64::NEG_INFINITY;
+            return;
+        }
+        const START_CUES: &[&str] = &[
+            "on your own",
+            "automatically",
+            "keep watching",
+            "keep going",
+            "keep tracking",
+            "keep counting",
+            "keep labeling",
+            "keep updating",
+            "as i ",
+            "whenever i",
+            "every time i",
+            "in real time",
+            "real-time",
+            "realtime",
+            "watch the ",
+            "watch my ",
+            "watch this",
+            "monitor ",
+            "track my ",
+            "label the number",
+            "count my ",
+            "count the fingers",
+            "without prompting",
+            "without me prompting",
+            "don't wait for me",
+            "do not wait for me",
+        ];
+        if START_CUES.iter().any(|c| lower.contains(c)) {
+            self.watch_until = Some(now + self.set.watch_ttl_s);
+            self.watch_cooldown_until = f64::NEG_INFINITY;
+        }
+    }
+
     /// When `step` has to be called again even if nothing arrives.
     pub fn wake(&self) -> Option<f64> {
-        self.settle.filter(|_| self.turn.is_none() && self.pending.is_empty() && !self.hearing && (!self.set.quiet_when_idle || self.active))
+        if self.turn.is_some() || !self.pending.is_empty() || self.hearing {
+            return None;
+        }
+        let mut t = self.settle.filter(|_| !self.set.quiet_when_idle || self.active || self.watch_until.is_some());
+        if !self.active && self.watch_until.is_some() && self.slot.is_some() && self.watch_cooldown_until.is_finite() {
+            t = Some(t.map_or(self.watch_cooldown_until, |prev| prev.min(self.watch_cooldown_until)));
+        }
+        t
     }
 
     fn work(&mut self, now: f64, out: &mut Vec<Out>) -> Result<bool> {
@@ -904,7 +996,7 @@ impl<M: Mind> Stream<M> {
             if !self.results.is_empty() && !self.hearing {
                 self.read_results()?;
             }
-            self.read_words()?;
+            self.read_words(now)?;
             return Ok(true);
         }
         if !in_peek && matches!(self.said.front(), Some(Said::Pause)) {
@@ -918,6 +1010,7 @@ impl<M: Mind> Stream<M> {
                     let ep_clipped = clip(spoken, 600);
                     let conv_clipped = clip(spoken, 360);
                     self.maybe_set_goal(&conv_clipped);
+                    self.update_watch_from_user(spoken, now);
                     self.ep_dialogue.push(EpisodeEntry::UserSpoken(ep_clipped));
                     self.push_conversation(format!("User (spoken): {conv_clipped}"));
                 }
@@ -955,7 +1048,7 @@ impl<M: Mind> Stream<M> {
                 self.open_peek(now)?;
                 return Ok(true);
             }
-            return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame() };
+            return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame(now) };
         }
         // 4. What came of its actions (wait for any in-flight native zoom request first so tool results stay in order).
         if !self.results.is_empty() && self.pending_zoom_req.is_none() {
@@ -1025,20 +1118,28 @@ impl<M: Mind> Stream<M> {
                 self.compact(true, now)?;
                 return Ok(true);
             }
-            if !self.active && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens && self.settle.is_none() {
+            if !self.active && !self.is_watching(now) && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens && self.settle.is_none() {
                 self.compact(false, now)?;
                 return Ok(true);
             }
-            if self.active && self.set.compact_hard_tokens > 0 && tokens >= self.set.compact_hard_tokens && settle_ready {
+            if (self.active || self.is_watching(now)) && self.set.compact_hard_tokens > 0 && tokens >= self.set.compact_hard_tokens && settle_ready {
                 self.compact(true, now)?;
                 return Ok(true);
             }
         }
-        let idle = self.set.quiet_when_idle && !self.active;
+        let watching = self.is_watching(now);
+        if !watching {
+            self.watch_until = None;
+        }
+        let idle = self.set.quiet_when_idle && !self.active && !watching;
         if idle && self.shown.has().is_some() {
             return Ok(false);
         }
-        if !self.looked && self.read_frame()? {
+        let passive_watch = watching && !self.active && !self.asked;
+        if passive_watch && now < self.watch_cooldown_until {
+            return Ok(false);
+        }
+        if !self.looked && self.read_frame(now)? {
             if (idle || self.suppress_idle_open) && self.shown.has().is_some() {
                 // Baseline Frame 0 warmed while idle (or right after idle compaction): stay quiet until user speaks.
                 (self.news, self.looked, self.suppress_idle_open) = (false, false, false);
@@ -1313,7 +1414,7 @@ impl<M: Mind> Stream<M> {
 
     /// Reads everything the user has typed and said up to now, in one go. Words that were said are marked as heard,
     /// and go in as they come: the model has read every word by the time the speaker pauses.
-    fn read_words(&mut self) -> Result<()> {
+    fn read_words(&mut self, now: f64) -> Result<()> {
         let mut ids = vec![];
         while let Some(Said::Typed(_) | Said::CanvasEvent { .. } | Said::Word(_)) = self.said.front() {
             match self.said.pop_front() {
@@ -1328,6 +1429,7 @@ impl<M: Mind> Stream<M> {
                     let ep_clipped = clip(&words, 600);
                     let clipped = clip(&words, 360);
                     self.maybe_set_goal(&clipped);
+                    self.update_watch_from_user(&words, now);
                     self.ep_dialogue.push(EpisodeEntry::User(ep_clipped));
                     self.push_conversation(format!("User: {clipped}"));
                     self.input(&mut ids, true);
@@ -1436,7 +1538,7 @@ impl<M: Mind> Stream<M> {
     /// Works out what the newest picture shows that the model has not read, or reads it. These are two pieces of work,
     /// so words can get in between. Returns false if there is nothing to do: no picture is waiting, it has to wait, or
     /// it shows the screen exactly as the model has it.
-    fn read_frame(&mut self) -> Result<bool> {
+    fn read_frame(&mut self, now: f64) -> Result<bool> {
         // A frame taken before the last action happened cannot show what the action did.
         let acted_at = self.acted_at;
         if let Some(ready) = self.encoded.take_if(|e| e.frame.at >= acted_at) {
@@ -1537,6 +1639,17 @@ impl<M: Mind> Stream<M> {
         if squares.is_empty() && !need_full {
             // The screen is as the model has it, perhaps again. There is nothing to read, and nothing was lost.
             self.shown = after;
+            return Ok(false);
+        }
+        // In passive Live Watch mode (waiting for the next visual change), ignore tiny micro-jitter (e.g. webcam sensor
+        // noise or menu-bar clock ticks) without advancing `self.shown` so gradual changes can accumulate cleanly.
+        if !first_frame
+            && !need_full
+            && !self.active
+            && !self.asked
+            && self.is_watching(now)
+            && squares.len() < self.set.watch_min_squares
+        {
             return Ok(false);
         }
         let items = match self.set.frame_mode {
@@ -1850,7 +1963,14 @@ impl<M: Mind> Stream<M> {
                                 turn.repeat_warned = true;
                                 out.push(Out::Cancelled(format!("repeated {}", action.short())));
                                 self.push_failed(format!("Repeated loop blocked: {desc}"));
-                                let msg = if period == 1 {
+                                let is_pointer = matches!(action, Action::Click(..) | Action::Double(..) | Action::Right(..) | Action::Drag(..));
+                                let msg = if period == 1 && is_pointer && self.set.allow_zoom {
+                                    format!(
+                                        "Not carried out: you already ran {} {} times in a row. Stop clicking that spot — call zoom around the target to inspect it closely, try a menu or keyboard shortcut, or stop and tell the user.",
+                                        action.short(),
+                                        limit
+                                    )
+                                } else if period == 1 {
                                     format!(
                                         "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
                                         action.short(),
@@ -1947,7 +2067,7 @@ impl<M: Mind> Stream<M> {
                                 // Native `wait` tool: pauses internally without sending any OS or canvas action.
                                 // If earlier client actions in the same turn are still pending, defer flushing the wait
                                 // result and timer until `pending` drains so tool-result order stays exact.
-                                self.repeat_cycle.clear();
+                                // Keep `repeat_cycle` intact across `wait` so waiting does not reset a blocked click loop.
                                 self.clear_pending_zooms(true);
                                 self.consecutive_zooms = 0;
                                 self.recent_actions.push_back(Action::Wait(ms));
@@ -1984,8 +2104,21 @@ impl<M: Mind> Stream<M> {
                                         self.held_keys = keys.clone();
                                         self.last_action_nonblocking = true;
                                     }
-                                    Action::CanvasDraw(_) | Action::Canvas(_) => {
+                                    Action::CanvasDraw(d) => {
                                         self.last_action_nonblocking = true;
+                                        if self.set.watch_ttl_s > 0.0 {
+                                            if d.shape.eq_ignore_ascii_case("clear") {
+                                                self.watch_until = None;
+                                            } else if !d.shape.eq_ignore_ascii_case("remove") {
+                                                self.watch_until = Some(now + self.set.watch_ttl_s.min(90.0));
+                                            }
+                                        }
+                                    }
+                                    Action::Canvas(c) => {
+                                        self.last_action_nonblocking = true;
+                                        if c.action.eq_ignore_ascii_case("clear") {
+                                            self.watch_until = None;
+                                        }
                                     }
                                     Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
                                         self.held_keys.clear();
@@ -2081,6 +2214,13 @@ impl<M: Mind> Stream<M> {
             self.recent_actions.clear();
             self.repeat_cycle.clear();
             self.active = false;
+            if self.is_watching(now) {
+                // Keep Live Watch armed across unchanged / `[silent]` turns with a brief pacing cooldown.
+                self.watch_cooldown_until = now + 0.65;
+            }
+        } else if turn.note.calls > 0 && self.is_watching(now) && self.set.watch_ttl_s > 0.0 {
+            self.watch_until = Some(now + self.set.watch_ttl_s);
+            self.watch_cooldown_until = f64::NEG_INFINITY;
         }
         self.openings.push(turn.note);
         self.looked = false;
@@ -2190,6 +2330,16 @@ impl<M: Mind> Stream<M> {
                 if let Some(hit) = check_limit(limit) {
                     return Some(hit);
                 }
+            }
+        }
+        // Sliding-window pointer repeat guard (checked AFTER periodic 2..=5 cycles so true multi-step oscillations
+        // keep their full cycle blocked): catches bouncing back to the same failed click/drag even with an interleaved
+        // click or wait in between (e.g. `click A -> click B -> click A -> click A`).
+        if matches!(next, Action::Click(..) | Action::Double(..) | Action::Right(..) | Action::Drag(..)) {
+            let window = n.min(6);
+            let hits = (0..window).filter(|&i| same_action_for_repeat(&self.recent_actions[n - 1 - i], next)).count();
+            if hits >= single_limit {
+                return Some((vec![next.clone()], hits, next.short()));
             }
         }
         None

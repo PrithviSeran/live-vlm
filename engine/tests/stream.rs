@@ -2533,3 +2533,158 @@ fn client_native_zoom_delivers_crop_and_falls_back_cleanly_on_refused() {
     }
     check_format(&t);
 }
+
+#[test]
+fn live_watch_tracks_continuous_frames_across_silent_turns_and_stops_on_command() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let c = Clock::default();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_c = turns.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("stop watching") {
+            return format!("{pre}Stopped watching.<|im_end|>");
+        }
+        let n = turns_c.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Turn 0 (user prompt): draw initial label "2".
+            0 => {
+                let draw = Action::CanvasDraw(engine::action::CanvasDraw {
+                    shape: "text".into(),
+                    id: Some("draw-1".into()),
+                    coordinate: Some((150, 300)),
+                    text: Some("2".into()),
+                    ..Default::default()
+                });
+                format!("{pre}<tool_call>{}</tool_call><|im_end|>", draw.call())
+            }
+            // Turn 1 (frame after draw, fingers still 2): emit [silent] with 0 tool calls — previously killed active!
+            1 => format!("{pre}[silent]<|im_end|>"),
+            // Turn 2 (user changes fingers later without speaking): updates label to "5" automatically!
+            2 => {
+                let draw = Action::CanvasDraw(engine::action::CanvasDraw {
+                    shape: "text".into(),
+                    id: Some("draw-1".into()),
+                    coordinate: Some((150, 300)),
+                    text: Some("5".into()),
+                    ..Default::default()
+                });
+                format!("{pre}<tool_call>{}</tool_call><|im_end|>", draw.call())
+            }
+            _ => format!("{pre}[silent]<|im_end|>"),
+        }
+    });
+
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.watch_min_squares = 4;
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    let f0 = screen(&[]);
+    let f1 = screen(&[(200, 200, 220), (300, 200, 220)]);
+    let f2 = screen(&[(200, 200, 220), (300, 200, 220), (500, 400, 240), (600, 400, 240)]);
+    let f3 = screen(&[(800, 200, 240), (800, 400, 240)]);
+
+    s.deliver(Event::Frame(Frame { at: 0.0, image: f0 }), 0.0).unwrap();
+    s.deliver(Event::Typed("Watch my fingers and update the label on your own.".into()), 0.1).unwrap();
+
+    let mut now = 0.1;
+    let mut drawn: Vec<String> = vec![];
+    let mut sent_f1 = false;
+    let mut sent_f2 = false;
+    let mut sent_stop = false;
+    let mut sent_f3 = false;
+    let mut turns_after_stop = 0usize;
+
+    for _ in 0..8000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            if let Out::Act { id, action: Action::CanvasDraw(d) } = o {
+                if let Some(txt) = d.text {
+                    drawn.push(txt);
+                }
+                s.deliver(
+                    Event::PerformedOutput { id, at: now + 0.02, output: "drew text #draw-1".into() },
+                    now + 0.02,
+                )
+                .unwrap();
+            }
+        }
+        if drawn.len() == 1 && !sent_f1 && now > 1.0 {
+            // Unchanged fingers after draw -> triggers turn 1 ([silent], 0 tool calls).
+            sent_f1 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f1.clone() }), now).unwrap();
+        }
+        if sent_f1 && turns.load(Ordering::SeqCst) >= 2 && !sent_f2 && now > 3.0 {
+            // Later finger change with NO user speech -> Live Watch must wake and draw "5"!
+            sent_f2 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f2.clone() }), now).unwrap();
+        }
+        if drawn.len() == 2 && !sent_stop && now > 5.0 {
+            sent_stop = true;
+            s.deliver(Event::Typed("Okay, stop watching.".into()), now).unwrap();
+        }
+        if sent_stop && !sent_f3 && now > 7.0 {
+            sent_f3 = true;
+            turns_after_stop = turns.load(Ordering::SeqCst);
+            s.deliver(Event::Frame(Frame { at: now, image: f3.clone() }), now).unwrap();
+        }
+        if sent_f3 && now > 9.0 && !worked {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(drawn, vec!["2", "5"], "Live Watch must survive a [silent] zero-action turn and react to later frames");
+    assert_eq!(turns.load(Ordering::SeqCst), turns_after_stop, "frames after 'stop watching' must stay idle");
+}
+
+#[test]
+fn sliding_window_pointer_repeat_catches_interleaved_click_and_nudges_zoom() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let c = Clock::default();
+    let step_idx = Arc::new(AtomicUsize::new(0));
+    let step_c = step_idx.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("call zoom around the target") {
+            return format!("{pre}I'll zoom in or use the menu.<|im_end|>");
+        }
+        // Pattern: click A, click B, click A, click A -> 3rd click A within 6-action window must trigger warning + zoom nudge!
+        let n = step_c.fetch_add(1, Ordering::SeqCst);
+        let pt = if n == 1 { (692, 555) } else { (822, 635) };
+        format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click(pt).call_in(Some(0)))
+    });
+
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.allow_zoom = true;
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    s.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    s.deliver(Event::Typed("Minimize the terminal window.".into()), 0.1).unwrap();
+
+    let mut now = 0.1;
+    let mut cancelled_repeat = false;
+    for _ in 0..6000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            match o {
+                Out::Act { id, .. } => {
+                    s.deliver(Event::Performed { id, at: now + 0.02 }, now + 0.02).unwrap();
+                    s.deliver(Event::Frame(Frame { at: now + 0.04, image: screen(&[((id as u16 % 6) * 120 + 100, 150, 220)]) }), now + 0.04)
+                        .unwrap();
+                }
+                Out::Cancelled(why) if why.contains("repeated") => {
+                    cancelled_repeat = true;
+                }
+                _ => {}
+            }
+        }
+        if cancelled_repeat && !worked && now > 4.0 {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert!(cancelled_repeat, "sliding-window pointer repeat should fire even with an interleaved click B");
+    let t = s.mind.transcript();
+    assert!(t.contains("call zoom around the target"), "pointer repeat warning should nudge zoom:\n{t}");
+    check_format(&t);
+}

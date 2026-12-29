@@ -51,6 +51,8 @@ struct State {
     full_turn: String,
     /// Last completed assistant spoken turn (prevents looping identical sentences).
     last_spoken: String,
+    /// Timestamp when `last_spoken` completed (duplicate suppression only applies within 6 s without cancel).
+    last_spoken_at: Option<Instant>,
     /// Whether this turn has already started speaking (at least one sentence dispatched).
     started_speaking: bool,
     /// Whether this turn is suppressed as a verbatim duplicate of `last_spoken`.
@@ -168,6 +170,7 @@ impl LocalVoice {
                 turn_buf: String::new(),
                 full_turn: String::new(),
                 last_spoken: String::new(),
+                last_spoken_at: None,
                 started_speaking: false,
                 suppress_dup: false,
                 in_turn: false,
@@ -195,13 +198,14 @@ impl LocalVoice {
         st.turn_buf.push_str(text);
         st.full_turn.push_str(text);
 
-        // Suppress verbatim-duplicate consecutive turns before dispatching audio.
+        // Suppress verbatim-duplicate consecutive turns only when back-to-back (< 6 s) with no user cancel in between.
+        let recent_dup = st.last_spoken_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
         if !st.started_speaking && !st.last_spoken.is_empty() {
             let cur = st.full_turn.trim();
-            if cur.len() >= 16 && st.last_spoken.starts_with(cur) {
+            if recent_dup && cur.len() >= 16 && st.last_spoken.starts_with(cur) {
                 st.suppress_dup = true;
                 return;
-            } else if st.suppress_dup && !st.last_spoken.starts_with(cur) {
+            } else if st.suppress_dup && (!recent_dup || !st.last_spoken.starts_with(cur)) {
                 st.suppress_dup = false;
             }
         }
@@ -227,10 +231,15 @@ impl LocalVoice {
             let full = st.full_turn.trim().to_string();
             if !full.is_empty() && st.started_speaking {
                 st.last_spoken = full;
+                st.last_spoken_at = Some(Instant::now());
             }
         }
         st.turn_buf.clear();
         st.full_turn.clear();
+        // If playback was cancelled by user speech/barge-in, the user may not have heard the prior turn — never
+        // suppress a future reply as a verbatim duplicate of a cancelled utterance.
+        st.last_spoken.clear();
+        st.last_spoken_at = None;
         st.in_turn = false;
         st.started_speaking = false;
         st.suppress_dup = false;
@@ -262,6 +271,10 @@ impl LocalVoice {
         }
         st.turn_buf.clear();
         st.full_turn.clear();
+        // If playback was cancelled by user speech/barge-in, the user may not have heard the prior turn — never
+        // suppress a future reply as a verbatim duplicate of a cancelled utterance.
+        st.last_spoken.clear();
+        st.last_spoken_at = None;
         st.in_turn = false;
         st.started_speaking = false;
         st.suppress_dup = false;
