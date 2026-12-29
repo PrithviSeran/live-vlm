@@ -194,11 +194,11 @@ impl Mind for Real {
     /// The encoder is given the squares that are sent and nothing around them, each at its place on the screen.
     /// Whether that reads as well as the whole screen does is not known until the real model is tried.
     fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Encoded> {
-        self.session.encode(&self.vision.prepare_only(image, squares)?)
+        self.session.encode_image(image, Some(squares))
     }
 
     fn encode_full(&mut self, image: &Image) -> Result<Encoded> {
-        self.session.encode(&self.vision.prepare(image)?)
+        self.session.encode_image(image, None)
     }
 
     fn sync_picture(&self, picture: &Encoded) -> Result<()> {
@@ -227,6 +227,10 @@ impl Mind for Real {
 
     fn mark(&mut self) -> SnapshotId {
         self.session.snapshot()
+    }
+
+    fn unmark(&mut self, mark: SnapshotId) {
+        self.session.release_snapshot(mark);
     }
 
     fn back(&mut self, to: SnapshotId) -> Result<()> {

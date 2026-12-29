@@ -20,6 +20,7 @@ struct DecodeStepParams {
     uint32_t token_id;
     uint32_t pos[3];
     int32_t past_len;
+    uint32_t last2[2];
 };
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
@@ -165,6 +166,24 @@ inline int next_pow2_clamped(int n, int max_t = 256) {
     int t = 32;
     while (t < n && t < max_t) t <<= 1;
     return t;
+}
+
+// Thread-safe cached check for Ampere+ (SM >= 80) BF16 WMMA support on the active CUDA device.
+inline bool device_supports_bf16_wmma() {
+    static int cache[64] = {};  // 0 = unknown, 1 = no, 2 = yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    if (dev < 64) {
+        const int v = __atomic_load_n(&cache[dev], __ATOMIC_RELAXED);
+        if (v != 0) return v == 2;
+    }
+    int major = 0;
+    const bool ok =
+        (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
+    if (dev < 64) {
+        __atomic_store_n(&cache[dev], ok ? 2 : 1, __ATOMIC_RELAXED);
+    }
+    return ok;
 }
 
 }  // namespace qwen4

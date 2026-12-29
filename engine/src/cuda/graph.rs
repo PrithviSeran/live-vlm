@@ -22,7 +22,9 @@ pub(super) struct DecodeStepParams {
     pub token_id: u32,
     pub pos: [u32; 3],
     pub past_len: i32,
+    pub last2: [u32; 2],
 }
+pub(super) const DECODE_PARAMS_LAST2_OFFSET: u64 = 20;
 
 // ---------------------------------------------------------------- Public Plan Specs
 
@@ -36,6 +38,17 @@ pub struct StreamMixSpec {
     pub eps: f64,
 }
 
+pub struct NgramGpuSpec {
+    pub gpu_parts: Vec<Tensor>,
+    pub part_rows: usize,
+    pub width: usize,
+    pub per_ngram: usize,
+    pub eos: u32,
+    pub multipliers: Vec<i64>,
+    pub sizes: Vec<i64>,
+    pub offsets: Vec<i64>,
+}
+
 pub struct NgramSpec {
     pub key_w: Tensor,
     pub val_w: Tensor,
@@ -47,6 +60,7 @@ pub struct NgramSpec {
     pub streams: usize,
     pub dilation: usize,
     pub eps: f64,
+    pub gpu_table: Option<NgramGpuSpec>,
 }
 
 pub struct RecurrentSpec {
@@ -189,6 +203,28 @@ impl CublasHandle {
             },
             "qwen4_cublas_gemm",
         )
+    }
+
+    /// Native `[N, K]` linear projection (`y[m, n] = x[m, k] @ w_nk[n, k]^T`):
+    /// dispatches small-M BF16 (`1 <= m <= 8`) to our high-bandwidth `qwen4_gemv_bf16` kernel
+    /// and falls back to cuBLAS `trans_w = 1` for F32 / unaligned / `m > 8`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_nk(
+        &self, x: u64, w_nk: u64, y: u64, m: usize, n: usize, k: usize, dtype: DType, stream: *mut c_void,
+    ) -> Result<()> {
+        if dtype == DType::BF16 && (1..=8).contains(&m) && (k & 7) == 0 && (x & 15) == 0 && (w_nk & 15) == 0 {
+            check_cuda(
+                unsafe {
+                    super::qwen4_gemv_bf16(
+                        x as *const c_void, w_nk as *const c_void, y as *mut c_void,
+                        m as c_int, n as c_int, k as c_int, stream,
+                    )
+                },
+                "qwen4_gemv_bf16",
+            )
+        } else {
+            self.gemm(1, x, w_nk, y, m, n, k, dtype)
+        }
     }
 }
 
@@ -343,6 +379,22 @@ pub(super) struct SmPtrs {
     pub eps: f32,
 }
 
+pub(super) struct NgramGpuPtrs {
+    pub shard_ptrs: u64,
+    pub multipliers: u64,
+    pub sizes: u64,
+    pub offsets: u64,
+    pub num_heads: usize,
+    pub per_ngram: usize,
+    pub width: usize,
+    pub part_rows: usize,
+    pub eos: u32,
+    _d_shard_ptrs: CudaSlice<u64>,
+    _d_multipliers: CudaSlice<i64>,
+    _d_sizes: CudaSlice<i64>,
+    _d_offsets: CudaSlice<i64>,
+}
+
 pub(super) struct NgramPtrs {
     pub key_w: u64,
     pub val_w: u64,
@@ -355,6 +407,7 @@ pub(super) struct NgramPtrs {
     pub streams: usize,
     pub dilation: usize,
     pub eps: f32,
+    pub gpu: Option<NgramGpuPtrs>,
 }
 
 pub(super) struct RecPtrs {
@@ -552,6 +605,41 @@ impl PinnedDecodeModel {
                         keep.push(kept);
                         Ok(addr)
                     };
+                    let gpu = match &n.gpu_table {
+                        Some(gt) => {
+                            let mut ptrs = Vec::with_capacity(gt.gpu_parts.len());
+                            for p in &gt.gpu_parts {
+                                ptrs.push(pin(p, dtype)?);
+                            }
+                            let d_shard_ptrs = dev.clone_htod(&ptrs)?;
+                            let d_multipliers = dev.clone_htod(&gt.multipliers)?;
+                            let d_sizes = dev.clone_htod(&gt.sizes)?;
+                            let d_offsets = dev.clone_htod(&gt.offsets)?;
+                            let st = dev.cuda_stream();
+                            let (sp, mp, szp, op) = (
+                                d_shard_ptrs.device_ptr(&st).0,
+                                d_multipliers.device_ptr(&st).0,
+                                d_sizes.device_ptr(&st).0,
+                                d_offsets.device_ptr(&st).0,
+                            );
+                            Some(NgramGpuPtrs {
+                                shard_ptrs: sp,
+                                multipliers: mp,
+                                sizes: szp,
+                                offsets: op,
+                                num_heads: gt.sizes.len(),
+                                per_ngram: gt.per_ngram,
+                                width: gt.width,
+                                part_rows: gt.part_rows,
+                                eos: gt.eos,
+                                _d_shard_ptrs: d_shard_ptrs,
+                                _d_multipliers: d_multipliers,
+                                _d_sizes: d_sizes,
+                                _d_offsets: d_offsets,
+                            })
+                        }
+                        None => None,
+                    };
                     Some(NgramPtrs {
                         key_w: pin(&n.key_w, dtype)?,
                         val_w: pin(&n.val_w, dtype)?,
@@ -564,6 +652,7 @@ impl PinnedDecodeModel {
                         streams: n.streams,
                         dilation: n.dilation,
                         eps: n.eps as f32,
+                        gpu,
                     })
                 }
                 None => None,
@@ -655,6 +744,7 @@ pub struct CudaDecodePlan {
     // Kept alive for the lifetime of the captured graphs
     _arena: ScratchArena,
     _keep_alive: Vec<Tensor>,
+    _keep_ngram_gpu: Vec<NgramGpuPtrs>,
 }
 
 // Exclusive ownership of CUDA graph/cuBLAS handles and pinned memory; `set_device` is called before every use.
@@ -759,6 +849,9 @@ impl CudaDecodePlan {
             let gemm1 = |trans_w: c_int, x: u64, w: u64, y: u64, n: usize, k: usize| {
                 cublas.gemm(trans_w, x, w, y, 1, n, k, dtype)
             };
+            let linear1_nk = |x: u64, w_nk: u64, y: u64, n: usize, k: usize| {
+                cublas.linear_nk(x, w_nk, y, 1, n, k, dtype, raw_stream)
+            };
 
             // 1. Warm up every distinct cuBLAS GEMM shape before capture (caches cuBLASLt heuristics).
             let (mut warmed_rec, mut warmed_attn, mut warmed_moe, mut warmed_ngram) = (false, false, false, false);
@@ -773,19 +866,19 @@ impl CudaDecodePlan {
                 match &l.mixer {
                     MixerPtrs::Rec(r) if !warmed_rec => {
                         let (qkv, z) = (2 * r.key_heads * r.kd + r.heads * r.vd, r.heads * r.vd);
-                        gemm1(1, p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
-                        gemm1(0, p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
+                        linear1_nk(p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
+                        linear1_nk(p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
                         warmed_rec = true;
                     }
                     MixerPtrs::Attn(a) if !warmed_attn => {
-                        gemm1(1, p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
-                        gemm1(0, p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
+                        linear1_nk(p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
+                        linear1_nk(p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
                         warmed_attn = true;
                     }
                     _ => {}
                 }
                 if !warmed_moe {
-                    gemm1(0, p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
+                    linear1_nk(p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
                     warmed_moe = true;
                 }
             }
@@ -804,13 +897,21 @@ impl CudaDecodePlan {
                 };
                 check_cuda(rc, "graph_embed_rope_1tok")?;
 
-                let run_sm = |sm: &SmPtrs, h_in: u64, mixed_out: *mut c_void, back_out: *mut c_void| -> Result<()> {
+                let run_sm = |sm: &SmPtrs, h_in: u64, mixed_out: *mut c_void, back_out: *mut c_void, prenormed: bool| -> Result<()> {
                     let rc = unsafe {
-                        super::qwen4_stream_mix_decode(
-                            dtype, h_in as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
-                            p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
-                            hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
-                        )
+                        if prenormed {
+                            super::qwen4_stream_mix_decode_prenormed(
+                                dtype, sm.db as *const c_void, sm.up as *const c_void,
+                                p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
+                                hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, raw_stream,
+                            )
+                        } else {
+                            super::qwen4_stream_mix_decode(
+                                dtype, h_in as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
+                                p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
+                                hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
+                            )
+                        }
                     };
                     check_cuda(rc, "graph_stream_mix")
                 };
@@ -825,14 +926,47 @@ impl CudaDecodePlan {
                     check_cuda(rc, "graph_add_back")
                 };
 
-                for l in &pinned.layers {
+                let run_add_back_hc_norm = |h_in: u64, h_out: u64, next_sm: &SmPtrs| -> Result<()> {
+                    let rc = unsafe {
+                        super::qwen4_add_back_hc_norm(
+                            dtype, h_in as *const c_void, p_layer_out as *const c_void, p_back as *const c_void,
+                            next_sm.scale as *const c_void, h_out as *mut c_void, p_sm_normed as *mut c_void,
+                            1, hidden as c_int, hc as c_int, next_sm.eps, raw_stream,
+                        )
+                    };
+                    check_cuda(rc, "graph_add_back_hc_norm")
+                };
+
+                let mut prenormed = false;
+                let mut wrote_pending_h = false;
+
+                for (layer_idx, l) in pinned.layers.iter().enumerate() {
                     if let Some(n) = &l.ngram {
+                        if let Some(ng) = &n.gpu {
+                            let rc_g = unsafe {
+                                super::qwen4_ngram_gather_gpu(
+                                    dtype, p_params as *const u32, (p_params + DECODE_PARAMS_LAST2_OFFSET) as *const u32,
+                                    ng.shard_ptrs as *const u64, ng.multipliers as *const i64,
+                                    ng.sizes as *const i64, ng.offsets as *const i64,
+                                    p_ngram_e as *mut c_void, 1, ng.num_heads as c_int,
+                                    ng.per_ngram as c_int, ng.width as c_int, ng.part_rows, ng.eos, raw_stream,
+                                )
+                            };
+                            check_cuda(rc_g, "graph_ngram_gather_gpu")?;
+                        }
                         gemm1(0, p_ngram_e, n.key_w, p_ngram_k, wide, n.ngram_in)?;
                         gemm1(0, p_ngram_e, n.val_w, p_ngram_v, hidden, n.ngram_in)?;
                         let keep = (n.kernel_size - 1) * n.dilation;
                         let past_off = state.layout.ngram_conv_offset.expect("ngram_conv slot");
                         let past_ptr = if keep > 0 { (act_base + past_off as u64) as *mut c_void } else { std::ptr::null_mut() };
-                        let past_out_ptr = if keep > 0 { p_ngram_past_tmp as *mut c_void } else { std::ptr::null_mut() };
+                        let in_place = keep > 0 && keep <= 16;
+                        let past_out_ptr = if keep == 0 {
+                            std::ptr::null_mut()
+                        } else if in_place {
+                            past_ptr
+                        } else {
+                            p_ngram_past_tmp as *mut c_void
+                        };
                         let rc = unsafe {
                             super::qwen4_ngram(
                                 dtype, cur_h as *const c_void, p_ngram_k as *const c_void, p_ngram_v as *const c_void,
@@ -844,20 +978,21 @@ impl CudaDecodePlan {
                             )
                         };
                         check_cuda(rc, "graph_ngram")?;
-                        if keep > 0 {
+                        if keep > 0 && !in_place {
                             memcpy_d2d_async(past_ptr, past_out_ptr as *const c_void, state.layout.ngram_conv_bytes, raw_stream)?;
                         }
                         let rc_add = unsafe {
                             super::qwen4_graph_add_inplace(dtype, cur_h as *mut c_void, p_ngram_out as *const c_void, wide as c_int, raw_stream)
                         };
                         check_cuda(rc_add, "graph_ngram_add")?;
+                        prenormed = false;
                     }
 
-                    run_sm(&l.mix_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void)?;
+                    run_sm(&l.mix_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void, prenormed)?;
                     match &l.mixer {
                         MixerPtrs::Rec(r) => {
                             let (qkv, z) = (2 * r.key_heads * r.kd + r.heads * r.vd, r.heads * r.vd);
-                            gemm1(1, p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
+                            linear1_nk(p_mixed, r.in_proj_all, p_gdn_proj, qkv + z + 2 * r.heads, hidden)?;
                             let mem_ptr = (act_base + state.layout.rec_mem_offsets[r.rec_idx] as u64) as *mut c_void;
                             let conv_ptr = if r.kernel_size > 1 {
                                 (act_base + state.layout.rec_conv_offsets[r.rec_idx] as u64) as *mut c_void
@@ -873,10 +1008,10 @@ impl CudaDecodePlan {
                                 )
                             };
                             check_cuda(rc, "graph_gdn")?;
-                            gemm1(0, p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
+                            linear1_nk(p_gdn_gated, r.out_w, p_layer_out, hidden, z)?;
                         }
                         MixerPtrs::Attn(a) => {
-                            gemm1(1, p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
+                            linear1_nk(p_mixed, a.qkv_search_proj, p_attn_proj, a.proj_cols(), hidden)?;
                             let k_ptr = (k_base + (a.attn_idx * state.layout.kv_layer_bytes) as u64) as *mut c_void;
                             let v_ptr = (v_base + (a.attn_idx * state.layout.kv_layer_bytes) as u64) as *mut c_void;
                             let idx_ptr = (idx_base + (a.attn_idx * state.layout.index_layer_elems * 4) as u64) as *mut f32;
@@ -893,15 +1028,16 @@ impl CudaDecodePlan {
                                 )
                             };
                             check_cuda(rc, "graph_attn_1tok")?;
-                            gemm1(0, p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
+                            linear1_nk(p_attn_y, a.out_w, p_layer_out, hidden, a.heads * a.dim)?;
                         }
                     }
 
-                    run_add_back(cur_h, alt_h)?;
+                    // Fuse mixer add_back with this layer's `moe_in` HC-Norm.
+                    run_add_back_hc_norm(cur_h, alt_h, &l.moe_in)?;
                     std::mem::swap(&mut cur_h, &mut alt_h);
 
-                    run_sm(&l.moe_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void)?;
-                    gemm1(0, p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
+                    run_sm(&l.moe_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void, true)?;
+                    linear1_nk(p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
                     let rc_moe = unsafe {
                         super::qwen4_moe_decode_fused(
                             dtype, p_mixed as *const c_void, p_moe_router as *const c_void,
@@ -914,15 +1050,39 @@ impl CudaDecodePlan {
                         )
                     };
                     check_cuda(rc_moe, "graph_moe")?;
-                    run_add_back(cur_h, alt_h)?;
-                    std::mem::swap(&mut cur_h, &mut alt_h);
+
+                    if let Some(next_layer) = pinned.layers.get(layer_idx + 1) {
+                        if next_layer.ngram.is_none() {
+                            run_add_back_hc_norm(cur_h, alt_h, &next_layer.mix_in)?;
+                            std::mem::swap(&mut cur_h, &mut alt_h);
+                            prenormed = true;
+                        } else {
+                            run_add_back(cur_h, alt_h)?;
+                            std::mem::swap(&mut cur_h, &mut alt_h);
+                            prenormed = false;
+                        }
+                    } else {
+                        // Last layer: write directly to `pending_h_offset` (if present) and pre-norm for `last_mix`.
+                        let h_dst = match state.layout.pending_h_offset {
+                            Some(ph_off) => {
+                                wrote_pending_h = true;
+                                act_base + ph_off as u64
+                            }
+                            None => alt_h,
+                        };
+                        run_add_back_hc_norm(cur_h, h_dst, &pinned.last_mix)?;
+                        cur_h = h_dst;
+                        prenormed = true;
+                    }
                 }
 
-                if let Some(ph_off) = state.layout.pending_h_offset {
+                if !wrote_pending_h
+                    && let Some(ph_off) = state.layout.pending_h_offset
+                {
                     memcpy_d2d_async((act_base + ph_off as u64) as *mut c_void, cur_h as *const c_void, wide * dt_b, raw_stream)?;
                 }
 
-                run_sm(&pinned.last_mix, cur_h, last_hidden_ptr, std::ptr::null_mut())?;
+                run_sm(&pinned.last_mix, cur_h, last_hidden_ptr, std::ptr::null_mut(), prenormed)?;
 
                 if include_head {
                     gemm1(0, last_hidden_ptr as u64, pinned.lm_head_p, p_logits, vocab, hidden)?;
@@ -944,6 +1104,7 @@ impl CudaDecodePlan {
         };
         drop(cap_stream);
 
+        let keep_ngram_gpu: Vec<NgramGpuPtrs> = pinned.layers.into_iter().filter_map(|l| l.ngram.and_then(|n| n.gpu)).collect();
         Ok(Self {
             dev,
             dtype,
@@ -964,6 +1125,7 @@ impl CudaDecodePlan {
             d_next_token,
             _arena: arena,
             _keep_alive: pinned.keep_alive,
+            _keep_ngram_gpu: keep_ngram_gpu,
         })
     }
 
@@ -971,7 +1133,9 @@ impl CudaDecodePlan {
         state.active_buf_device_addr() == self.active_buf_addr
     }
 
-    fn upload_step_inputs(&mut self, token_id: u32, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<()> {
+    fn upload_step_inputs(
+        &mut self, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         set_device(&self.dev)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
@@ -981,7 +1145,7 @@ impl CudaDecodePlan {
         self.slot_events[slot].sync()?;
         let slot_base = unsafe { self.host_pinned.as_ptr().add(slot * self.host_slot_stride) };
 
-        let params = DecodeStepParams { token_id, pos, past_len: past_len as i32 };
+        let params = DecodeStepParams { token_id, pos, past_len: past_len as i32, last2 };
         unsafe { std::ptr::write(slot_base as *mut DecodeStepParams, params); }
         {
             let (dst_p, _g) = self.d_params.device_ptr_mut(&stream);
@@ -1002,10 +1166,12 @@ impl CudaDecodePlan {
     }
 
     /// Launches `step_graph` for `Model::read` (`T = 1`, untraced, arbitrary embedding `x_in[1, hidden]`).
-    pub fn launch_step(&mut self, x_in: &Tensor, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<()> {
+    pub fn launch_step(
+        &mut self, x_in: &Tensor, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         let x_in = contig(x_in)?;
         ensure!(x_in.dtype() == self.dtype && x_in.dims() == [1, self.hidden], "graph launch_step x_in shape/dtype mismatch");
-        self.upload_step_inputs(0, pos, past_len, ngram_bytes)?;
+        self.upload_step_inputs(token_id, pos, past_len, last2, ngram_bytes)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
         {
@@ -1020,9 +1186,11 @@ impl CudaDecodePlan {
     }
 
     /// Launches `step_and_pick_graph` for `Session::write(Pick::Best)`: 1 graph launch + 4-byte D2H readback.
-    pub fn launch_step_and_pick(&mut self, token_id: u32, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<u32> {
+    pub fn launch_step_and_pick(
+        &mut self, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<u32> {
         ensure!((token_id as usize) < self.vocab_size, "token_id {token_id} >= vocab_size {}", self.vocab_size);
-        self.upload_step_inputs(token_id, pos, past_len, ngram_bytes)?;
+        self.upload_step_inputs(token_id, pos, past_len, last2, ngram_bytes)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
         self.step_pick_exec.launch(raw_stream, "cudaGraphLaunch(step_pick)")?;

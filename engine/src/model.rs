@@ -241,7 +241,8 @@ fn add_back(streams: &Tensor, out: &Tensor, back: &Tensor) -> Result<Tensor> {
 struct Recurrent {
     /// Packed native `[qkv_dim + z_dim + 2 * heads, hidden]` weight (`in_proj_{qkv,z,a,b}` stacked for 1 GEMM).
     in_proj_all: Tensor,
-    out: Linear,
+    /// Native `[hidden, heads * vd]` output projection weight.
+    out_w: Tensor,
     conv: Tensor,
     decay: Tensor,
     dt_bias: Tensor,
@@ -255,7 +256,6 @@ struct Recurrent {
 
 impl Recurrent {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
         let qkv_w = w.get(&format!("{name}.in_proj_qkv.weight"))?;
         let z_w = w.get(&format!("{name}.in_proj_z.weight"))?;
@@ -264,7 +264,7 @@ impl Recurrent {
         let in_proj_all = Tensor::cat(&[&qkv_w, &z_w, &a_w, &b_w], 0)?;
         Ok(Self {
             in_proj_all,
-            out: lin("out_proj")?,
+            out_w: w.get(&format!("{name}.out_proj.weight"))?,
             conv: conv_weight(w, &format!("{name}.conv1d"))?,
             decay: f32_of("A_log")?.exp()?,
             dt_bias: f32_of("dt_bias")?,
@@ -314,7 +314,7 @@ impl Recurrent {
         *memory = new;
         let y = rms(&y.transpose(0, 1)?.contiguous()?, self.eps)?.broadcast_mul(&self.norm)?;
         let gate = sigmoid(&z.to_dtype(DType::F32)?.reshape((t, self.heads, self.vd))?)?;
-        self.out.forward(&(y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?)
+        Ok((y * gate)?.flatten_from(1)?.to_dtype(x.dtype())?.matmul(&self.out_w.t()?)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -333,14 +333,15 @@ impl Recurrent {
                 cs, rec_idx, self.key_heads, self.heads, self.kd, self.vd, self.eps,
             )?
         };
-        self.out.forward(&gated)
+        Ok(gated.matmul(&self.out_w.t()?)?)
     }
 }
 
 struct Attention {
     /// Packed native `[q_dim + 2*kv_dim + search_dim_total, hidden]` weight (`q_proj`, `k_proj`, `v_proj`, `index_qk_proj`).
     qkv_search_proj: Tensor,
-    out: Linear,
+    /// Native `[hidden, heads * dim]` output projection weight.
+    out_w: Tensor,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     search_q_norm: RmsNorm,
@@ -356,7 +357,6 @@ struct Attention {
 
 impl Attention {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let lin = |n: &str| Linear::load(w, &format!("{name}.{n}"), false);
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), 1, c.rms_norm_eps);
         let q_w = w.get(&format!("{name}.q_proj.weight"))?;
         let k_w = w.get(&format!("{name}.k_proj.weight"))?;
@@ -365,7 +365,7 @@ impl Attention {
         let qkv_search_proj = Tensor::cat(&[&q_w, &k_w, &v_w, &s_w], 0)?;
         Ok(Self {
             qkv_search_proj,
-            out: lin("o_proj")?,
+            out_w: w.get(&format!("{name}.o_proj.weight"))?,
             q_norm: norm("q_norm")?,
             k_norm: norm("k_norm")?,
             search_q_norm: norm("indexer.q_layernorm")?,
@@ -382,8 +382,7 @@ impl Attention {
 
     #[cfg(feature = "cuda")]
     fn supports_cuda_graph(&self) -> bool {
-        !self.out.has_bias()
-            && self.dim <= 256
+        self.dim <= 256
             && self.search_dim <= 256
             && self.group > 0
             && self.limit >= self.group
@@ -397,7 +396,7 @@ impl Attention {
     fn to_spec(&self) -> crate::cuda::graph::AttentionSpec {
         crate::cuda::graph::AttentionSpec {
             qkv_search_proj: self.qkv_search_proj.clone(),
-            out_w: self.out.weight().clone(),
+            out_w: self.out_w.clone(),
             q_scale: self.q_norm.scale().clone(),
             k_scale: self.k_norm.scale().clone(),
             sq_scale: self.search_q_norm.scale().clone(),
@@ -443,7 +442,7 @@ impl Attention {
             self.group,
             self.q_norm.eps(),
         )?;
-        self.out.forward(&y)
+        Ok(y.matmul(&self.out_w.t()?)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,13 +496,13 @@ impl Attention {
             &q.transpose(0, 1)?.contiguous()?, &kv(keys)?, &kv(values)?, &scores, self.limit, self.group,
         )?;
         let y = (y.transpose(0, 1)?.contiguous()?.flatten_from(1)? * sigmoid(&gate)?)?;
-        self.out.forward(&y)
+        Ok(y.matmul(&self.out_w.t()?)?)
     }
 }
 
 struct Moe {
-    /// Stacked `[E + 1, hidden]` weight (`[0..E]` = router, `[E]` = `shared_expert_gate`), transposed to `[hidden, E + 1]` for 1 GEMM.
-    router_and_sg: Linear,
+    /// Stacked native `[E + 1, hidden]` weight (`[0..E]` = router, `[E]` = `shared_expert_gate`).
+    router_and_sg_w: Tensor,
     experts: Experts,
     top_k: usize,
     /// Stacked `[2 * shared_inner, hidden]` (`[0..shared_inner]` = gate, `[shared_inner..]` = up) in native layout.
@@ -524,7 +523,7 @@ impl Moe {
 
         let router_w = w.get(&format!("{name}.gate.weight"))?;
         let sg_w = w.get(&format!("{name}.shared_expert_gate.weight"))?;
-        let router_and_sg = Linear::new(Tensor::cat(&[&router_w, &sg_w], 0)?.t()?.contiguous()?, None);
+        let router_and_sg_w = Tensor::cat(&[&router_w, &sg_w], 0)?;
 
         let s_gate = w.get(&format!("{name}.shared_expert.gate_proj.weight"))?;
         let s_up = w.get(&format!("{name}.shared_expert.up_proj.weight"))?;
@@ -534,7 +533,7 @@ impl Moe {
         let shared_matches_moe = shared_down.dim(1)? == experts.down.dim(2)?;
 
         Ok(Self {
-            router_and_sg,
+            router_and_sg_w,
             experts,
             top_k: c.num_experts_per_tok,
             shared_gate_up,
@@ -547,13 +546,13 @@ impl Moe {
 
     #[cfg(feature = "cuda")]
     fn supports_cuda_graph(&self) -> bool {
-        !self.router_and_sg.has_bias() && self.shared_matches_moe
+        self.shared_matches_moe
     }
 
     #[cfg(feature = "cuda")]
     fn to_spec(&self) -> Result<crate::cuda::graph::MoeSpec> {
         Ok(crate::cuda::graph::MoeSpec {
-            router_and_sg_w: self.router_and_sg.weight().clone(),
+            router_and_sg_w: self.router_and_sg_w.clone(),
             gate_up: self.experts.gate_up.clone(),
             down: self.experts.down.clone(),
             shared_gate_up: self.shared_gate_up.clone(),
@@ -565,7 +564,7 @@ impl Moe {
     }
 
     fn forward(&self, x: &Tensor, ops: &dyn Ops) -> Result<Tensor> {
-        let logits_and_sg = self.router_and_sg.forward(x)?;
+        let logits_and_sg = x.matmul(&self.router_and_sg_w.t()?)?;
         #[cfg(feature = "cuda")]
         if ops.use_fused_cuda()
             && self.shared_matches_moe
@@ -594,9 +593,12 @@ impl Moe {
 }
 
 /// The n-gram table: looks up each token together with the one or two before it. The table is 41 GB in the real
-/// model, so it stays in ordinary memory (or on disk) and only the looked-up rows go to the GPU.
+/// model, so it stays in ordinary memory (or on disk) by default; with `--ngram-gpu` (Stage P2.7F, H200 141 GB),
+/// shards are uploaded to CUDA VRAM for zero-sync GPU gather inside the fused `draft+ngram+verify` graph.
 struct Ngram {
     parts: Vec<Tensor>,
+    #[cfg(feature = "cuda")]
+    gpu_parts: Option<Vec<Tensor>>,
     part_rows: usize,
     width: usize,
     multipliers: Vec<i64>,
@@ -626,6 +628,8 @@ impl Ngram {
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), c.hc_count, c.rms_norm_eps);
         Ok(Self {
             parts,
+            #[cfg(feature = "cuda")]
+            gpu_parts: None,
             part_rows,
             width,
             multipliers: ints("layer_multipliers")?,
@@ -642,6 +646,30 @@ impl Ngram {
             streams: c.hc_count,
             dilation: c.ngram_size,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload_gpu(&mut self, device: &Device, dtype: DType) -> Result<()> {
+        let cuda_dev = device.as_cuda_device()?;
+        let table_bytes = self.parts.len() * self.part_rows * self.width * dtype.size_in_bytes();
+        let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
+        const HEADROOM_BYTES: usize = 5 * 1024 * 1024 * 1024;
+        if table_bytes > 1024 * 1024 * 1024 && free_bytes < table_bytes.saturating_add(HEADROOM_BYTES) {
+            eprintln!(
+                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + 5.0 GiB headroom); falling back to CPU Ngram gather",
+                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_bytes.saturating_add(HEADROOM_BYTES) as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            self.gpu_parts = None;
+            return Ok(());
+        }
+        let mut uploaded = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            uploaded.push(p.to_device(device)?.to_dtype(dtype)?.contiguous()?);
+        }
+        self.gpu_parts = Some(uploaded);
+        Ok(())
     }
 
     /// Table rows for each token. N-grams do not reach back past an end-of-turn token.
@@ -853,10 +881,14 @@ struct Layer {
 struct MtpHead {
     pre_fc_norm_embedding: RmsNorm,
     pre_fc_norm_hidden: RmsNorm,
-    fc_embedding: Linear,
-    fc_hidden: Linear,
+    /// Native `[hidden, hidden]` projection weights.
+    fc_embedding_w: Tensor,
+    fc_hidden_w: Tensor,
     mix_in: StreamMix,
     attn: Attention,
+    /// Packed `[2 * kv_dim + search_dim, hidden]` slice (`[K, V, SK]`) of `attn.qkv_search_proj`
+    /// for KV/index/tail-only MTP prefill and catch-up (skips Q and SQ projections).
+    kv_sk_proj: Tensor,
     moe_in: StreamMix,
     moe: Moe,
     last_mix: StreamMix,
@@ -870,13 +902,26 @@ impl MtpHead {
         if !w.has("mtp.fc_embedding.weight") {
             return Ok(None);
         }
+        let attn = Attention::load(w, "mtp.layers.0.self_attn", c)?;
+        let q_dim = attn.heads * 2 * attn.dim;
+        let kv_dim = attn.kv_heads * attn.dim;
+        let sk_off = q_dim + 2 * kv_dim + attn.search_heads * attn.search_dim;
+        let kv_sk_proj = Tensor::cat(
+            &[
+                &attn.qkv_search_proj.narrow(0, q_dim, 2 * kv_dim)?,
+                &attn.qkv_search_proj.narrow(0, sk_off, attn.search_dim)?,
+            ],
+            0,
+        )?
+        .contiguous()?;
         Ok(Some(Self {
             pre_fc_norm_embedding: RmsNorm::load(w, "mtp.pre_fc_norm_embedding", 1, c.rms_norm_eps)?,
             pre_fc_norm_hidden: RmsNorm::load(w, "mtp.pre_fc_norm_hidden", 1, c.rms_norm_eps)?,
-            fc_embedding: Linear::load(w, "mtp.fc_embedding", false)?,
-            fc_hidden: Linear::load(w, "mtp.fc_hidden", false)?,
+            fc_embedding_w: w.get("mtp.fc_embedding.weight")?,
+            fc_hidden_w: w.get("mtp.fc_hidden.weight")?,
             mix_in: StreamMix::load(w, "mtp.layers.0.attn_hyper_connection", c, true)?,
-            attn: Attention::load(w, "mtp.layers.0.self_attn", c)?,
+            attn,
+            kv_sk_proj,
             moe_in: StreamMix::load(w, "mtp.layers.0.mlp_hyper_connection", c, true)?,
             moe: Moe::load(w, "mtp.layers.0.mlp", c)?,
             last_mix: StreamMix::load(w, "mtp.hyper_connection_mixer", c, false)?,
@@ -889,18 +934,19 @@ impl MtpHead {
     #[cfg(feature = "cuda")]
     fn fuse_input(&self, x: &Tensor, h_hc: &Tensor) -> Result<Tensor> {
         let t = x.dim(0)?;
-        let e = self.fc_embedding.forward(&self.pre_fc_norm_embedding.forward(x)?)?;
+        let e = self.pre_fc_norm_embedding.forward(x)?.matmul(&self.fc_embedding_w.t()?)?;
         let h_norm = self.pre_fc_norm_hidden.forward(h_hc)?;
-        let h_proj = self
-            .fc_hidden
-            .forward(&h_norm.reshape((t * self.hc_count, self.hidden))?)?
+        let h_proj = h_norm
+            .reshape((t * self.hc_count, self.hidden))?
+            .matmul(&self.fc_hidden_w.t()?)?
             .reshape((t, self.hc_count, self.hidden))?;
         Ok(h_proj.broadcast_add(&e.unsqueeze(1)?)?.reshape((t, self.hc_count * self.hidden))?)
     }
 
     /// Populates MTP's dedicated 1-layer KV/index slab + `mtp_tail` on CUDA for `T >= 1` tokens.
+    /// KV/index/tail-only: skips Q, SQ, sparse attention, output projection, and MoE (none of their
+    /// outputs are consumed on prefill or catch-up).
     #[cfg(feature = "cuda")]
-    #[allow(clippy::too_many_arguments)]
     fn forward_cuda(
         &self,
         x: &Tensor,
@@ -908,41 +954,44 @@ impl MtpHead {
         cos: &Tensor,
         sin: &Tensor,
         cs: &mut crate::cuda::state::CudaState,
-        ops: &dyn Ops,
     ) -> Result<()> {
         let t = x.dim(0)?;
-        let mut h = self.fuse_input(x, h_hc)?;
-        let (input, back) = self.mix_in.forward(&h)?;
-        let proj = input.matmul(&self.attn.qkv_search_proj.t()?)?;
-        let y = crate::cuda::attn_forward_mtp_state(
+        let h = self.fuse_input(x, h_hc)?;
+        let (input, _back) = self.mix_in.forward(&h)?;
+        let proj = input.matmul(&self.kv_sk_proj.t()?)?;
+        crate::cuda::attn_prep_kv_only_mtp_state(
             &proj,
             cos,
             sin,
-            self.attn.q_norm.scale(),
             self.attn.k_norm.scale(),
-            self.attn.search_q_norm.scale(),
             self.attn.search_k_norm.scale(),
             cs,
-            self.attn.heads,
             self.attn.kv_heads,
             self.attn.dim,
-            self.attn.search_heads,
             self.attn.search_dim,
-            self.attn.limit,
             self.attn.group,
-            self.attn.q_norm.eps(),
+            self.attn.k_norm.eps(),
         )?;
-        let y = self.attn.out.forward(&y)?;
-        h = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
-        let (input, back) = self.moe_in.forward(&h)?;
-        let y = self.moe.forward(&input, ops)?;
-        let _ = add_back(&h, &y, &back.expect("mtp layer feeds back"))?;
         cs.mtp_kv_len += t;
         Ok(())
     }
 }
 
 // ---------------------------------------------------------------- model
+
+/// Optional runtime loading flags (defaults match `Model::load`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadOptions {
+    /// Keep the 41 GB PLE Ngram embedding table in CUDA VRAM (H200 141 GB) to enable zero-sync single-graph
+    /// `draft + ngram + verify` MTP cycles and zero-H2D `T = 1` decode (Stage P2.7F).
+    pub ngram_gpu: bool,
+}
+
+impl LoadOptions {
+    pub fn from_env() -> Self {
+        Self { ngram_gpu: std::env::var("QWEN4_NGRAM_GPU").as_deref() == Ok("1") }
+    }
+}
 
 pub struct Model {
     pub config: TextConfig,
@@ -965,13 +1014,21 @@ pub struct Model {
 
 impl Model {
     pub fn load(config: &Config, w: &Weights, ops: Arc<dyn Ops>) -> Result<Self> {
+        Self::load_with_options(config, w, ops, LoadOptions::from_env())
+    }
+
+    pub fn load_with_options(config: &Config, w: &Weights, ops: Arc<dyn Ops>, opts: LoadOptions) -> Result<Self> {
         let c = &config.text_config;
         let root = "model.language_model";
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (i, kind) in c.layer_types.iter().enumerate() {
             let name = format!("{root}.layers.{i}");
             layers.push(Layer {
-                ngram: if c.ple_layer_ids.contains(&(i + 1)) { Some(Ngram::load(w, &format!("{name}.ple"), c)?) } else { None },
+                ngram: if c.ple_layer_ids.contains(&(i + 1)) {
+                    Some(Ngram::load(w, &format!("{name}.ple"), c)?)
+                } else {
+                    None
+                },
                 mix_in: StreamMix::load(w, &format!("{name}.attn_hyper_connection"), c, true)?,
                 mixer: match kind.as_str() {
                     "linear_attention" => Mixer::Recurrent(Recurrent::load(w, &format!("{name}.linear_attn"), c)?),
@@ -1000,7 +1057,7 @@ impl Model {
             && layers.iter().all(|l| {
                 let ngram_ok = l.ngram.as_ref().is_none_or(|n| !n.key.has_bias() && !n.value.has_bias());
                 let mixer_ok = match &l.mixer {
-                    Mixer::Recurrent(r) => !r.out.has_bias() && r.kd <= 128,
+                    Mixer::Recurrent(r) => r.kd <= 128,
                     Mixer::Attention(a) => a.supports_cuda_graph(),
                 };
                 ngram_ok && mixer_ok && l.moe.supports_cuda_graph()
@@ -1015,9 +1072,7 @@ impl Model {
                     .fold(0usize, usize::max);
                 let max_topk = layers.iter().map(|l| l.moe.top_k).fold(m.moe.top_k, usize::max);
                 let ngram_keep = c.ple_conv_kernel_size.saturating_sub(1) * c.ngram_size;
-                let ok = !m.fc_embedding.has_bias()
-                    && !m.fc_hidden.has_bias()
-                    && m.attn.supports_cuda_graph()
+                let ok = m.attn.supports_cuda_graph()
                     && m.moe.supports_cuda_graph()
                     && max_topk <= 32
                     && c.linear_conv_kernel_dim.saturating_sub(1) <= 8
@@ -1026,10 +1081,22 @@ impl Model {
             }
             None => (false, 0),
         };
+        let embed = w.get(&format!("{root}.embed_tokens.weight"))?;
+        let last_mix = StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?;
+        #[cfg(not(feature = "cuda"))]
+        let _ = opts;
+        #[cfg(feature = "cuda")]
+        if opts.ngram_gpu && w.device.is_cuda() {
+            for layer in &mut layers {
+                if let Some(ngram) = layer.ngram.as_mut() {
+                    ngram.upload_gpu(&w.device, w.dtype)?;
+                }
+            }
+        }
         Ok(Self {
-            embed: w.get(&format!("{root}.embed_tokens.weight"))?,
+            embed,
             layers,
-            last_mix: StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?,
+            last_mix,
             head,
             mtp,
             ops,
@@ -1240,11 +1307,21 @@ impl Model {
                 streams: n.streams,
                 dilation: n.dilation,
                 eps: n.key_norm.eps(),
+                gpu_table: n.gpu_parts.as_ref().map(|parts| NgramGpuSpec {
+                    gpu_parts: parts.clone(),
+                    part_rows: n.part_rows,
+                    width: n.width,
+                    per_ngram: n.per_ngram,
+                    eos: n.eos,
+                    multipliers: n.multipliers.clone(),
+                    sizes: n.sizes.clone(),
+                    offsets: n.offsets.clone(),
+                }),
             });
             let mixer = match &l.mixer {
                 Mixer::Recurrent(r) => MixerSpec::Recurrent(RecurrentSpec {
                     in_proj_all: r.in_proj_all.clone(),
-                    out_w: r.out.weight().clone(),
+                    out_w: r.out_w.clone(),
                     conv_w: r.conv.clone(),
                     decay: r.decay.clone(),
                     dt_bias: r.dt_bias.clone(),
@@ -1285,10 +1362,11 @@ impl Model {
         Ok(crate::cuda::mtp::MtpPlanSpec {
             pre_fc_norm_emb_scale: mtp.pre_fc_norm_embedding.scale().clone(),
             pre_fc_norm_hid_scale: mtp.pre_fc_norm_hidden.scale().clone(),
-            fc_embedding_w: mtp.fc_embedding.weight().clone(),
-            fc_hidden_w: mtp.fc_hidden.weight().clone(),
+            fc_embedding_w: mtp.fc_embedding_w.clone(),
+            fc_hidden_w: mtp.fc_hidden_w.clone(),
             mix_in: mtp.mix_in.to_spec(),
             attn: mtp.attn.to_spec(),
+            kv_sk_proj: mtp.kv_sk_proj.clone(),
             moe_in: mtp.moe_in.to_spec(),
             moe: mtp.moe.to_spec()?,
             last_mix: mtp.last_mix.to_spec(),
@@ -1381,20 +1459,26 @@ impl Model {
         &self,
         token_id: u32,
         state: &mut State,
-        launch: impl FnOnce(&mut crate::cuda::graph::CudaDecodePlan, usize, Option<&[u8]>) -> Result<R>,
+        launch: impl FnOnce(&mut crate::cuda::graph::CudaDecodePlan, usize, [u32; 2], Option<&[u8]>) -> Result<R>,
     ) -> Result<R> {
         let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("CUDA graph decode requires CudaState"))?;
         cs.check_capacity(1)?;
-        let mut ngram_buf = Vec::new();
-        let ngram_bytes = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
-            n.gather_1tok_bytes(token_id, state.last, self.dtype, &mut ngram_buf)?;
-            Some(ngram_buf.as_slice())
-        } else {
-            None
-        };
         self.ensure_decode_plan(cs)?;
         let past_len = cs.kv_len;
-        let res = launch(cs.decode_plan.as_mut().expect("decode_plan built"), past_len, ngram_bytes)?;
+        let last2 = state.last;
+        let has_cpu_ngram = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
+            if n.gpu_parts.is_some() {
+                false
+            } else {
+                n.gather_1tok_bytes(token_id, last2, self.dtype, &mut cs.ngram_buf)?;
+                true
+            }
+        } else {
+            false
+        };
+        let ngram_bytes = has_cpu_ngram.then_some(cs.ngram_buf.as_slice());
+        let plan = cs.decode_plan.as_mut().expect("decode_plan built");
+        let res = launch(plan, past_len, last2, ngram_bytes)?;
         cs.kv_len += 1;
         state.last = [state.last[1], token_id];
         state.tokens += 1;
@@ -1405,8 +1489,8 @@ impl Model {
     /// Reads `token_id` at text `pos`, updates `state` + `active_buf.last_hidden`, and returns the next greedy token.
     #[cfg(feature = "cuda")]
     pub(crate) fn decode_step_and_pick(&self, token_id: u32, pos: u32, state: &mut State) -> Result<u32> {
-        self.run_decode_graph_step(token_id, state, |plan, past_len, ng| {
-            plan.launch_step_and_pick(token_id, [pos, pos, pos], past_len, ng)
+        self.run_decode_graph_step(token_id, state, |plan, past_len, last2, ng| {
+            plan.launch_step_and_pick(token_id, [pos, pos, pos], past_len, last2, ng)
         })
     }
 
@@ -1427,10 +1511,30 @@ impl Model {
         #[cfg(not(feature = "cuda"))]
         let _ = sync_mtp;
         #[cfg(feature = "cuda")]
-        if t == 1 && !sync_mtp && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph() && state.cuda.is_some() {
-            self.run_decode_graph_step(ids[0], state, |plan, past_len, ng| {
-                plan.launch_step(x, [pos[0][0], pos[1][0], pos[2][0]], past_len, ng)
+        if t == 1 && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph() && state.cuda.is_some() {
+            let pos_arr = [pos[0][0], pos[1][0], pos[2][0]];
+            if !sync_mtp {
+                self.run_decode_graph_step(ids[0], state, |plan, past_len, last2, ng| {
+                    plan.launch_step(x, ids[0], pos_arr, past_len, last2, ng)
+                })?;
+                return state.cuda.as_ref().unwrap().get_last_hidden();
+            }
+            let need_mtp_sync = self.mtp.is_some()
+                && state.cuda.as_ref().is_some_and(|cs| cs.layout.has_mtp && cs.mtp_kv_len == cs.kv_len);
+            // Capture pre-step `pending_h` (zeros if `kv_len == 0`) before `launch_step` overwrites it.
+            let prev_h = if need_mtp_sync {
+                Some(state.cuda.as_ref().unwrap().get_pending_h()?)
+            } else {
+                None
+            };
+            self.run_decode_graph_step(ids[0], state, |plan, past_len, last2, ng| {
+                plan.launch_step(x, ids[0], pos_arr, past_len, last2, ng)
             })?;
+            if let (Some(prev_h), Some(mtp)) = (prev_h, self.mtp.as_ref()) {
+                let (cos, sin) = self.rotation(pos)?;
+                let cs = state.cuda.as_mut().unwrap();
+                mtp.forward_cuda(x, &prev_h, &cos, &sin, cs)?;
+            }
             return state.cuda.as_ref().unwrap().get_last_hidden();
         }
         let (timed, mut since) = (spent.is_some(), std::time::Instant::now());
@@ -1492,7 +1596,7 @@ impl Model {
                 {
                     let prev_h = cs.get_pending_h()?;
                     let mtp_h = if t == 1 { prev_h } else { Tensor::cat(&[&prev_h, &h.narrow(0, 0, t - 1)?], 0)? };
-                    mtp.forward_cuda(x, &mtp_h, &cos, &sin, cs, ops)?;
+                    mtp.forward_cuda(x, &mtp_h, &cos, &sin, cs)?;
                 }
                 cs.set_pending_h(&h.narrow(0, t - 1, 1)?)?;
             }

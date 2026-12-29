@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result, bail};
 use engine::config::Config;
-use engine::model::Model;
+use engine::model::{LoadOptions, Model};
 use engine::ops::default_ops;
 use engine::prompt::{self, PromptMode, PromptOptions};
 use engine::recorder::{Recorder, replay};
@@ -42,8 +42,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
-    let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions) =
-        (None, None::<usize>, None, false, false, false, false);
+    let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut measure_quiet, mut ngram_gpu) =
+        (None, None::<usize>, None, false, false, false, false, false, false);
     let (mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (false, false, false, false);
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
@@ -59,6 +59,14 @@ fn main() -> Result<()> {
         }
         if a == "--live" {
             live = true;
+            continue;
+        }
+        if a == "--measure-quiet" {
+            measure_quiet = true;
+            continue;
+        }
+        if a == "--ngram-gpu" {
+            ngram_gpu = true;
             continue;
         }
         if a == "--quiet-idle" {
@@ -106,6 +114,9 @@ fn main() -> Result<()> {
         }
     }
     let mut set = if live { Settings::default().with_live() } else { Settings::default() };
+    if measure_quiet {
+        set.measure_quiet = true;
+    }
     if quiet_idle {
         set.quiet_when_idle = true;
     }
@@ -215,7 +226,14 @@ fn main() -> Result<()> {
     if let Some(ap) = adapter.as_deref() {
         weights = weights.with_adapter(ap)?;
     }
-    let (model, vision) = (Arc::new(Model::load(&config, &weights, default_ops(&device))?), Arc::new(Vision::load(&config, &weights)?));
+    let mut load_opts = LoadOptions::from_env();
+    if ngram_gpu {
+        load_opts.ngram_gpu = true;
+    }
+    let (model, vision) = (
+        Arc::new(Model::load_with_options(&config, &weights, default_ops(&device), load_opts)?),
+        Arc::new(Vision::load(&config, &weights)?),
+    );
     weights.verify_adapter_applied()?;
     let atag = adapter.as_ref().map(|p| format!(" + adapter {}", p.display())).unwrap_or_default();
     println!("{}{atag} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
@@ -323,6 +341,10 @@ impl<M: Mind> Mind for Shown<M> {
 
     fn mark(&mut self) -> Self::Mark {
         self.inner.mark()
+    }
+
+    fn unmark(&mut self, mark: Self::Mark) {
+        self.inner.unmark(mark);
     }
 
     fn back(&mut self, to: Self::Mark) -> Result<()> {

@@ -34,7 +34,7 @@ use anyhow::{Context, Result, bail, ensure};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use engine::behave::{self, Item, Shown};
 use engine::config::Config;
-use engine::model::{Model, Positions, Trace, text_positions};
+use engine::model::{LoadOptions, Model, Positions, Trace, text_positions};
 use engine::ops::default_ops;
 use engine::prompt::{self, PromptMode, PromptOptions};
 use engine::session::{Encoded, Pick, Piece, Session};
@@ -62,7 +62,7 @@ fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
     Tokenizer::load(from)
 }
 
-fn load(dir: &Path, adapter: Option<&Path>, device: &str, dtype: &str) -> Result<Loaded> {
+fn load(dir: &Path, adapter: Option<&Path>, device: &str, dtype: &str, opts: LoadOptions) -> Result<Loaded> {
     let start = Instant::now();
     let (device, dtype) = place(device, dtype)?;
     let config = Config::load(dir)?;
@@ -70,7 +70,7 @@ fn load(dir: &Path, adapter: Option<&Path>, device: &str, dtype: &str) -> Result
     if let Some(ap) = adapter {
         weights = weights.with_adapter(ap)?;
     }
-    let model = Arc::new(Model::load(&config, &weights, default_ops(&device))?);
+    let model = Arc::new(Model::load_with_options(&config, &weights, default_ops(&device), opts)?);
     weights.verify_adapter_applied()?;
     let vision = Arc::new(Vision::load(&config, &weights)?);
     let tok = Arc::new(load_tokenizer(dir)?);
@@ -90,7 +90,12 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let what = args.next().context("say what to do: inputs, match, behave, regions, compact-test, export, rollout, judge, around, where, speed or bench-kernels")?;
     let mut o: HashMap<String, String> = HashMap::new();
+    let mut load_opts = LoadOptions::from_env();
     while let Some(a) = args.next() {
+        if a == "--ngram-gpu" {
+            load_opts.ngram_gpu = true;
+            continue;
+        }
         let name = a.strip_prefix("--").with_context(|| format!("unknown option {a}"))?.to_string();
         o.insert(name, args.next().with_context(|| format!("{a} needs a value"))?);
     }
@@ -103,16 +108,16 @@ fn main() -> Result<()> {
     let adapter = o.get("adapter").map(PathBuf::from);
     match what.as_str() {
         "inputs" => inputs(&model, Path::new(&get("screen")?), Path::new(&get("out")?)),
-        "match" => matches(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("inputs")?), Path::new(&get("gold")?)),
+        "match" => matches(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?, Path::new(&get("inputs")?), Path::new(&get("gold")?)),
         "behave" => {
             let set = Settings { max_thought: or("max-thought", "2048").parse()?, ..Settings::default() };
-            behaviour(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
+            behaviour(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?, Path::new(&get("cases")?), Path::new(&get("out")?), o.get("only").map(String::as_str), set)
         }
         "regions" => {
             let set = Settings { max_thought: or("max-thought", "512").parse()?, ..Settings::default() };
             let pages_limit: usize = or("pages-limit", "20").parse()?;
             regions_bench(
-                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
+                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?,
                 Path::new(&get("cases")?),
                 o.get("extra-cases").map(|p| Path::new(p.as_str())),
                 o.get("pages").map(|p| (Path::new(p.as_str()), pages_limit)),
@@ -128,7 +133,7 @@ fn main() -> Result<()> {
         }
         "compact-test" => {
             compact_stress(
-                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
+                &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?,
                 Path::new(&get("cases")?),
                 or("max-width", "1280").parse()?,
                 or("compact-idle", "3500").parse()?,
@@ -146,6 +151,7 @@ fn main() -> Result<()> {
             or("values", "0").parse()?,
             &or("device", "cpu"),
             &or("dtype", "f32"),
+            load_opts,
             &or("mode", "squares"),
             or("max-width", "0").parse()?,
             &or("think", "auto"),
@@ -153,7 +159,7 @@ fn main() -> Result<()> {
         ),
         "judge" => judge(&model, Path::new(&get("samples")?), Path::new(&get("answers")?), o.get("out").map(Path::new)),
         "rollout" => rollout(
-            &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?,
+            &load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?,
             adapter.as_deref(),
             Path::new(&get("samples")?),
             Path::new(&get("screens")?),
@@ -175,10 +181,10 @@ fn main() -> Result<()> {
             if dev == "mlx" {
                 speed_mlx(&model, &dt, toks)
             } else {
-                speed(&load(&model, adapter.as_deref(), &dev, &dt)?, toks)
+                speed(&load(&model, adapter.as_deref(), &dev, &dt, load_opts)?, toks)
             }
         }
-        "where" => parted(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"))?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
+        "where" => parted(&load(&model, adapter.as_deref(), &or("device", "cpu"), &or("dtype", "f32"), load_opts)?, Path::new(&get("cases")?), Path::new(&get("gold")?), &get("moments")?),
         other => bail!("unknown command {other}: inputs, match, behave, regions, compact-test, export, rollout, judge, around, where, speed or bench-kernels"),
     }
 }
@@ -1197,20 +1203,20 @@ fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
-                out.push(Own::Image(session.encode(&l.vision.prepare_only(&screens[*screen], squares)?)?));
+                out.push(Own::Image(session.encode_image(&screens[*screen], Some(squares))?));
             }
             Item::Crop { screen, cols, rows } => {
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
                 let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT)?;
-                out.push(Own::Image(session.encode(&l.vision.prepare(&crop)?)?));
+                out.push(Own::Image(session.encode_image(&crop, None)?));
             }
             Item::Zoom { image, .. } => {
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
-                out.push(Own::Image(session.encode(&l.vision.prepare(image)?)?));
+                out.push(Own::Image(session.encode_image(image, None)?));
             }
         }
     }
@@ -1363,6 +1369,7 @@ fn export(
     values: usize,
     device: &str,
     dtype: &str,
+    load_opts: LoadOptions,
     mode: &str,
     max_width: usize,
     think_str: &str,
@@ -1371,7 +1378,7 @@ fn export(
     use serde_json::json;
     let config = Config::load(model)?;
     let tok = Arc::new(load_tokenizer(model)?);
-    let loaded = if values > 0 { Some(load(model, adapter, device, dtype)?) } else { None };
+    let loaded = if values > 0 { Some(load(model, adapter, device, dtype, load_opts)?) } else { None };
     let image_token = config.image_token_id;
     let close_id = tok.control("</think>")?;
     let end_id = tok.control("<|im_end|>")?;
@@ -1727,12 +1734,12 @@ fn rollout(
                         let x1 = rect[2].as_u64().unwrap_or(0) as usize / unit;
                         let y1 = rect[3].as_u64().unwrap_or(0) as usize / unit;
                         let crop = img.crop(x0..x1, y0..y1, unit)?;
-                        session.encode(&l.vision.prepare(&crop)?)?
+                        session.encode_image(&crop, None)?
                     } else if let Some(sq) = p.get("s").and_then(Value::as_array) {
                         let squares: Vec<usize> = sq.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
-                        session.encode(&l.vision.prepare_only(img, &squares)?)?
+                        session.encode_image(img, Some(&squares))?
                     } else {
-                        session.encode(&l.vision.prepare(img)?)?
+                        session.encode_image(img, None)?
                     };
                     session.add(&[Piece::Image(&enc)])?;
                 }
@@ -1976,7 +1983,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let scale = (dim as f64).powf(-0.5);
 
     let qkv_sample = vit_x.matmul(&qkv_w)?;
-    let (q_s, k_s, _v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
+    let (q_s, k_s, v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
     let w_sample = q_s.matmul(&k_s.transpose(1, 2)?)?;
     time_op(
         &mut flusher,
@@ -1993,6 +2000,14 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             Ok(vec![q, k, v])
         },
     )?;
+    if dt == DType::BF16 {
+        time_op(
+            &mut flusher,
+            "vit flash_attn_bf16 [16, 3680, 72]",
+            (4 * heads * n * dim * dt.size_in_bytes()) as f64,
+            &|| Ok(vec![engine::cuda::vit_flash_attn_bf16(&q_s, &k_s, &v_s, scale)?]),
+        )?;
+    }
     time_op(
         &mut flusher,
         "vit softmax_scale [16x3680, 3680]",
@@ -2009,15 +2024,19 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         &|| Ok(vec![engine::cuda::vit_heads_to_tokens(&q_s)?]),
     )?;
 
-    // Compare 1 full ViT block (scaled x27 for full 1280 encode): CUDA batched path vs Candle 1-head loop.
+    // Compare 1 full ViT block (scaled x27 for full 1280 encode): CUDA FlashAttn/batched path vs Candle 1-head loop.
     let run_vit_block_cuda = || -> Result<Tensor> {
         let h = engine::cuda::layernorm(&vit_x, &ln_w, &ln_b, 1e-6)?;
         let qkv = h.matmul(&qkv_w)?;
         let (q, k, v) = engine::cuda::vit_qkv_rope_split(&qkv, &cos, &sin, heads, dim)?;
-        let w = q.matmul(&k.transpose(1, 2)?)?;
-        engine::cuda::softmax_scale_inplace(&w, scale)?;
-        let y = w.matmul(&v)?;
-        let attn = engine::cuda::vit_heads_to_tokens(&y)?;
+        let attn = if dt == DType::BF16 {
+            engine::cuda::vit_flash_attn_bf16(&q, &k, &v, scale)?
+        } else {
+            let w = q.matmul(&k.transpose(1, 2)?)?;
+            engine::cuda::softmax_scale_inplace(&w, scale)?;
+            let y = w.matmul(&v)?;
+            engine::cuda::vit_heads_to_tokens(&y)?
+        };
         let x1 = (&vit_x + attn.matmul(&proj_w)?)?;
         let n2 = engine::cuda::layernorm(&x1, &ln_w, &ln_b, 1e-6)?;
         let mlp = n2.matmul(&fc1_w)?.gelu()?.matmul(&fc2_w)?;
@@ -2115,6 +2134,35 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         Ok(vec![engine::cuda::add_back(&sm_x, &sm_out, &sm_back)?])
     })?;
 
+    let abn_bytes = ((3 * sm_w + sm_h + sm_s) * dt.size_in_bytes() + sm_w * 4) as f64;
+    let abn_us = time_op(&mut flusher, "add_back+hc_norm [1, 4x2048]", abn_bytes, &|| {
+        let (h, n) = engine::cuda::add_back_hc_norm(&sm_x, &sm_out, &sm_back, &sm_scale, 1e-6)?;
+        Ok(vec![h, n])
+    })?;
+
+    let sm_x4 = Tensor::randn(0f32, 0.5f32, (4, sm_w), &dev)?.to_dtype(dt)?;
+    let sm4_bytes = (((sm_l + sm_s + sm_l) * sm_w + 4 * (sm_w + sm_h + sm_s)) * dt.size_in_bytes() + sm_w * 4) as f64;
+    let _sm4_us = time_op(&mut flusher, "stream_mix verify [4, 4x2048]", sm4_bytes, &|| {
+        let (m, b) = engine::cuda::stream_mix_verify_v(&sm_x4, &sm_scale, &sm_db, &sm_up, sm_h, sm_l, sm_s, true, 1e-6)?;
+        let mut out = vec![m];
+        out.extend(b);
+        Ok(out)
+    })?;
+
+    if dt == DType::BF16 {
+        for &(label, m, n, k) in &[
+            ("gemv_bf16 in_proj [1, 12352x2048]", 1usize, 12352usize, 2048usize),
+            ("gemv_bf16 in_proj [4, 12352x2048]", 4, 12352, 2048),
+            ("gemv_bf16 out_w   [1, 2048x4096]", 1, 2048, 4096),
+            ("gemv_bf16 router  [1, 257x2048]", 1, 257, 2048),
+        ] {
+            let gx = Tensor::randn(0f32, 0.5f32, (m, k), &dev)?.to_dtype(dt)?;
+            let gw = Tensor::randn(0f32, 0.02f32, (n, k), &dev)?.to_dtype(dt)?;
+            let gbytes = ((n * k + m * (k + n)) * 2) as f64;
+            let _ = time_op(&mut flusher, label, gbytes, &|| Ok(vec![engine::cuda::gemv_bf16(&gx, &gw)?]))?;
+        }
+    }
+
     let ng_k = Tensor::randn(0f32, 0.5f32, (1, sm_w), &dev)?.to_dtype(dt)?;
     let ng_v = Tensor::randn(0f32, 0.5f32, (1, sm_h), &dev)?.to_dtype(dt)?;
     let ng_past = Tensor::randn(0f32, 0.5f32, (9, sm_w), &dev)?.to_dtype(dt)?;
@@ -2133,12 +2181,12 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     })?;
 
     println!(
-        "\nP2.3 H200 projection: 81x StreamMix {:.2} ms + 80x add_back {:.2} ms + 1x Ngram {:.2} ms + 1x argmax {:.2} ms = {:.2} ms/tok",
+        "\nP2.3/P2.7C H200 projection: 81x StreamMix {:.2} ms + 80x add_back {:.2} ms (fused ab+norm {:.2} ms) + 1x Ngram {:.2} ms + 1x argmax {:.2} ms",
         sm_us * bw_scale * 81.0 / 1000.0,
         ab_us * bw_scale * 80.0 / 1000.0,
+        abn_us * bw_scale * 80.0 / 1000.0,
         ng_us * bw_scale / 1000.0,
         am_us * bw_scale / 1000.0,
-        (sm_us * 81.0 + ab_us * 80.0 + ng_us + am_us) * bw_scale / 1000.0,
     );
 
     // Stage P2.4: Synthetic Qwen4 Gated DeltaNet (key_heads=16, heads=32, kd=128, vd=128, hidden=2048, kernel=4).

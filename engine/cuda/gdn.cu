@@ -7,7 +7,76 @@ namespace {
 
 // ---------------------------------------------------------------- Decode (T = 1)
 
-// Kernel 1 (T = 1): Causal depthwise conv1d (dilation=1) + SiLU -> mixed_f32[qkv_dim], plus new_past[keep, qkv_dim].
+// Kernel 1 (T = 1): Vectorized BF16 `uint4` causal depthwise conv1d + SiLU -> mixed_f32[qkv_dim], plus new_past[keep, qkv_dim].
+__global__ void gdn_conv1d_silu_decode_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ proj,
+    const __nv_bfloat16* past_in,
+    const __nv_bfloat16* __restrict__ conv_w,
+    float* __restrict__ mixed_f32,
+    __nv_bfloat16* past_out,
+    int qkv_dim,
+    int kernel_size
+) {
+    const int n8 = qkv_dim >> 3;
+    const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c8 >= n8) return;
+
+    const int keep = kernel_size - 1;
+    const uint4* proj8 = reinterpret_cast<const uint4*>(proj);
+    const uint4* past_in8 = reinterpret_cast<const uint4*>(past_in);
+    const uint4* conv8 = reinterpret_cast<const uint4*>(conv_w);
+    uint4* past_out8 = reinterpret_cast<uint4*>(past_out);
+    float4* mixed4 = reinterpret_cast<float4*>(mixed_f32);
+
+    const uint4 x_cur = proj8[c8];
+    const uint4 w_last = conv8[static_cast<size_t>(keep) * n8 + c8];
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_cur);
+    const __nv_bfloat162* wl2 = reinterpret_cast<const __nv_bfloat162*>(&w_last);
+
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(x2[i]);
+        const float2 wf = __bfloat1622float2(wl2[i]);
+        acc[2 * i] = xf.x * wf.x;
+        acc[2 * i + 1] = xf.y * wf.y;
+    }
+
+    uint4 p_reg[8];
+    for (int j = 0; j < keep; ++j) {
+        const size_t idx8 = static_cast<size_t>(j) * n8 + c8;
+        const uint4 pr = past_in8[idx8];
+        const uint4 wr = conv8[idx8];
+        p_reg[j] = pr;
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pr);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pf = __bfloat1622float2(p2[i]);
+            const float2 wf = __bfloat1622float2(w2[i]);
+            acc[2 * i] = fmaf(pf.x, wf.x, acc[2 * i]);
+            acc[2 * i + 1] = fmaf(pf.y, wf.y, acc[2 * i + 1]);
+        }
+    }
+
+    mixed4[2 * c8] = make_float4(
+        qwen4::silu_f32(acc[0]), qwen4::silu_f32(acc[1]),
+        qwen4::silu_f32(acc[2]), qwen4::silu_f32(acc[3])
+    );
+    mixed4[2 * c8 + 1] = make_float4(
+        qwen4::silu_f32(acc[4]), qwen4::silu_f32(acc[5]),
+        qwen4::silu_f32(acc[6]), qwen4::silu_f32(acc[7])
+    );
+
+    if (keep > 0 && past_out8 != nullptr) {
+        for (int r = 0; r < keep - 1; ++r) {
+            past_out8[static_cast<size_t>(r) * n8 + c8] = p_reg[r + 1];
+        }
+        past_out8[static_cast<size_t>(keep - 1) * n8 + c8] = x_cur;
+    }
+}
+
+// Kernel 1 (T = 1, scalar fallback): Causal depthwise conv1d (dilation=1) + SiLU -> mixed_f32[qkv_dim], plus new_past[keep, qkv_dim].
 // Handles keep == 0 (kernel == 1) safely when past_in / past_out are nullptr, and is safe when past_in == past_out.
 template <typename T>
 __global__ void gdn_conv1d_silu_decode_kernel(
@@ -46,8 +115,8 @@ __global__ void gdn_conv1d_silu_decode_kernel(
 }
 
 // Kernel 2 (T = 1): Fused Q/K L2-norm + GQA expand + decay/beta + FP32 rank-1 DeltaNet state update.
-// Grid: (heads, ceil(vd / 16)), Block: (16, 16) = 256 threads.
-// Requires kd <= 128 (covers tiny kd=16 and Qwen4 kd=128 with <= 8 floats/thread in registers).
+// Grid: (heads, ceil(vd / 32)), Block: (16, 16) = 256 threads (16 tx * float2 = 128 B coalesced).
+// Requires kd <= 128 (covers tiny kd=16 and Qwen4 kd=128 with <= 8 float2s/thread in registers).
 // state_in and state_out may alias (in-place safe in P2.5/P2.6) or be distinct (snapshot-safe in P2.4).
 template <typename T>
 __global__ void gdn_delta_rule_decode_kernel(
@@ -66,11 +135,11 @@ __global__ void gdn_delta_rule_decode_kernel(
     int b_offset
 ) {
     const int h = blockIdx.x;
-    const int v_base = blockIdx.y * 16;
-    const int tx = threadIdx.x;  // 0..15 along vd (coalesced!)
+    const int v_base = blockIdx.y * 32;
+    const int tx = threadIdx.x;  // 0..15 along vd (float2 -> 128 B coalesced!)
     const int ty = threadIdx.y;  // 0..15 along kd
     const int tid = ty * 16 + tx;
-    const int v = v_base + tx;
+    const int v0 = v_base + tx * 2;
 
     const int share = heads / key_heads;
     const int kh = h / share;
@@ -87,14 +156,14 @@ __global__ void gdn_delta_rule_decode_kernel(
     qwen4::gdn_prep_qk_gb_16x16(q_raw, k_raw, proj, decay_w, dt_bias, h, kd, a_offset, b_offset, tid, s_q, s_k, s_g, s_beta);
 
     const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(kd) * static_cast<size_t>(vd);
-    float s_reg[8];
-    qwen4::gdn_load_state_16x16(state_in, h_off, kd, vd, v, ty, s_reg);
-    qwen4::gdn_rank1_step_16x16<true>(s_reg, s_q, s_k, v_raw, s_g, s_beta, kd, vd, tx, ty, v, y_out + static_cast<size_t>(h) * vd);
-    qwen4::gdn_store_state_16x16(state_out, h_off, kd, vd, v, ty, s_reg);
+    float2 s_reg[8];
+    qwen4::gdn_load_state_16x32(state_in, h_off, kd, vd, v0, ty, s_reg);
+    qwen4::gdn_rank1_step_16x32<true>(s_reg, s_q, s_k, v_raw, s_g, s_beta, kd, vd, tx, ty, v0, y_out + static_cast<size_t>(h) * vd);
+    qwen4::gdn_store_state_16x32(state_out, h_off, kd, vd, v0, ty, s_reg);
 }
 
 // Standalone T = 1 delta_rule kernel for `CudaOps::delta_rule` (takes pre-normalized DeltaInput).
-// Grid: (heads, ceil(vd / 16)), Block: (16, 16) = 256 threads. Requires kd <= 128.
+// Grid: (heads, ceil(vd / 32)), Block: (16, 16) = 256 threads. Requires kd <= 128.
 __global__ void gdn_delta_rule_1tok_only_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -108,11 +177,11 @@ __global__ void gdn_delta_rule_1tok_only_kernel(
     int vd
 ) {
     const int h = blockIdx.x;
-    const int v_base = blockIdx.y * 16;
+    const int v_base = blockIdx.y * 32;
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int tid = ty * 16 + tx;
-    const int v = v_base + tx;
+    const int v0 = v_base + tx * 2;
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
@@ -130,12 +199,12 @@ __global__ void gdn_delta_rule_1tok_only_kernel(
     __syncthreads();
 
     const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(kd) * static_cast<size_t>(vd);
-    float s_reg[8];
-    qwen4::gdn_load_state_16x16(state_in, h_off, kd, vd, v, ty, s_reg);
-    qwen4::gdn_rank1_step_16x16<true>(
-        s_reg, s_q, s_k, v_in + static_cast<size_t>(h) * vd, s_g, s_beta, kd, vd, tx, ty, v, y_out + static_cast<size_t>(h) * vd
+    float2 s_reg[8];
+    qwen4::gdn_load_state_16x32(state_in, h_off, kd, vd, v0, ty, s_reg);
+    qwen4::gdn_rank1_step_16x32<true>(
+        s_reg, s_q, s_k, v_in + static_cast<size_t>(h) * vd, s_g, s_beta, kd, vd, tx, ty, v0, y_out + static_cast<size_t>(h) * vd
     );
-    qwen4::gdn_store_state_16x16(state_out, h_off, kd, vd, v, ty, s_reg);
+    qwen4::gdn_store_state_16x32(state_out, h_off, kd, vd, v0, ty, s_reg);
 }
 
 // Kernel 3 (Decode T = 1 and Prefill T > 1):
@@ -164,9 +233,19 @@ __global__ void gdn_gated_rmsnorm_kernel(
     T* o_row = out + static_cast<size_t>(t) * (static_cast<size_t>(heads) * vd) + static_cast<size_t>(h) * vd;
 
     float sq = 0.0f;
-    for (int d = threadIdx.x; d < vd; d += blockDim.x) {
-        const float v = y_row[d];
-        sq = fmaf(v, v, sq);
+    const bool vec_y = ((vd & 3) == 0) && qwen4::is_aligned16(y_row);
+    if (vec_y) {
+        const int n4 = vd >> 2;
+        const float4* y4 = reinterpret_cast<const float4*>(y_row);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = y4[i];
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+    } else {
+        for (int d = threadIdx.x; d < vd; d += blockDim.x) {
+            const float v = y_row[d];
+            sq = fmaf(v, v, sq);
+        }
     }
     sq = qwen4::block_reduce_sum(sq);
     __shared__ float s_inv;
@@ -176,10 +255,42 @@ __global__ void gdn_gated_rmsnorm_kernel(
     __syncthreads();
     const float inv = s_inv;
 
-    for (int d = threadIdx.x; d < vd; d += blockDim.x) {
-        const float normed = y_row[d] * inv * norm_w[d];
-        const float gate = qwen4::sigmoid_f32(qwen4::to_f32(z_row[d]));
-        o_row[d] = qwen4::from_f32<T>(normed * gate);
+    bool vec_out = false;
+    if constexpr (sizeof(T) == 2) {
+        if ((vd & 7) == 0 && qwen4::is_aligned16(y_row) && qwen4::is_aligned16(z_row)
+            && qwen4::is_aligned16(o_row) && qwen4::is_aligned16(norm_w)) {
+            const int n8 = vd >> 3;
+            const float4* y4 = reinterpret_cast<const float4*>(y_row);
+            const float4* w4 = reinterpret_cast<const float4*>(norm_w);
+            const uint4* z8 = reinterpret_cast<const uint4*>(z_row);
+            uint4* o8 = reinterpret_cast<uint4*>(o_row);
+            for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+                const float4 y0 = y4[2 * i], y1 = y4[2 * i + 1];
+                const float4 w0 = w4[2 * i], w1 = w4[2 * i + 1];
+                const uint4 zr = z8[i];
+                const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&zr);
+                const float ya[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+                const float wa[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                uint4 out_r;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_r);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 zf = __bfloat1622float2(z2[c]);
+                    const float v0 = (ya[2 * c] * inv * wa[2 * c]) * qwen4::sigmoid_f32(zf.x);
+                    const float v1 = (ya[2 * c + 1] * inv * wa[2 * c + 1]) * qwen4::sigmoid_f32(zf.y);
+                    o2[c] = __float22bfloat162_rn(make_float2(v0, v1));
+                }
+                o8[i] = out_r;
+            }
+            vec_out = true;
+        }
+    }
+    if (!vec_out) {
+        for (int d = threadIdx.x; d < vd; d += blockDim.x) {
+            const float normed = y_row[d] * inv * norm_w[d];
+            const float gate = qwen4::sigmoid_f32(qwen4::to_f32(z_row[d]));
+            o_row[d] = qwen4::from_f32<T>(normed * gate);
+        }
     }
 }
 
@@ -666,12 +777,36 @@ int launch_gdn_decode_step(
     const int a_offset = qkv_dim + z_dim;
     const int b_offset = a_offset + heads;
 
-    gdn_conv1d_silu_decode_kernel<T><<<(qkv_dim + 255) / 256, 256, 0, stream>>>(
-        proj, past_in, conv_w, scratch_mixed, past_out, qkv_dim, kernel_size
-    );
+    bool vec_conv = false;
+    if constexpr (sizeof(T) == 2) {
+        const int keep = kernel_size - 1;
+        if (keep <= 8 && (qkv_dim & 7) == 0
+            && ((reinterpret_cast<uintptr_t>(proj) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(conv_w) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(scratch_mixed) & 15u) == 0u)
+            && (keep == 0 || (((reinterpret_cast<uintptr_t>(past_in) & 15u) == 0u)
+                              && (past_out == nullptr || ((reinterpret_cast<uintptr_t>(past_out) & 15u) == 0u))))) {
+            const int n8 = qkv_dim >> 3;
+            gdn_conv1d_silu_decode_bf16_vec8_kernel<<<(n8 + 127) / 128, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(proj),
+                reinterpret_cast<const __nv_bfloat16*>(past_in),
+                reinterpret_cast<const __nv_bfloat16*>(conv_w),
+                scratch_mixed,
+                reinterpret_cast<__nv_bfloat16*>(past_out),
+                qkv_dim,
+                kernel_size
+            );
+            vec_conv = true;
+        }
+    }
+    if (!vec_conv) {
+        gdn_conv1d_silu_decode_kernel<T><<<(qkv_dim + 255) / 256, 256, 0, stream>>>(
+            proj, past_in, conv_w, scratch_mixed, past_out, qkv_dim, kernel_size
+        );
+    }
     QWEN4_CUDA_CHECK_LAST();
 
-    gdn_delta_rule_decode_kernel<T><<<dim3(heads, (vd + 15) / 16), dim3(16, 16), 0, stream>>>(
+    gdn_delta_rule_decode_kernel<T><<<dim3(heads, (vd + 31) / 32), dim3(16, 16), 0, stream>>>(
         scratch_mixed, proj, decay_w, dt_bias, state_in, state_out, scratch_y,
         key_heads, heads, kd, vd, a_offset, b_offset
     );
@@ -742,7 +877,7 @@ int qwen4_gdn_delta_rule_1tok_f32(
     const float* state_in, float* state_out, float* y_out,
     int heads, int kd, int vd, cudaStream_t stream
 ) {
-    const dim3 grid(heads, (vd + 15) / 16);
+    const dim3 grid(heads, (vd + 31) / 32);
     const dim3 block(16, 16);
     gdn_delta_rule_1tok_only_kernel<<<grid, block, 0, stream>>>(
         q, k, v, decay, beta, state_in, state_out, y_out, kd, vd

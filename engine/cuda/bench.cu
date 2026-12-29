@@ -98,4 +98,8 @@ int qwen4_cuda_device_info(
     return static_cast<int>(cudaSuccess);
 }
 
+int qwen4_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
+    return static_cast<int>(cudaMemGetInfo(free_bytes, total_bytes));
+}
+
 }  // extern "C"

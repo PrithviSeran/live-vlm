@@ -5,7 +5,11 @@
 namespace qwen4 {
 
 constexpr int ATTN_NUM_SPLITS = 64;
-constexpr int ATTN_TILE_KV = 4;
+
+template <typename T>
+__host__ __device__ __forceinline__ constexpr int attn_tile_kv() {
+    return (sizeof(T) == 2) ? 16 : 8;
+}
 
 // IEEE-754 monotonic float -> uint32 key:
 // - NaN maps to 0 (strictly lowest)
@@ -122,6 +126,41 @@ __device__ __forceinline__ float attn_indexer_score_group(
     int lane
 ) {
     float total_score = 0.0f;
+    if ((search_dim & 3) == 0 && is_aligned16(s_sq) && is_aligned16(idx_row)) {
+        const int n4 = search_dim >> 2;
+        const float4* k4 = reinterpret_cast<const float4*>(idx_row);
+        if (n4 <= 32) {
+            const float4 kv = (lane < n4) ? k4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int sh = 0; sh < search_heads; ++sh) {
+                const float4* q4 = reinterpret_cast<const float4*>(s_sq + sh * search_dim);
+                float dot = 0.0f;
+                if (lane < n4) {
+                    const float4 qv = q4[lane];
+                    dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0 && dot > 0.0f) {
+                    total_score += dot;
+                }
+            }
+            return total_score;
+        }
+        for (int sh = 0; sh < search_heads; ++sh) {
+            const float4* q4 = reinterpret_cast<const float4*>(s_sq + sh * search_dim);
+            float dot = 0.0f;
+            for (int d = lane; d < n4; d += 32) {
+                const float4 qv = q4[d];
+                const float4 kv = k4[d];
+                dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, fmaf(qv.w, kv.w, dot))));
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane == 0 && dot > 0.0f) {
+                total_score += dot;
+            }
+        }
+        return total_score;
+    }
+
     for (int sh = 0; sh < search_heads; ++sh) {
         const float* sq_h = s_sq + sh * search_dim;
         float dot = 0.0f;
@@ -247,24 +286,61 @@ __device__ __forceinline__ void attn_flash_kv_loop(
     int block_threads,
     int lane
 ) {
-    __shared__ float s_k[ATTN_TILE_KV][256];
-    __shared__ float s_v[ATTN_TILE_KV][256];
+    constexpr int TILE_KV = attn_tile_kv<T>();
+    __shared__ __align__(16) T s_k[TILE_KV][256];
+    __shared__ __align__(16) T s_v[TILE_KV][256];
 
-    for (int idx0 = start; idx0 < end; idx0 += ATTN_TILE_KV) {
-        const int tile_n = (idx0 + ATTN_TILE_KV <= end) ? ATTN_TILE_KV : (end - idx0);
-        const int total_elems = tile_n * dim;
+    const bool use_vec8 = (sizeof(T) == 2) && ((dim & 7) == 0)
+        && is_aligned16(k_slab) && is_aligned16(v_slab);
 
-        for (int elem = threadIdx.x; elem < total_elems; elem += block_threads) {
-            const int r = elem / dim;
-            const int d = elem - r * dim;
-            const int idx = idx0 + r;
-            const int kv_pos = is_sparse
-                ? ((idx < sparse_body) ? (sel_groups[idx / group] * group + (idx % group))
-                                       : (complete * group + (idx - sparse_body)))
-                : idx;
-            const size_t kv_off = (static_cast<size_t>(kv_pos) * kv_heads + kv_h) * dim + d;
-            s_k[r][d] = to_f32(k_slab[kv_off]);
-            s_v[r][d] = to_f32(v_slab[kv_off]);
+    for (int idx0 = start; idx0 < end; idx0 += TILE_KV) {
+        const int tile_n = (idx0 + TILE_KV <= end) ? TILE_KV : (end - idx0);
+
+        if constexpr (sizeof(T) == 2) {
+            if (use_vec8) {
+                const int n8 = dim >> 3;
+                const int total_vec = tile_n * n8;
+                for (int elem = threadIdx.x; elem < total_vec; elem += block_threads) {
+                    const int r = elem / n8;
+                    const int d8 = elem - r * n8;
+                    const int idx = idx0 + r;
+                    const int kv_pos = is_sparse
+                        ? ((idx < sparse_body) ? (sel_groups[idx / group] * group + (idx % group))
+                                               : (complete * group + (idx - sparse_body)))
+                        : idx;
+                    const size_t kv_base = (static_cast<size_t>(kv_pos) * kv_heads + kv_h) * dim;
+                    reinterpret_cast<uint4*>(s_k[r])[d8] = reinterpret_cast<const uint4*>(k_slab + kv_base)[d8];
+                    reinterpret_cast<uint4*>(s_v[r])[d8] = reinterpret_cast<const uint4*>(v_slab + kv_base)[d8];
+                }
+            } else {
+                const int total_elems = tile_n * dim;
+                for (int elem = threadIdx.x; elem < total_elems; elem += block_threads) {
+                    const int r = elem / dim;
+                    const int d = elem - r * dim;
+                    const int idx = idx0 + r;
+                    const int kv_pos = is_sparse
+                        ? ((idx < sparse_body) ? (sel_groups[idx / group] * group + (idx % group))
+                                               : (complete * group + (idx - sparse_body)))
+                        : idx;
+                    const size_t kv_off = (static_cast<size_t>(kv_pos) * kv_heads + kv_h) * dim + d;
+                    s_k[r][d] = k_slab[kv_off];
+                    s_v[r][d] = v_slab[kv_off];
+                }
+            }
+        } else {
+            const int total_elems = tile_n * dim;
+            for (int elem = threadIdx.x; elem < total_elems; elem += block_threads) {
+                const int r = elem / dim;
+                const int d = elem - r * dim;
+                const int idx = idx0 + r;
+                const int kv_pos = is_sparse
+                    ? ((idx < sparse_body) ? (sel_groups[idx / group] * group + (idx % group))
+                                           : (complete * group + (idx - sparse_body)))
+                    : idx;
+                const size_t kv_off = (static_cast<size_t>(kv_pos) * kv_heads + kv_h) * dim + d;
+                s_k[r][d] = k_slab[kv_off];
+                s_v[r][d] = v_slab[kv_off];
+            }
         }
         __syncthreads();
 
@@ -273,7 +349,7 @@ __device__ __forceinline__ void attn_flash_kv_loop(
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 const int d = lane + m * 32;
-                if (d < dim) dot = fmaf(q_reg[m], s_k[r][d], dot);
+                if (d < dim) dot = fmaf(q_reg[m], to_f32(s_k[r][d]), dot);
             }
             dot = warp_reduce_sum(dot) * scale;
 
@@ -286,7 +362,7 @@ __device__ __forceinline__ void attn_flash_kv_loop(
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 const int d = lane + m * 32;
-                if (d < dim) acc[m] = fmaf(p, s_v[r][d], acc[m] * alpha);
+                if (d < dim) acc[m] = fmaf(p, to_f32(s_v[r][d]), acc[m] * alpha);
             }
         }
         __syncthreads();
@@ -307,26 +383,25 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     __shared__ float s_lse[ATTN_NUM_SPLITS];
     __shared__ float s_w[ATTN_NUM_SPLITS];
 
+    float lmax = -INFINITY;
     for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
-        s_lse[s] = partial_lse[static_cast<size_t>(s) * heads + qh];
+        const float v = partial_lse[static_cast<size_t>(s) * heads + qh];
+        s_lse[s] = v;
+        lmax = fmaxf(lmax, v);
     }
-    __syncthreads();
+    const float max_l = block_reduce_max(lmax);
 
-    if (threadIdx.x == 0) {
-        float max_l = -INFINITY;
-        for (int s = 0; s < ATTN_NUM_SPLITS; ++s) {
-            max_l = fmaxf(max_l, s_lse[s]);
-        }
-        float sum_w = 0.0f;
-        for (int s = 0; s < ATTN_NUM_SPLITS; ++s) {
-            const float w = (s_lse[s] > -INFINITY && isfinite(max_l)) ? expf(s_lse[s] - max_l) : 0.0f;
-            s_w[s] = w;
-            sum_w += w;
-        }
-        const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
-        for (int s = 0; s < ATTN_NUM_SPLITS; ++s) {
-            s_w[s] *= inv;
-        }
+    float lsum = 0.0f;
+    for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
+        const float v = s_lse[s];
+        const float w = (v > -INFINITY && isfinite(max_l)) ? expf(v - max_l) : 0.0f;
+        s_w[s] = w;
+        lsum += w;
+    }
+    const float sum_w = block_reduce_sum(lsum);
+    const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+    for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
+        s_w[s] *= inv;
     }
     __syncthreads();
 

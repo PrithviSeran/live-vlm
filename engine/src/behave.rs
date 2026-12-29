@@ -1120,8 +1120,11 @@ impl<M: Given> Mind for Forced<M> {
             let mut t = self.inner.write()?;
             if t == self.end {
                 self.inner.back(mark)?;
+                self.inner.unmark(mark);
                 self.inner.given(self.close)?;
                 t = self.close;
+            } else {
+                self.inner.unmark(mark);
             }
             let mut notes = self.notes.lock().unwrap();
             notes.next.think_s += start.elapsed().as_secs_f64();
@@ -1146,6 +1149,7 @@ impl<M: Given> Mind for Forced<M> {
                 }
             }
             self.inner.back(mark)?;
+            self.inner.unmark(mark);
             let raw_text = self.tok.decode(&own);
             let active_regions = self.regions_now.lock().unwrap().clone();
             let step = self.notes.lock().unwrap().answers.len();
@@ -1211,6 +1215,13 @@ impl<M: Given> Mind for Forced<M> {
         let mark = self.inner.mark();
         self.marks.push((mark, self.notes.lock().unwrap().log.len()));
         mark
+    }
+
+    fn unmark(&mut self, mark: M::Mark) {
+        if self.marks.last().is_some_and(|m| m.0 == mark) {
+            self.marks.pop();
+        }
+        self.inner.unmark(mark);
     }
 
     /// What the loop takes back, such as an opening in which nothing was written, leaves the record too: the record

@@ -187,6 +187,8 @@ pub trait Mind {
     /// The model's own chance, from 0 to 1, of writing this token next.
     fn chance(&mut self, token: u32) -> Result<f32>;
     fn mark(&mut self) -> Self::Mark;
+    /// Releases a snapshot mark that is no longer needed (strict LIFO no-op if superseded).
+    fn unmark(&mut self, _mark: Self::Mark) {}
     fn back(&mut self, to: Self::Mark) -> Result<()>;
     /// Total tokens currently held in the model's context (`0` if untracked).
     fn context_tokens(&self) -> usize {
@@ -294,6 +296,9 @@ pub struct Settings {
     pub passive_frame_cooldown_s: f64,
     /// Minimum changed 32×32 squares required to wake the model on passive screen changes (`0` allows any change).
     pub passive_min_squares: usize,
+    /// When true, calls `Mind::chance(self.end)` once when entering `Writing::Words` to populate `Opening::quiet`.
+    /// Disabled by `Settings::with_live()` so live MTP sessions do not flush speculative windows or double-run `lm_head`.
+    pub measure_quiet: bool,
 }
 
 impl Default for Settings {
@@ -323,6 +328,7 @@ impl Default for Settings {
             client_native_zoom: false,
             passive_frame_cooldown_s: 0.0,
             passive_min_squares: 0,
+            measure_quiet: true,
         }
     }
 }
@@ -347,6 +353,7 @@ impl Settings {
         self.silent_sentinel = true;
         self.passive_frame_cooldown_s = 0.65;
         self.passive_min_squares = 10;
+        self.measure_quiet = false;
         self
     }
 }
@@ -1744,14 +1751,19 @@ impl<M: Mind> Stream<M> {
                 let mark = self.mind.mark();
                 let t = self.write()?;
                 if t == self.think_end {
+                    self.mind.unmark(mark);
                     self.flush(out, false);
                     turn.part = Writing::Words;
                 } else if t == self.end {
                     // A turn that ends in the middle of a thought is over. The thought is closed first, so that the
                     // conversation keeps the form the model knows.
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                     return self.finish(turn, CUT, now, out);
                 } else {
+                    self.mind.unmark(mark);
                     turn.note.kept = true;
                     turn.note.thought += 1;
                     self.put(t, out, false);
@@ -1759,7 +1771,7 @@ impl<M: Mind> Stream<M> {
                 }
             }
             Writing::Words => {
-                if turn.note.quiet.is_none() {
+                if self.set.measure_quiet && turn.note.quiet.is_none() {
                     turn.note.quiet = Some(self.chance(self.end)?);
                 }
                 // From before every token once `[silent]` checking resolves (skipping redundant snapshots while
@@ -1774,6 +1786,9 @@ impl<M: Mind> Stream<M> {
                 };
                 let t = self.write()?;
                 if t == self.end {
+                    if let Some(m) = mark {
+                        self.mind.unmark(m);
+                    }
                     if !turn.silent_resolved {
                         // Flush any remaining UTF-8 bytes into `silent_buf` before checking the sentinel.
                         if !self.partial.is_empty() {
@@ -1831,9 +1846,15 @@ impl<M: Mind> Stream<M> {
                     // A stray marker would garble the conversation. It is taken back, and the turn ends there.
                     if let Some(m) = mark {
                         let _ = self.back(m);
+                        if m != turn.opened {
+                            self.mind.unmark(m);
+                        }
                     }
                     return self.finish(turn, END, now, out);
                 } else if !turn.silent_resolved {
+                    if let Some(m) = mark {
+                        self.mind.unmark(m);
+                    }
                     self.partial.extend(self.tok.token_bytes(t));
                     let whole = match std::str::from_utf8(&self.partial) {
                         Ok(_) => self.partial.len(),
@@ -1861,6 +1882,9 @@ impl<M: Mind> Stream<M> {
                         out.push(Out::Say(text));
                     }
                 } else {
+                    if let Some(m) = mark {
+                        self.mind.unmark(m);
+                    }
                     turn.note.kept = true;
                     turn.note.said += 1;
                     turn.note.first.get_or_insert(now);
@@ -1882,6 +1906,9 @@ impl<M: Mind> Stream<M> {
                         Ok(action) if self.stuck_handoff.is_some() => {
                             // Tool calls are disallowed on the final spoken stuck-handoff turn (checked before target_moved).
                             self.back(mark)?;
+                            if mark != turn.opened {
+                                self.mind.unmark(mark);
+                            }
                             out.push(Out::Cancelled(format!("blocked tool during stuck handoff: {}", action.short())));
                             turn.repeat_stopped = true;
                             self.finish(turn, END, now, out)?;
@@ -1892,6 +1919,9 @@ impl<M: Mind> Stream<M> {
                             // another opening once it has seen the change.
                             self.cancels += 1;
                             self.back(mark)?;
+                            if mark != turn.opened {
+                                self.mind.unmark(mark);
+                            }
                             out.push(Out::Cancelled(action.short()));
                             turn.cancelled = true;
                             self.finish(turn, END, now, out)?;
@@ -1901,6 +1931,9 @@ impl<M: Mind> Stream<M> {
                         Ok(action) => {
                             if self.set.max_repeats > 0 && self.repeat_cycle.iter().any(|c| same_action_for_repeat(c, &action)) {
                                 self.back(mark)?;
+                                if mark != turn.opened {
+                                    self.mind.unmark(mark);
+                                }
                                 out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
                                 turn.repeat_stopped = true;
                                 self.stuck_handoff = Some(action.short());
@@ -2087,6 +2120,9 @@ impl<M: Mind> Stream<M> {
                             self.results.push_back(Some(format!("That call could not be read ({why}), so nothing was done.")));
                         }
                     }
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                     turn.note.kept = true;
                     turn.part = Writing::Words;
                 } else if self.tok.is_control(t)
@@ -2095,6 +2131,9 @@ impl<M: Mind> Stream<M> {
                     // It never finished the call: the turn ended inside it, or it ran on and on. An unfinished call
                     // never fires, and is taken back.
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                     return self.finish(turn, END, now, out);
                 } else {
                     self.call.extend(self.tok.token_bytes(t));
@@ -2111,6 +2150,7 @@ impl<M: Mind> Stream<M> {
     /// it itself.
     fn finish(&mut self, mut turn: Turn<M::Mark>, owed: &'static str, now: f64, out: &mut Vec<Out>) -> Result<()> {
         if turn.note.kept {
+            self.mind.unmark(turn.opened);
             self.flush(out, !matches!(turn.part, Writing::Thought { .. }));
             self.stood = Stood { input: false, text: false, owed };
             let said = std::mem::take(&mut self.turn_said);
@@ -2136,6 +2176,7 @@ impl<M: Mind> Stream<M> {
             self.turn_said.clear();
             let rewound = self.back(turn.opened).is_ok();
             if rewound {
+                self.mind.unmark(turn.opened);
                 self.stood = turn.before;
                 self.passive_dup_streak = 0;
             } else {
@@ -2200,6 +2241,9 @@ impl<M: Mind> Stream<M> {
             Writing::Call { mark, .. } => {
                 if turn.note.kept {
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                 }
                 END
             }

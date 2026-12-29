@@ -12,7 +12,7 @@ use candle_core::cuda_backend::cudarc::driver::{
 };
 use candle_core::cuda_backend::{CudaStorageSlice, DeviceId};
 use candle_core::op::BackpropOp;
-use candle_core::{CpuStorage, CudaDevice, CudaStorage, DType, DeviceLocation, InplaceOp1, Layout, Shape, Storage, Tensor};
+use candle_core::{CpuStorage, CudaDevice, CudaStorage, DType, Device, DeviceLocation, InplaceOp1, Layout, Shape, Storage, Tensor};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -70,6 +70,11 @@ extern_typed! {
         src: *const c_void, dst: *mut c_void, heads: c_int, n_tokens: c_int, dim: c_int, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_vit_patchify_u8(qwen4_vit_patchify_u8_f32, qwen4_vit_patchify_u8_bf16)(
+        rgb: *const u8, coords: *const u32, out: *mut c_void,
+        n_patches: c_int, img_width: c_int, p: c_int, frames: c_int, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_moe_decode_probs(qwen4_moe_decode_probs_f32, qwen4_moe_decode_probs_bf16)(
         x: *const c_void, probs: *const c_void, gate_up: *const c_void, down: *const c_void, out: *mut c_void,
         top_idx: *mut u32, top_w: *mut f32, inter: *mut c_void,
@@ -99,6 +104,18 @@ extern_typed! {
         hidden: c_int, lowrank: c_int, streams: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_stream_mix_decode_prenormed(qwen4_stream_mix_decode_prenormed_f32, qwen4_stream_mix_decode_prenormed_bf16)(
+        down_and_back: *const c_void, up: *const c_void,
+        normed_in: *mut c_void, scratch_low: *mut c_void, mixed_out: *mut c_void, back_out: *mut c_void,
+        hidden: c_int, lowrank: c_int, streams: c_int, stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_stream_mix_verify_v(qwen4_stream_mix_verify_v_f32, qwen4_stream_mix_verify_v_bf16)(
+        x: *const c_void, norm_scale: *const c_void, down_and_back: *const c_void, up: *const c_void,
+        scratch_normed: *mut c_void, scratch_low: *mut c_void, mixed_out: *mut c_void, back_out: *mut c_void,
+        tokens: c_int, hidden: c_int, lowrank: c_int, streams: c_int, eps: f32, skip_norm: c_int, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_stream_mix_split_act(qwen4_stream_mix_split_act_f32, qwen4_stream_mix_split_act_bf16)(
         db: *const c_void, low_out: *mut c_void, back_out: *mut c_void,
         tokens: c_int, lowrank: c_int, streams: c_int, stream: *mut c_void,
@@ -114,6 +131,12 @@ extern_typed! {
         tokens: c_int, hidden: c_int, streams: c_int, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_add_back_hc_norm(qwen4_add_back_hc_norm_f32, qwen4_add_back_hc_norm_bf16)(
+        streams_in: *const c_void, out_in: *const c_void, back_in: *const c_void, norm_scale: *const c_void,
+        h_out: *mut c_void, normed_out: *mut c_void,
+        tokens: c_int, hidden: c_int, streams: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_argmax(qwen4_argmax_f32, qwen4_argmax_bf16)(
         data: *const c_void, block_vals: *mut f32, block_idxs: *mut u32, out_idx: *mut u32,
         n: usize, stream: *mut c_void,
@@ -126,6 +149,13 @@ extern_typed! {
         scratch_gated: *mut c_void, scratch_conv_in: *mut c_void, out: *mut c_void, past_out: *mut c_void,
         tokens: c_int, hidden: c_int, streams: c_int, kernel_size: c_int, dilation: c_int, eps: f32,
         stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_ngram_gather_gpu(qwen4_ngram_gather_gpu_f32, qwen4_ngram_gather_gpu_bf16)(
+        tok_ids: *const u32, last2: *const u32, shard_ptrs: *const u64,
+        multipliers: *const i64, sizes: *const i64, offsets: *const i64,
+        out: *mut c_void, tokens: c_int, num_heads: c_int, per_ngram: c_int, width: c_int,
+        part_rows: usize, eos: u32, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_gdn_decode_step(qwen4_gdn_decode_step_f32, qwen4_gdn_decode_step_bf16)(
@@ -156,6 +186,14 @@ extern_typed! {
         k_slab: *mut c_void, v_slab: *mut c_void, index_slab: *mut f32, tail: *mut c_void,
         tokens: c_int, past_len: c_int, heads: c_int, kv_heads: c_int, dim: c_int,
         search_heads: c_int, search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_attn_prep_kv_only(qwen4_attn_prep_kv_only_f32, qwen4_attn_prep_kv_only_bf16)(
+        proj: *const c_void, cos_in: *const c_void, sin_in: *const c_void,
+        k_scale: *const c_void, sk_scale: *const c_void,
+        k_slab: *mut c_void, v_slab: *mut c_void, index_slab: *mut f32, tail: *mut c_void,
+        tokens: c_int, past_len: c_int, kv_heads: c_int, dim: c_int,
+        search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_attn_sparse_forward(qwen4_attn_sparse_forward_f32, qwen4_attn_sparse_forward_bf16)(
@@ -210,6 +248,13 @@ extern_typed! {
         hidden: c_int, wide: c_int, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_graph_attn_kv_only_1tok(qwen4_graph_attn_kv_only_1tok_f32, qwen4_graph_attn_kv_only_1tok_bf16)(
+        params: *const c_void, proj: *const c_void, cos_in: *const c_void, sin_in: *const c_void,
+        k_scale: *const c_void, sk_scale: *const c_void,
+        k_slab: *mut c_void, v_slab: *mut c_void, index_slab: *mut f32, tail: *mut c_void,
+        kv_heads: c_int, dim: c_int, search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_verify_embed_rope_v(qwen4_verify_embed_rope_v_f32, qwen4_verify_embed_rope_v_bf16)(
         params: *const c_void, embed_table: *const c_void, inv_axis: *const c_int, inv_freq: *const f32,
         h_out: *mut c_void, cos_out: *mut c_void, sin_out: *mut c_void,
@@ -237,13 +282,9 @@ extern_typed! {
         eps: f32, stream: *mut c_void,
     ) -> c_int;
 
-    fn qwen4_verify_silu_mul_v(qwen4_verify_silu_mul_v_f32, qwen4_verify_silu_mul_v_bf16)(
-        gate_up: *const c_void, out: *mut c_void, inner: c_int, v_tokens: c_int, stream: *mut c_void,
-    ) -> c_int;
-
     fn qwen4_verify_moe_v(qwen4_verify_moe_v_f32, qwen4_verify_moe_v_bf16)(
         x: *const c_void, router_sg: *const c_void, gate_up: *const c_void, down: *const c_void,
-        shared_out: *const c_void,
+        shared_gate_up: *const c_void, shared_down: *const c_void,
         top_idx: *mut u32, top_w: *mut f32, shared_w: *mut f32,
         unique_e: *mut u32, unique_mask: *mut u32, unique_slot: *mut u8, num_unique: *mut c_int,
         inter: *mut c_void, part_out: *mut c_void, out: *mut c_void,
@@ -251,7 +292,8 @@ extern_typed! {
     ) -> c_int;
 
     fn qwen4_verify_argmax_v(qwen4_verify_argmax_v_f32, qwen4_verify_argmax_v_bf16)(
-        logits: *const c_void, out_ids: *mut u32, vocab: c_int, v_tokens: c_int, stream: *mut c_void,
+        logits: *const c_void, block_vals: *mut f32, block_idxs: *mut u32, out_ids: *mut u32,
+        vocab: c_int, v_tokens: c_int, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_commit_range(qwen4_commit_range_f32, qwen4_commit_range_bf16)(
@@ -269,6 +311,10 @@ extern_typed! {
 
 unsafe extern "C" {
     fn qwen4_cuda_set_device(device_id: c_int) -> c_int;
+    fn qwen4_vit_flash_attn_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void,
+        heads: c_int, n_tokens: c_int, dim: c_int, scale: f32, stream: *mut c_void,
+    ) -> c_int;
     fn qwen4_cuda_error_string(code: c_int) -> *const c_char;
     fn qwen4_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cuda_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> c_int;
@@ -289,9 +335,18 @@ unsafe extern "C" {
         device_id: c_int, name_buf: *mut c_char, name_cap: c_int,
         sm_count: *mut c_int, cc_major: *mut c_int, cc_minor: *mut c_int, peak_bw_gb_s: *mut f64,
     ) -> c_int;
+    fn qwen4_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> c_int;
+    fn qwen4_mtp_draft_to_verify_params(
+        draft_params: *const c_void, draft_toks: *const u32, verify_params: *mut c_void,
+        v_tokens: c_int, stream: *mut c_void,
+    ) -> c_int;
 
     fn qwen4_cublas_create(out_handle: *mut *mut c_void, workspace: *mut c_void, ws_bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cublas_destroy(handle: *mut c_void) -> c_int;
+    fn qwen4_gemv_bf16(
+        x: *const c_void, w: *const c_void, y: *mut c_void,
+        m: c_int, n: c_int, k: c_int, stream: *mut c_void,
+    ) -> c_int;
     fn qwen4_cublas_set_stream(handle: *mut c_void, stream: *mut c_void) -> c_int;
     fn qwen4_cublas_gemm(
         handle: *mut c_void, trans_w: c_int, x: *const c_void, w: *const c_void, y: *mut c_void,
@@ -678,6 +733,112 @@ pub fn vit_heads_to_tokens(x: &Tensor) -> Result<Tensor> {
         let (dp, _gd) = slice_mut_ptr(&mut out_slice, &stream);
         let rc = unsafe { qwen4_vit_heads_to_tokens(dtype, sp, dp, heads as c_int, n as c_int, dim as c_int, stream_ptr(&stream)) };
         check_cuda(rc, "qwen4_vit_heads_to_tokens")?;
+    }
+    Ok(cuda_tensor(&dev, out_slice, (n, heads * dim)))
+}
+
+/// Direct GPU `u8` RGB patchify into `[n_patches, 3 * frames * p * p]` in `dtype` (`F32` or `BF16`).
+/// Cuts H2D upload by 8x vs CPU `Vec<f32>` patchification while matching `Vision::cut` bit-for-bit.
+pub fn vit_patchify_u8(
+    rgb: &[u8],
+    coords: &[u32],
+    img_width: usize,
+    p: usize,
+    frames: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "vit_patchify_u8 supports F32/BF16, got {dtype:?}");
+    ensure!(coords.len().is_multiple_of(2), "vit_patchify_u8 coords length must be even");
+    ensure!(img_width > 0 && p > 0 && frames > 0, "vit_patchify_u8 requires positive width/patch/frames");
+    ensure!(rgb.len().is_multiple_of(img_width * 3), "vit_patchify_u8 rgb len must be multiple of width*3");
+    let img_height = rgb.len() / (img_width * 3);
+    let n_patches = coords.len() / 2;
+    let patch_elems = 3 * frames * p * p;
+    if n_patches == 0 {
+        return Ok(Tensor::zeros((0, patch_elems), dtype, device)?);
+    }
+    for rc in coords.chunks_exact(2) {
+        let (r, c) = (rc[0] as usize, rc[1] as usize);
+        ensure!(
+            r.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|y| y <= img_height)
+                && c.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|x| x <= img_width),
+            "vit_patchify_u8 patch ({r}, {c}) out of bounds for {img_width}x{img_height}"
+        );
+    }
+    ensure!(
+        i32::try_from(n_patches).is_ok()
+            && i32::try_from(img_width).is_ok()
+            && i32::try_from(p).is_ok()
+            && i32::try_from(frames).is_ok(),
+        "vit_patchify_u8 dims overflow i32"
+    );
+    let dev = match device {
+        Device::Cuda(d) => d,
+        _ => bail!("vit_patchify_u8 requires CUDA device"),
+    };
+    set_device(dev)?;
+    let stream = dev.cuda_stream();
+    let d_rgb = dev.clone_htod(rgb)?;
+    let d_coords = dev.clone_htod(coords)?;
+    let mut out_slice = alloc_slice(dev, dtype, n_patches * patch_elems)?;
+    {
+        let (rp, _gr) = d_rgb.device_ptr(&stream);
+        let (cp, _gc) = d_coords.device_ptr(&stream);
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_vit_patchify_u8(
+                dtype,
+                rp as *const u8,
+                cp as *const u32,
+                op,
+                n_patches as c_int,
+                img_width as c_int,
+                p as c_int,
+                frames as c_int,
+                stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_vit_patchify_u8")?;
+    }
+    Ok(cuda_tensor(dev, out_slice, (n_patches, patch_elems)))
+}
+
+/// Non-causal tiled BF16 WMMA ViT FlashAttention: `[H, N, D]` Q/K/V -> `[N, H * D]` BF16 (fuses `vit_heads_to_tokens`).
+pub fn vit_flash_attn_bf16(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+    let (q, k, v) = (contig(q)?, contig(k)?, contig(v)?);
+    ensure!(
+        q.dtype() == DType::BF16 && k.dtype() == DType::BF16 && v.dtype() == DType::BF16,
+        "vit_flash_attn_bf16 requires BF16 Q/K/V"
+    );
+    let (heads, n, dim) = q.dims3()?;
+    ensure!(
+        k.dims() == [heads, n, dim] && v.dims() == [heads, n, dim]
+            && dim > 0 && dim <= 128 && heads > 0 && heads <= 65535 && n.div_ceil(32) <= 65535
+            && i32::try_from(n).is_ok(),
+        "vit_flash_attn_bf16 shape/bounds mismatch"
+    );
+    let ((qs, ql), (ks, kl), (vs, vl)) = (q.storage_and_layout(), k.storage_and_layout(), v.storage_and_layout());
+    let (qc, kc, vc) = (as_cuda(&qs, "vit_flash_attn_bf16")?, as_cuda(&ks, "vit_flash_attn_bf16")?, as_cuda(&vs, "vit_flash_attn_bf16")?);
+    let dev = qc.device.clone();
+    check_same_device(&dev, &[kc, vc], "vit_flash_attn_bf16")?;
+    if n == 0 {
+        return Ok(Tensor::zeros((0, heads * dim), DType::BF16, &Device::Cuda(dev))?);
+    }
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, DType::BF16, n * heads * dim)?;
+    {
+        let (qp, _gq) = storage_const_ptr(qc, ql, &stream, DType::BF16)?;
+        let (kp, _gk) = storage_const_ptr(kc, kl, &stream, DType::BF16)?;
+        let (vp, _gv) = storage_const_ptr(vc, vl, &stream, DType::BF16)?;
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_vit_flash_attn_bf16(
+                qp, kp, vp, op, heads as c_int, n as c_int, dim as c_int, scale as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_vit_flash_attn_bf16")?;
     }
     Ok(cuda_tensor(&dev, out_slice, (n, heads * dim)))
 }
@@ -1112,6 +1273,149 @@ pub fn add_back(streams_in: &Tensor, out_in: &Tensor, back_in: &Tensor) -> Resul
         check_cuda(rc, "qwen4_add_back")?;
     }
     Ok(cuda_tensor(&dev, dst_slice, (tokens, wide)))
+}
+
+/// Fused `add_back + grouped RMSNorm`: returns `(h_out, normed_out)` in one kernel launch (P2.7C).
+pub fn add_back_hc_norm(
+    streams_in: &Tensor, out_in: &Tensor, back_in: &Tensor, norm_scale: &Tensor, eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let (streams_in, out_in, back_in) = (contig(streams_in)?, contig(out_in)?, contig(back_in)?);
+    let norm_scale = contig(&norm_scale.to_dtype(DType::F32)?)?;
+    let dtype = streams_in.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16) && out_in.dtype() == dtype && back_in.dtype() == dtype, "add_back_hc_norm dtype mismatch");
+    let (tokens, wide) = streams_in.dims2()?;
+    let (ot, hidden) = out_in.dims2()?;
+    let (bt, streams) = back_in.dims2()?;
+    ensure!(ot == tokens && bt == tokens && hidden > 0 && streams > 0 && wide == streams * hidden, "add_back_hc_norm shape mismatch");
+    ensure!(norm_scale.dims() == [streams, hidden] || norm_scale.dims() == [wide], "add_back_hc_norm scale shape mismatch");
+
+    let ((ss, sl), (os, ol), (bs, bl), (ns, nl)) = (
+        streams_in.storage_and_layout(), out_in.storage_and_layout(),
+        back_in.storage_and_layout(), norm_scale.storage_and_layout(),
+    );
+    let (sc, oc, bc, nc) = (
+        as_cuda(&ss, "add_back_hc_norm")?, as_cuda(&os, "add_back_hc_norm")?,
+        as_cuda(&bs, "add_back_hc_norm")?, as_cuda(&ns, "add_back_hc_norm")?,
+    );
+    let dev = sc.device.clone();
+    check_same_device(&dev, &[oc, bc, nc], "add_back_hc_norm")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut h_out = alloc_slice(&dev, dtype, tokens * wide)?;
+    let mut normed_out = alloc_slice(&dev, dtype, tokens * wide)?;
+    {
+        let (sp, _gs) = storage_const_ptr(sc, sl, &stream, dtype)?;
+        let (op, _go) = storage_const_ptr(oc, ol, &stream, dtype)?;
+        let (bp, _gb) = storage_const_ptr(bc, bl, &stream, dtype)?;
+        let (np, _gn) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (hp, _gh) = slice_mut_ptr(&mut h_out, &stream);
+        let (nop, _gno) = slice_mut_ptr(&mut normed_out, &stream);
+        let rc = unsafe {
+            qwen4_add_back_hc_norm(
+                dtype, sp, op, bp, np, hp, nop,
+                tokens as c_int, hidden as c_int, streams as c_int, eps as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_add_back_hc_norm")?;
+    }
+    Ok((cuda_tensor(&dev, h_out, (tokens, wide)), cuda_tensor(&dev, normed_out, (tokens, wide))))
+}
+
+/// Fused `V <= 8` StreamMix verify kernel: returns `(mixed, Option<back>)` (P2.7C).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_verify_v(
+    x: &Tensor, norm_scale: &Tensor, down_and_back: &Tensor, up: &Tensor,
+    hidden: usize, lowrank: usize, streams: usize, has_back: bool, eps: f64,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let (x, down_and_back, up) = (contig(x)?, contig(down_and_back)?, contig(up)?);
+    let norm_scale = contig(&norm_scale.to_dtype(DType::F32)?)?;
+    let dtype = x.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16) && down_and_back.dtype() == dtype && up.dtype() == dtype, "stream_mix_verify_v dtype mismatch");
+    let (tokens, wide) = x.dims2()?;
+    ensure!((1..=8).contains(&tokens) && wide == streams * hidden, "stream_mix_verify_v shape mismatch");
+    let db_rows = lowrank + if has_back { streams } else { 0 };
+    ensure!(down_and_back.dims() == [db_rows, wide] && up.dims() == [wide, lowrank], "stream_mix_verify_v weight shape mismatch");
+    ensure!(norm_scale.dims() == [streams, hidden] || norm_scale.dims() == [wide], "stream_mix_verify_v scale shape mismatch");
+
+    let ((xs, xl), (ns, nl), (dbs, dbl), (us, ul)) = (
+        x.storage_and_layout(), norm_scale.storage_and_layout(),
+        down_and_back.storage_and_layout(), up.storage_and_layout(),
+    );
+    let (xc, nc, dbc, uc) = (
+        as_cuda(&xs, "stream_mix_verify_v")?, as_cuda(&ns, "stream_mix_verify_v")?,
+        as_cuda(&dbs, "stream_mix_verify_v")?, as_cuda(&us, "stream_mix_verify_v")?,
+    );
+    let dev = xc.device.clone();
+    check_same_device(&dev, &[nc, dbc, uc], "stream_mix_verify_v")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut s_normed = alloc_slice(&dev, dtype, tokens * wide)?;
+    let mut s_low = alloc_slice(&dev, dtype, tokens * lowrank)?;
+    let mut mixed = alloc_slice(&dev, dtype, tokens * hidden)?;
+    let mut back = if has_back { Some(alloc_slice(&dev, dtype, tokens * streams)?) } else { None };
+    {
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (np, _gn) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (dbp, _gdb) = storage_const_ptr(dbc, dbl, &stream, dtype)?;
+        let (up_p, _gu) = storage_const_ptr(uc, ul, &stream, dtype)?;
+        let (snp, _gsn) = slice_mut_ptr(&mut s_normed, &stream);
+        let (slp, _gsl) = slice_mut_ptr(&mut s_low, &stream);
+        let (mp, _gm) = slice_mut_ptr(&mut mixed, &stream);
+        let (bp, _gb) = match back.as_mut() {
+            Some(b) => {
+                let (p, g) = slice_mut_ptr(b, &stream);
+                (p, Some(g))
+            }
+            None => (std::ptr::null_mut(), None),
+        };
+        let rc = unsafe {
+            qwen4_stream_mix_verify_v(
+                dtype, xp, np, dbp, up_p, snp, slp, mp, bp,
+                tokens as c_int, hidden as c_int, lowrank as c_int, streams as c_int,
+                eps as f32, 0, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_stream_mix_verify_v")?;
+    }
+    Ok((
+        cuda_tensor(&dev, mixed, (tokens, hidden)),
+        back.map(|b| cuda_tensor(&dev, b, (tokens, streams))),
+    ))
+}
+
+/// Queries `(free_bytes, total_bytes)` of VRAM on `dev` via `cudaMemGetInfo`.
+pub fn mem_get_info(dev: &CudaDevice) -> Result<(usize, usize)> {
+    set_device(dev)?;
+    let (mut free_b, mut total_b) = (0usize, 0usize);
+    check_cuda(unsafe { qwen4_cuda_mem_get_info(&mut free_b, &mut total_b) }, "cudaMemGetInfo")?;
+    Ok((free_b, total_b))
+}
+
+/// Native `[N, K]` row-major BF16 GEMV (`y[M, N] = x[M, K] @ w[N, K]^T`, strict FP32 accumulation) (P2.7E).
+pub fn gemv_bf16(x: &Tensor, w_nk: &Tensor) -> Result<Tensor> {
+    let (x, w_nk) = (contig(x)?, contig(w_nk)?);
+    ensure!(x.dtype() == DType::BF16 && w_nk.dtype() == DType::BF16, "gemv_bf16 requires BF16 tensors");
+    let (m, k) = x.dims2()?;
+    let (n, wk) = w_nk.dims2()?;
+    ensure!(k == wk && m > 0 && n > 0 && k > 0, "gemv_bf16 shape mismatch: x={:?}, w={:?}", x.dims(), w_nk.dims());
+    let ((xs, xl), (ws, wl)) = (x.storage_and_layout(), w_nk.storage_and_layout());
+    let (xc, wc) = (as_cuda(&xs, "gemv_bf16")?, as_cuda(&ws, "gemv_bf16")?);
+    let dev = xc.device.clone();
+    check_same_device(&dev, &[wc], "gemv_bf16")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut y_slice = alloc_slice(&dev, DType::BF16, m * n)?;
+    {
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, DType::BF16)?;
+        let (wp, _gw) = storage_const_ptr(wc, wl, &stream, DType::BF16)?;
+        let (yp, _gy) = slice_mut_ptr(&mut y_slice, &stream);
+        let rc = unsafe { qwen4_gemv_bf16(xp, wp, yp, m as c_int, n as c_int, k as c_int, stream_ptr(&stream)) };
+        check_cuda(rc, "qwen4_gemv_bf16")?;
+    }
+    Ok(cuda_tensor(&dev, y_slice, (m, n)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1813,7 +2117,8 @@ pub fn ngram_fused_state(
     let scratch_arc = get_scratch(&MIX_SCRATCH, &dev, MixScratch::new)?;
     let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
     let scratch = &mut *scratch_guard;
-    if keep > 0 {
+    let in_place = keep > 0 && keep <= 16;
+    if keep > 0 && !in_place {
         grow(&mut scratch.ngram_past_tmp_bytes, &dev, past_bytes.max(16))?;
     }
 
@@ -1821,13 +2126,19 @@ pub fn ngram_fused_state(
         let (pt_p, _g9) = scratch.ngram_past_tmp_bytes.device_ptr_mut(&stream);
         let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
         let past_ptr = if keep > 0 { (act_base + past_off as u64) as *mut c_void } else { std::ptr::null_mut() };
-        let past_out_ptr = if keep > 0 { pt_p as *mut c_void } else { std::ptr::null_mut() };
+        let past_out_ptr = if keep == 0 {
+            std::ptr::null_mut()
+        } else if in_place {
+            past_ptr
+        } else {
+            pt_p as *mut c_void
+        };
         let out_slice = ngram_launch(
             &dev, &stream, dtype, &x, &k_raw, &val, &key_scale, &query_scale, &conv_scale, &conv_w,
             past_ptr as *const c_void, past_out_ptr, tokens, hidden, streams, kernel_size, dilation, eps,
             &mut scratch.ngram_gated_bytes, &mut scratch.ngram_cin_bytes, "qwen4_ngram_state",
         )?;
-        if keep > 0 {
+        if keep > 0 && !in_place {
             memcpy_d2d_async(past_ptr, past_out_ptr as *const c_void, past_bytes, stream_ptr(&stream))?;
         }
         out_slice
@@ -1966,6 +2277,122 @@ pub fn attn_forward_mtp_state(
         proj, cos, sin, q_scale, k_scale, sq_scale, sk_scale,
         state, None, heads, kv_heads, dim, search_heads, search_dim, limit, group, eps,
     )
+}
+
+/// KV/index/tail-only MTP slab update for `T >= 1` (`proj` is packed `[K, V, SK]` with `2*kv_heads*dim + search_dim` cols).
+/// Skips Q, SQ, indexer scoring/top-K, split-K/prefill attention, and output projection.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prep_kv_only_mtp_state(
+    proj: &Tensor, cos: &Tensor, sin: &Tensor,
+    k_scale: &Tensor, sk_scale: &Tensor,
+    state: &mut state::CudaState,
+    kv_heads: usize, dim: usize, search_dim: usize,
+    group: usize, eps: f64,
+) -> Result<()> {
+    let (proj, cos, sin, k_scale, sk_scale) = (
+        contig(proj)?, contig(cos)?, contig(sin)?, contig(k_scale)?, contig(sk_scale)?,
+    );
+    let dtype = proj.dtype();
+    let (tokens, proj_cols) = proj.dims2()?;
+    let rotary = cos.dim(1)?;
+    let past_len = state.mtp_kv_len;
+    ensure!(
+        past_len.saturating_add(tokens) <= state.layout.cap,
+        "MTP KV slab capacity {} exceeded (past={past_len} + {tokens})",
+        state.layout.cap
+    );
+    let expected_proj_cols = 2 * kv_heads * dim + search_dim;
+    ensure!(
+        state.layout.has_mtp
+            && dtype == state.layout.dtype && cos.dtype() == dtype && sin.dtype() == dtype
+            && cos.dims() == [tokens, rotary] && sin.dims() == [tokens, rotary]
+            && k_scale.dtype() == DType::F32 && sk_scale.dtype() == DType::F32
+            && k_scale.elem_count() == dim && sk_scale.elem_count() == search_dim
+            && proj_cols == expected_proj_cols && tokens > 0 && tokens <= 65535
+            && kv_heads > 0 && kv_heads <= 65535 && dim > 0 && dim <= 256
+            && search_dim > 0 && search_dim <= 256 && rotary.is_multiple_of(2)
+            && rotary <= dim && rotary <= search_dim && group > 0
+            && i32::try_from(past_len.saturating_add(tokens)).is_ok(),
+        "attn_prep_kv_only_mtp_state dim/bounds check failed"
+    );
+
+    let ((ps, pl), (cs, cl), (ss, sl), (kss, ksl), (skss, sksl)) = (
+        proj.storage_and_layout(), cos.storage_and_layout(), sin.storage_and_layout(),
+        k_scale.storage_and_layout(), sk_scale.storage_and_layout(),
+    );
+    let (pc, cc, sc, ksc, sksc) = (
+        as_cuda(&ps, "attn_prep_kv_only_mtp_state")?, as_cuda(&cs, "attn_prep_kv_only_mtp_state")?,
+        as_cuda(&ss, "attn_prep_kv_only_mtp_state")?, as_cuda(&kss, "attn_prep_kv_only_mtp_state")?,
+        as_cuda(&skss, "attn_prep_kv_only_mtp_state")?,
+    );
+    let dev = state.dev.clone();
+    check_same_device(&dev, &[pc, cc, sc, ksc, sksc], "attn_prep_kv_only_mtp_state")?;
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+
+    let mut slabs_guard = state.slabs.lock().unwrap_or_else(|e| e.into_inner());
+    let slabs = &mut *slabs_guard;
+    let tail_off = state.layout.mtp_tail_offset.ok_or_else(|| anyhow::anyhow!("missing mtp_tail_offset"))? as u64;
+
+    {
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cp, _g1) = storage_const_ptr(cc, cl, &stream, dtype)?;
+        let (sp, _g2) = storage_const_ptr(sc, sl, &stream, dtype)?;
+        let (ksp, _g3) = storage_const_ptr(ksc, ksl, &stream, DType::F32)?;
+        let (sksp, _g4) = storage_const_ptr(sksc, sksl, &stream, DType::F32)?;
+
+        let k_slice = slabs.mtp_k_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_k_slab"))?;
+        let v_slice = slabs.mtp_v_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_v_slab"))?;
+        let idx_slice = slabs.mtp_index_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_index_slab"))?;
+        let (k_base, _gk) = k_slice.device_ptr_mut(&stream);
+        let (v_base, _gv) = v_slice.device_ptr_mut(&stream);
+        let (idx_base, _gi) = idx_slice.device_ptr_mut(&stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+
+        let rc = unsafe {
+            qwen4_attn_prep_kv_only(
+                dtype, pp, cp, sp, ksp, sksp,
+                k_base as *mut c_void, v_base as *mut c_void, idx_base as *mut f32,
+                (act_base + tail_off) as *mut c_void,
+                tokens as c_int, past_len as c_int, kv_heads as c_int, dim as c_int,
+                search_dim as c_int, rotary as c_int, group as c_int, eps as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_attn_prep_kv_only")?;
+    }
+    drop(slabs_guard);
+    Ok(())
+}
+
+/// Direct 2-stage multi-block `verify_argmax_v` helper for unit-testing F32/BF16 parity and tie-breaking.
+pub fn verify_argmax_v(logits: &Tensor) -> Result<Vec<u32>> {
+    let logits = contig(logits)?;
+    let dtype = logits.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "verify_argmax_v expects F32/BF16");
+    let (v_tokens, vocab) = logits.dims2()?;
+    ensure!(v_tokens > 0 && v_tokens <= 65535 && vocab > 0 && i32::try_from(vocab).is_ok(), "verify_argmax_v invalid shape");
+    let (ls, ll) = logits.storage_and_layout();
+    let lc = as_cuda(&ls, "verify_argmax_v")?;
+    let dev = lc.device.clone();
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+    let mut block_vals = dev.alloc_zeros::<f32>(v_tokens * 64)?;
+    let mut block_idxs = dev.alloc_zeros::<u32>(v_tokens * 64)?;
+    let mut out_ids = dev.alloc_zeros::<u32>(v_tokens)?;
+    {
+        let (lp, _gl) = storage_const_ptr(lc, ll, &stream, dtype)?;
+        let (bvp, _gv) = block_vals.device_ptr_mut(&stream);
+        let (bip, _gi) = block_idxs.device_ptr_mut(&stream);
+        let (op, _go) = out_ids.device_ptr_mut(&stream);
+        let rc = unsafe {
+            qwen4_verify_argmax_v(
+                dtype, lp, bvp as *mut f32, bip as *mut u32, op as *mut u32,
+                vocab as c_int, v_tokens as c_int, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_verify_argmax_v")?;
+    }
+    Ok(dev.clone_dtoh(&out_ids)?)
 }
 
 #[allow(clippy::too_many_arguments)]
