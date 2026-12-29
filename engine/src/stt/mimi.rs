@@ -140,8 +140,9 @@ impl StreamingConv1d {
         let xs = if self.left_pad_applied {
             xs.clone()
         } else {
+            let padded = self.pad_left(xs, eff_k - self.stride)?;
             self.left_pad_applied = true;
-            self.pad_left(xs, eff_k - self.stride)?
+            padded
         };
         let xs = match self.state_prev.take() {
             Some(prev) => Tensor::cat(&[&prev, &xs], D::Minus1)?,

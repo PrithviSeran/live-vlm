@@ -1,6 +1,5 @@
 #include "common.cuh"
 
-#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,8 +21,11 @@ __global__ void stt_embed_sum_kernel(
     if (d >= d_model) return;
     float acc = qwen4::to_f32(text_emb[static_cast<size_t>(text_tok) * static_cast<size_t>(d_model) + d]);
     for (int q = 0; q < n_q; ++q) {
-        const size_t row = static_cast<size_t>(q) * static_cast<size_t>(audio_vocab) + static_cast<size_t>(codes[q]);
-        acc += qwen4::to_f32(audio_emb[row * static_cast<size_t>(d_model) + d]);
+        const uint32_t code = codes[q];
+        if (code < static_cast<uint32_t>(audio_vocab)) {
+            const size_t row = static_cast<size_t>(q) * static_cast<size_t>(audio_vocab) + static_cast<size_t>(code);
+            acc += qwen4::to_f32(audio_emb[row * static_cast<size_t>(d_model) + d]);
+        }
     }
     out[d] = qwen4::from_f32<T>(acc);
 }
@@ -84,6 +86,23 @@ __global__ void stt_silu_mul_kernel(
     out[i] = qwen4::from_f32<T>(qwen4::silu_f32(g) * u);
 }
 
+// Ranks valid non-NaN floats above NaN (including -INFINITY), inactive lanes (0xffffffffu) last,
+// and breaks ties by lowest index.
+__device__ __forceinline__ bool stt_is_better_argmax(
+    float cand_v,
+    uint32_t cand_i,
+    float cur_v,
+    uint32_t cur_i
+) {
+    if (cand_i == 0xffffffffu) return false;
+    if (cur_i == 0xffffffffu) return true;
+    const bool cand_nan = isnan(cand_v);
+    const bool cur_nan = isnan(cur_v);
+    if (cand_nan != cur_nan) return !cand_nan;
+    if (cand_nan) return cand_i < cur_i;
+    return cand_v > cur_v || (cand_v == cur_v && cand_i < cur_i);
+}
+
 template <typename T>
 __global__ void stt_pack_out_kernel(
     const T* __restrict__ logits,
@@ -95,13 +114,14 @@ __global__ void stt_pack_out_kernel(
     __shared__ float s_val[256];
     __shared__ uint32_t s_idx[256];
 
-    float best_v = -FLT_MAX;
-    uint32_t best_i = 0;
+    float best_v = -INFINITY;
+    uint32_t best_i = 0xffffffffu;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
         const float v = qwen4::to_f32(logits[i]);
-        if (v > best_v || (v == best_v && static_cast<uint32_t>(i) < best_i)) {
+        const uint32_t idx = static_cast<uint32_t>(i);
+        if (stt_is_better_argmax(v, idx, best_v, best_i)) {
             best_v = v;
-            best_i = static_cast<uint32_t>(i);
+            best_i = idx;
         }
     }
     s_val[threadIdx.x] = best_v;
@@ -112,7 +132,7 @@ __global__ void stt_pack_out_kernel(
         if (threadIdx.x < stride) {
             const float ov = s_val[threadIdx.x + stride];
             const uint32_t oi = s_idx[threadIdx.x + stride];
-            if (ov > s_val[threadIdx.x] || (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
+            if (stt_is_better_argmax(ov, oi, s_val[threadIdx.x], s_idx[threadIdx.x])) {
                 s_val[threadIdx.x] = ov;
                 s_idx[threadIdx.x] = oi;
             }
@@ -121,19 +141,27 @@ __global__ void stt_pack_out_kernel(
     }
 
     if (threadIdx.x == 0) {
-        out_pair[0] = static_cast<float>(s_idx[0]);
-        float max_e = -FLT_MAX;
+        const uint32_t winner = (s_idx[0] == 0xffffffffu) ? 0u : s_idx[0];
+        out_pair[0] = __uint_as_float(winner);
+
+        float max_e = -INFINITY;
         for (int j = 0; j < extra_dim; ++j) {
-            max_e = fmaxf(max_e, qwen4::to_f32(extra2[j]));
+            const float v = qwen4::to_f32(extra2[j]);
+            if (!isnan(v)) {
+                max_e = fmaxf(max_e, v);
+            }
         }
         float sum_e = 0.0f;
         float e0 = 0.0f;
-        for (int j = 0; j < extra_dim; ++j) {
-            const float ex = expf(qwen4::to_f32(extra2[j]) - max_e);
-            if (j == 0) e0 = ex;
-            sum_e += ex;
+        if (isfinite(max_e)) {
+            for (int j = 0; j < extra_dim; ++j) {
+                const float v = qwen4::to_f32(extra2[j]);
+                const float ex = isnan(v) ? 0.0f : expf(v - max_e);
+                if (j == 0) e0 = ex;
+                sum_e += ex;
+            }
         }
-        out_pair[1] = e0 / sum_e;
+        out_pair[1] = (isfinite(max_e) && sum_e > 0.0f) ? (e0 / sum_e) : 0.0f;
     }
 }
 

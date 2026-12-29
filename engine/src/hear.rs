@@ -254,8 +254,9 @@ pub(crate) fn pieces(file: &[u8]) -> Result<Vec<String>> {
                 5 => 4,
                 other => bail!("the word list has a field of kind {other}"),
             };
-            let bytes = b.get(at..at + len).context("the word list is cut short")?;
-            at += len;
+            let end = at.checked_add(len).context("the word list is cut short")?;
+            let bytes = b.get(at..end).context("the word list is cut short")?;
+            at = end;
             f(key >> 3, if key & 7 == 2 { Some(bytes) } else { None })?;
         }
         Ok(())

@@ -189,10 +189,17 @@ impl AsrState {
 
 // ---------------------------------------------------------------- Shared Primitives
 
+/// Whether fused CUDA STT kernels may run on `device` (disabled when `ENGINE_OPS=candle`).
+#[cfg(feature = "cuda")]
+pub(crate) fn use_fused_cuda(device: &Device) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    device.is_cuda() && *ENABLED.get_or_init(|| std::env::var("ENGINE_OPS").as_deref() != Ok("candle"))
+}
+
 /// RMSNorm over the last dimension (`eps` typically `1e-8`). Uses fused CUDA kernel when on CUDA.
 pub(crate) fn rmsnorm(x: &Tensor, alpha_f32: &Tensor, eps: f64) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
-    if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+    if use_fused_cuda(x.device()) && matches!(x.dtype(), DType::F32 | DType::BF16) {
         return crate::cuda::rmsnorm(x, alpha_f32, 1, eps);
     }
     crate::nn::rmsnorm_candle(x, alpha_f32, 1, eps)
@@ -201,7 +208,7 @@ pub(crate) fn rmsnorm(x: &Tensor, alpha_f32: &Tensor, eps: f64) -> Result<Tensor
 /// LayerNorm over the last dimension (`eps = 1e-5`). Uses fused CUDA kernel when on CUDA.
 pub(crate) fn layernorm(x: &Tensor, weight_f32: &Tensor, bias_f32: &Tensor, eps: f64) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
-    if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
+    if use_fused_cuda(x.device()) && matches!(x.dtype(), DType::F32 | DType::BF16) {
         return crate::cuda::layernorm(x, weight_f32, bias_f32, eps);
     }
     crate::nn::layernorm_candle(x, weight_f32, bias_f32, eps)
@@ -311,6 +318,7 @@ pub struct RotatingKvCache {
 
 impl RotatingKvCache {
     pub fn new(heads: usize, context: usize, head_dim: usize, dtype: DType, device: &Device) -> Result<Self> {
+        ensure!(context > 0, "RotatingKvCache context must be > 0");
         let k = Tensor::zeros((heads, context, head_dim), dtype, device)?;
         let v = Tensor::zeros((heads, context, head_dim), dtype, device)?;
         Ok(Self { k, v, context, offset: 0, seq_len: 0 })
@@ -358,7 +366,7 @@ impl RotatingKvCache {
 
     /// Absolute stream positions of all cache slots *after* appending `t` new tokens.
     pub fn positions(&self, t: usize) -> Vec<usize> {
-        if t <= self.context {
+        if t < self.context {
             let upd_offset = (self.offset + t) % self.context;
             let cache_out_len = (self.seq_len + t).min(self.context);
             (0..cache_out_len)
@@ -467,6 +475,28 @@ mod tests {
             }
             pos += t;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_kv_cache_exact_context_append_matches_positions() -> Result<()> {
+        let dev = Device::Cpu;
+        let ctx = 6usize;
+        let mut cache = RotatingKvCache::new(1, ctx, 2, DType::F32, &dev)?;
+        // Advance write pointer so offset != 0 before appending t == ctx tokens.
+        let init_vals: Vec<f32> = (0..2).flat_map(|p| [p as f32, p as f32]).collect();
+        let init_k = Tensor::from_vec(init_vals, (1, 2, 2), &dev)?;
+        cache.append(&init_k, &init_k)?;
+        assert_eq!(cache.offset(), 2);
+
+        let batch_vals: Vec<f32> = (2..2 + ctx).flat_map(|p| [p as f32, p as f32]).collect();
+        let batch_k = Tensor::from_vec(batch_vals, (1, ctx, 2), &dev)?;
+        let positions = cache.positions(ctx);
+        let (ka, _) = cache.append(&batch_k, &batch_k)?;
+        let got: Vec<f32> = ka.get(0)?.narrow(1, 0, 1)?.squeeze(1)?.to_vec1()?;
+        assert_eq!(positions, vec![2, 3, 4, 5, 6, 7]);
+        assert_eq!(got, vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(cache.offset(), 0);
         Ok(())
     }
 

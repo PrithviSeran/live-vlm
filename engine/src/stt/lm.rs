@@ -90,6 +90,7 @@ pub struct SttLm {
 
 impl SttLm {
     pub fn load(model_path: &Path, cfg: &SttConfig, device: &Device) -> Result<Self> {
+        ensure!(cfg.num_layers > 0 && cfg.n_q > 0 && cfg.context > 0, "invalid STT config dimensions");
         ensure!(cfg.dim.is_multiple_of(cfg.num_heads), "dim {} not divisible by num_heads {}", cfg.dim, cfg.num_heads);
         let head_dim = cfg.dim / cfg.num_heads;
         let dtype = device.bf16_default_to_f32();
@@ -114,6 +115,12 @@ impl SttLm {
 
         let out_norm_alpha = st.load("out_norm.alpha", device)?.reshape(cfg.dim)?.to_dtype(DType::F32)?;
         let text_linear = st.load("text_linear.weight", device)?.to_dtype(dtype)?;
+        ensure!(
+            text_linear.dims2()? == (cfg.text_card, cfg.dim),
+            "text_linear.weight shape mismatch: expected ({}, {})",
+            cfg.text_card,
+            cfg.dim
+        );
         let extra_head_2 = st
             .load(&format!("extra_heads.{FINISHED_HEAD}.weight"), device)?
             .to_dtype(dtype)?;
@@ -123,7 +130,7 @@ impl SttLm {
         #[cfg(feature = "cuda")]
         let inv_freq_1d = rope.inv_freq_1d()?;
         #[cfg(feature = "cuda")]
-        let use_fused_cuda = device.is_cuda() && std::env::var("ENGINE_OPS").as_deref() != Ok("candle");
+        let use_fused_cuda = crate::stt::use_fused_cuda(device);
 
         Ok(Self {
             text_emb,

@@ -127,7 +127,14 @@ pub(crate) fn embed_sum(
     let (text_emb, audio_emb, codes) = (contig(text_emb)?, contig(audio_emb)?, contig(codes)?);
     let dtype = text_emb.dtype();
     ensure!(matches!(dtype, DType::F32 | DType::BF16), "stt embed_sum supports F32/BF16, got {dtype:?}");
-    ensure!((text_tok as usize) < text_emb.dim(0)?, "text_tok {text_tok} out of bounds");
+    ensure!(d_model > 0 && n_q > 0 && audio_vocab > 0, "stt embed_sum requires positive dims");
+    ensure!(
+        i32::try_from(n_q).is_ok() && i32::try_from(audio_vocab).is_ok() && i32::try_from(d_model).is_ok(),
+        "stt embed_sum dims overflow i32"
+    );
+    let (text_vocab, text_dim) = text_emb.dims2()?;
+    ensure!(text_dim == d_model, "text_emb hidden dim {text_dim} != d_model {d_model}");
+    ensure!((text_tok as usize) < text_vocab, "text_tok {text_tok} out of bounds ({text_vocab})");
     ensure!(codes.dims1()? == n_q, "codes len != n_q ({n_q})");
     ensure!(audio_emb.dims2()? == (n_q * audio_vocab, d_model), "audio_emb shape mismatch");
     let ((ts, tl), (as_, al), (cs, cl)) = (
@@ -179,10 +186,19 @@ pub(crate) fn qkv_rope_ring(
     let (qkv, inv_freq) = (contig(qkv)?, contig(inv_freq)?);
     let dtype = qkv.dtype();
     ensure!(matches!(dtype, DType::F32 | DType::BF16), "stt qkv_rope_ring supports F32/BF16, got {dtype:?}");
-    ensure!(head_dim > 0 && head_dim.is_multiple_of(2) && head_dim <= 2048, "invalid head_dim {head_dim}");
+    ensure!(heads > 0 && context > 0 && head_dim > 0 && head_dim.is_multiple_of(2) && head_dim <= 2048, "invalid qkv_rope_ring dims");
     ensure!(slot < context, "slot {slot} >= context {context}");
+    ensure!(qkv.elem_count() == 3 * heads * head_dim, "qkv elem_count mismatch");
+    ensure!(inv_freq.dims1()? == head_dim / 2, "inv_freq len != head_dim / 2");
     ensure!(k_cache.dims3()? == (heads, context, head_dim), "k_cache shape mismatch");
     ensure!(v_cache.dims3()? == (heads, context, head_dim), "v_cache shape mismatch");
+    ensure!(
+        i32::try_from(slot).is_ok()
+            && i32::try_from(heads).is_ok()
+            && i32::try_from(context).is_ok()
+            && i32::try_from(head_dim).is_ok(),
+        "stt qkv_rope_ring dims overflow i32"
+    );
     let ((qs, ql), (fs, fl), (ks, kl), (vs, vl)) = (
         qkv.storage_and_layout(),
         inv_freq.storage_and_layout(),
@@ -203,7 +219,10 @@ pub(crate) fn qkv_rope_ring(
     {
         let (qkvp, _gq) = const_ptr(qc, ql, &stream, dtype)?;
         let (fp, _gf) = const_ptr(fc, fl, &stream, DType::F32)?;
-        // Ring-buffer caches are pre-allocated contiguous buffers owned exclusively by this LM layer.
+        // Safety (single-stream exclusive ownership): `k_cache` and `v_cache` are private ring buffers
+        // inside `RotatingKvCache`, accessed solely via `&mut self` on `dev.cuda_stream()` (the same
+        // stream used by all subsequent attention matmuls), so FIFO stream ordering guarantees no
+        // cross-stream read/write race.
         let (kp, _gk) = const_ptr(kc, kl, &stream, dtype)?;
         let (vp, _gv) = const_ptr(vc, vl, &stream, dtype)?;
         let (op, _go) = slice_mut_ptr(&mut q_out, &stream);
@@ -230,6 +249,8 @@ pub(crate) fn silu_mul(gate_up: &Tensor, hidden: usize) -> Result<Tensor> {
     let gate_up = contig(gate_up)?;
     let dtype = gate_up.dtype();
     ensure!(matches!(dtype, DType::F32 | DType::BF16), "stt silu_mul supports F32/BF16, got {dtype:?}");
+    ensure!(hidden > 0 && gate_up.elem_count() == 2 * hidden, "stt silu_mul shape mismatch");
+    ensure!(i32::try_from(hidden).is_ok(), "stt silu_mul hidden overflows i32");
     let (gs, gl) = gate_up.storage_and_layout();
     let gc = as_cuda(&gs, "stt_silu_mul")?;
     let dev = gc.device.clone();
@@ -262,6 +283,7 @@ pub(crate) fn pack_step_output(logits: &Tensor, extra2: &Tensor) -> Result<(u32,
     let vocab = logits.dims1()?;
     let extra_dim = extra2.dims1()?;
     ensure!(vocab > 0 && extra_dim > 0, "empty logits/extra2");
+    ensure!(i32::try_from(vocab).is_ok() && i32::try_from(extra_dim).is_ok(), "stt pack_out dims overflow i32");
     let ((ls, ll), (es, el)) = (logits.storage_and_layout(), extra2.storage_and_layout());
     let (lc, ec) = (as_cuda(&ls, "stt_pack_out")?, as_cuda(&es, "stt_pack_out")?);
     let dev = lc.device.clone();
@@ -284,5 +306,5 @@ pub(crate) fn pack_step_output(logits: &Tensor, extra2: &Tensor) -> Result<(u32,
     }
     let out_tensor = cuda_tensor(&dev, out_slice, (2,));
     let pair = out_tensor.to_device(&candle_core::Device::Cpu)?.to_vec1::<f32>()?;
-    Ok((pair[0] as u32, pair[1]))
+    Ok((pair[0].to_bits(), pair[1]))
 }
