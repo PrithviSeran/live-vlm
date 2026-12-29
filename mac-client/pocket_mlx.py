@@ -126,10 +126,10 @@ def build_cached_voice_state(model, voice_name: Optional[str], ref_audio: Option
 
 
 def reset_voice_state(voice_state, prompt_num_frames: int, prefix_kv) -> None:
-    """Restores cached speaker KV prefix tensors in O(1) so utterances never leak state."""
+    """Restores fresh slice views of cached speaker KV prefix tensors so utterances never leak or alias."""
     for cache, (keys, values) in zip(voice_state.get("flow_cache", []), prefix_kv):
-        cache.keys = keys
-        cache.values = values
+        cache.keys = keys[:, :, :prompt_num_frames, :] if keys is not None else None
+        cache.values = values[:, :, :prompt_num_frames, :] if values is not None else None
         cache.offset = prompt_num_frames
 
 
@@ -182,6 +182,8 @@ def main():
                 msg = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(msg, dict):
+                continue
             cmd = msg.get("cmd")
             ep = int(msg.get("epoch", 0))
             if cmd == "cancel":
@@ -216,7 +218,8 @@ def main():
         prompt = cleaned if cleaned.startswith(".") else f"... {cleaned}"
 
         def cancelled() -> bool:
-            return ep < latest_epoch[0]
+            with lock:
+                return ep < latest_epoch[0]
 
         last_sample = 0.0
         emitted_any = False

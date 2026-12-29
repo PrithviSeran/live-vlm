@@ -385,6 +385,7 @@ enum Sound {
     /// A client has connected. What is heard from now on is theirs: words go to their conversation, and straight back
     /// to them as well.
     Client {
+        visit: usize,
         events: mpsc::Sender<Incoming>,
         back: Arc<Mutex<TcpStream>>,
         start: Instant,
@@ -392,7 +393,14 @@ enum Sound {
         interject_until_ms: Arc<AtomicU64>,
         local_voice: Arc<AtomicBool>,
     },
-    Heard(Vec<f32>),
+    Heard {
+        visit: usize,
+        samples: Vec<f32>,
+    },
+    /// The client for `visit` disconnected; drop its handles immediately so no stale audio or writes linger.
+    Disconnect {
+        visit: usize,
+    },
 }
 
 /// Background STT loader handle so `Ears::load` runs concurrently with `Model::load`.
@@ -426,7 +434,6 @@ fn spawn_ears(folder: &Path, device: &str, pause_frames: Option<usize>) -> Pendi
         if let Some(n) = pause_frames {
             ears.set_pause_frames(n);
         }
-        let _ = ready.send(Ok(()));
         println!(
             "ears from {} loaded in {:.0} s on {device}; words come out {:.1} s after they are said (pause={} ms)",
             folder.display(),
@@ -434,6 +441,7 @@ fn spawn_ears(folder: &Path, device: &str, pause_frames: Option<usize>) -> Pendi
             ears.delay,
             ears.pause_frames() * 80
         );
+        let _ = ready.send(Ok(()));
         let mut client = None;
         // Sound taken in and seconds of work, to say how the ears kept up.
         let (mut heard, mut worked) = (0usize, 0.0);
@@ -441,17 +449,29 @@ fn spawn_ears(folder: &Path, device: &str, pause_frames: Option<usize>) -> Pendi
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start, epoch, interject_until_ms, local_voice } => {
+                Sound::Client { visit, events, back, start, epoch, interject_until_ms, local_voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, interject_until_ms, local_voice)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) =
+                        (Some((visit, events, back, start, epoch, interject_until_ms, local_voice)), 0, 0.0, 0, false);
                 }
-                Sound::Heard(samples) => {
-                    let Some((events, back, start, epoch, interject_until_ms, local_voice)) = &client else { continue };
+                Sound::Disconnect { visit } => {
+                    if client.as_ref().is_some_and(|c| c.0 == visit) {
+                        if heard > 0 {
+                            println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
+                        }
+                        (client, heard, worked, zero_samples, warned_muted) = (None, 0, 0.0, 0, false);
+                    }
+                }
+                Sound::Heard { visit, samples } => {
+                    let Some((cur_visit, events, back, start, epoch, interject_until_ms, local_voice)) = &client else { continue };
+                    if visit != *cur_visit {
+                        continue;
+                    }
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -743,9 +763,11 @@ fn serve<M: Mind>(
     let active_epoch = Arc::new(AtomicU64::new(1));
     let interject_until_ms = Arc::new(AtomicU64::new(0));
     let local_voice = Arc::new(AtomicBool::new(voice_mode || client_voice));
+    let gone = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Incoming>();
     if let Some(ears) = ears {
         ears.send(Sound::Client {
+            visit,
             events: tx.clone(),
             back: to_client.clone(),
             start,
@@ -754,73 +776,102 @@ fn serve<M: Mind>(
             local_voice: local_voice.clone(),
         })?;
     }
+    /// Ensures the TCP reader thread unblocks and `ears` detaches from this session on any exit path.
+    struct SessionGuard {
+        visit: usize,
+        gone: Arc<AtomicBool>,
+        to_client: Arc<Mutex<TcpStream>>,
+        ears: Option<mpsc::Sender<Sound>>,
+    }
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            self.gone.store(true, Ordering::Release);
+            let _ = self.to_client.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            if let Some(ears) = &self.ears {
+                let _ = ears.send(Sound::Disconnect { visit: self.visit });
+            }
+        }
+    }
+    let _session_guard = SessionGuard {
+        visit,
+        gone: gone.clone(),
+        to_client: to_client.clone(),
+        ears: ears.cloned(),
+    };
+
+    let dispatch_non_sound = |arrived: Arrived, ahead: &mut f64, recv_at: f64, tx: &mpsc::Sender<Incoming>| -> bool {
+        match arrived {
+            Arrived::Clock(at) => {
+                *ahead = recv_at - at;
+                true
+            }
+            Arrived::CanvasMode(enabled) => {
+                println!("\n[client canvas overlay: {}]", if enabled { "enabled" } else { "disabled" });
+                true
+            }
+            Arrived::NativeZoom(_) | Arrived::VoiceMode(_) | Arrived::Sound(_) => true,
+            Arrived::CanvasEvent { id, event, data, .. } => {
+                tx.send(Incoming::Event(Event::CanvasEvent { id, event, data })).is_ok()
+            }
+            Arrived::FrameWithApp { frame: f, active_app } => tx
+                .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + *ahead, image: f.image }), active_app))
+                .is_ok(),
+            Arrived::PerformedWithApp { id, at, active_app, output } => {
+                let ev = match output {
+                    Some(out) => Event::PerformedOutput { id, at: at + *ahead, output: out },
+                    None => Event::Performed { id, at: at + *ahead },
+                };
+                tx.send(Incoming::EventWithApp(ev, active_app)).is_ok()
+            }
+            Arrived::Event(Event::Frame(f)) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + *ahead, image: f.image }))).is_ok(),
+            Arrived::PassiveFrame(f) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + *ahead, image: f.image })).is_ok(),
+            Arrived::Event(Event::Performed { id, at }) => tx.send(Incoming::Event(Event::Performed { id, at: at + *ahead })).is_ok(),
+            Arrived::UserInput { at, kind } => tx.send(Incoming::UserInput { at: at + *ahead, kind }).is_ok(),
+            Arrived::Event(e) => tx.send(Incoming::Event(e)).is_ok(),
+        }
+    };
+
+    // Handle any non-handshake `first_arrived` packet synchronously BEFORE spawning the reader/decode
+    // threads so an opening `Sound` or `Frame` packet can never be reordered behind packet #2.
+    let mut told_no_ears = false;
+    if let Some(first) = first_arrived {
+        match first {
+            Arrived::Sound(samples) => {
+                if let Some(ears) = ears {
+                    let _ = ears.send(Sound::Heard { visit, samples });
+                } else {
+                    told_no_ears = true;
+                    println!("the client is sending sound, and this engine was started without --ears, so nobody is listening");
+                }
+            }
+            Arrived::VoiceMode(enabled) => local_voice.store(enabled, Ordering::Release),
+            other => {
+                if !dispatch_non_sound(other, &mut ahead, start.elapsed().as_secs_f64(), &tx) {
+                    gone.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
     let ears = ears.cloned();
-    // The ears hold on to the way into this conversation, so the client leaving has to be said outright.
     // Split TCP reading from PNG decoding so `ToEngine::Sound` goes straight to `ears` without waiting
     // behind full-screen or Retina zoom `decode_png` work, while preserving exact FIFO ordering across
     // all non-sound events (`Frame`, `Performed`, `Refused`, `Typed`, `ZoomImage`, etc.).
-    let gone = Arc::new(AtomicBool::new(false));
     let (raw_tx, raw_rx) = mpsc::channel::<(ToEngine, Vec<u8>, f64)>();
 
     let left_decode = gone.clone();
-    let lv_decode = local_voice.clone();
-    let ears_first = ears.clone();
+    let to_client_decode = to_client.clone();
     std::thread::spawn(move || {
-        let mut told = false;
-        let dispatch = |arrived: Arrived, ahead: &mut f64, recv_at: f64, told: &mut bool| -> bool {
-            match (arrived, &ears_first) {
-                (Arrived::Clock(at), _) => {
-                    *ahead = recv_at - at;
-                    true
-                }
-                (Arrived::VoiceMode(enabled), _) => {
-                    lv_decode.store(enabled, Ordering::Release);
-                    true
-                }
-                (Arrived::CanvasMode(enabled), _) => {
-                    println!("\n[client canvas overlay: {}]", if enabled { "enabled" } else { "disabled" });
-                    true
-                }
-                (Arrived::NativeZoom(_), _) => true,
-                (Arrived::CanvasEvent { id, event, data, .. }, _) => {
-                    tx.send(Incoming::Event(Event::CanvasEvent { id, event, data })).is_ok()
-                }
-                (Arrived::FrameWithApp { frame: f, active_app }, _) => tx
-                    .send(Incoming::EventWithApp(Event::Frame(Frame { at: f.at + *ahead, image: f.image }), active_app))
-                    .is_ok(),
-                (Arrived::PerformedWithApp { id, at, active_app, output }, _) => {
-                    let ev = match output {
-                        Some(out) => Event::PerformedOutput { id, at: at + *ahead, output: out },
-                        None => Event::Performed { id, at: at + *ahead },
-                    };
-                    tx.send(Incoming::EventWithApp(ev, active_app)).is_ok()
-                }
-                (Arrived::Event(Event::Frame(f)), _) => tx.send(Incoming::Event(Event::Frame(Frame { at: f.at + *ahead, image: f.image }))).is_ok(),
-                (Arrived::PassiveFrame(f), _) => tx.send(Incoming::PassiveFrame(Frame { at: f.at + *ahead, image: f.image })).is_ok(),
-                (Arrived::Event(Event::Performed { id, at }), _) => tx.send(Incoming::Event(Event::Performed { id, at: at + *ahead })).is_ok(),
-                (Arrived::UserInput { at, kind }, _) => tx.send(Incoming::UserInput { at: at + *ahead, kind }).is_ok(),
-                (Arrived::Event(e), _) => tx.send(Incoming::Event(e)).is_ok(),
-                (Arrived::Sound(samples), Some(ears)) => ears.send(Sound::Heard(samples)).is_ok(),
-                (Arrived::Sound(_), None) => {
-                    if !std::mem::replace(told, true) {
-                        println!("the client is sending sound, and this engine was started without --ears, so nobody is listening");
-                    }
-                    true
-                }
-            }
-        };
-        if let Some(first) = first_arrived
-            && !dispatch(first, &mut ahead, start.elapsed().as_secs_f64(), &mut told)
-        {
-            left_decode.store(true, Ordering::Release);
-            return;
-        }
         while let Ok((message, picture, recv_at)) = raw_rx.recv() {
             let Ok(arrived) = receiver.decode(message, picture) else {
-                break;
+                left_decode.store(true, Ordering::Release);
+                let _ = to_client_decode.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                return;
             };
-            if !dispatch(arrived, &mut ahead, recv_at, &mut told) {
-                break;
+            if !dispatch_non_sound(arrived, &mut ahead, recv_at, &tx) {
+                left_decode.store(true, Ordering::Release);
+                let _ = to_client_decode.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                return;
             }
         }
         left_decode.store(true, Ordering::Release);
@@ -829,7 +880,7 @@ fn serve<M: Mind>(
     let left_reader = gone.clone();
     let lv_reader = local_voice.clone();
     std::thread::spawn(move || {
-        let mut told = false;
+        let mut told = told_no_ears;
         while !left_reader.load(Ordering::Acquire) {
             let Ok((message, picture)) = receive::<ToEngine>(&mut from_client) else {
                 break;
@@ -837,7 +888,7 @@ fn serve<M: Mind>(
             match message {
                 ToEngine::Sound => {
                     if let Some(ears) = &ears {
-                        if ears.send(Sound::Heard(engine::hear::from_bytes(&picture))).is_err() {
+                        if ears.send(Sound::Heard { visit, samples: engine::hear::from_bytes(&picture) }).is_err() {
                             break;
                         }
                     } else if !std::mem::replace(&mut told, true) {

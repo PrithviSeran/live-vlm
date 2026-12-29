@@ -239,10 +239,20 @@ impl LocalVoice {
         self.state.lock().unwrap().interject_until = None;
     }
 
+    /// Clears the recent-turn duplicate-speech guard (e.g. after a user canvas interaction) so a
+    /// matching reply to a new user action is never suppressed.
+    pub fn clear_dup_guard(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.last_spoken.clear();
+        st.last_spoken_at = None;
+    }
+
     /// Immediately cancels any in-flight synthesis and flushes CoreAudio playback (5 ms fade-out).
     pub fn cancel(&self, reason: &str) {
         let mut st = self.state.lock().unwrap();
         if reason != "typed" && st.interject_until.is_some_and(|until| Instant::now() < until) {
+            st.last_spoken.clear();
+            st.last_spoken_at = None;
             return;
         }
         st.interject_until = None;
@@ -348,13 +358,25 @@ fn json_quote(s: &str) -> String {
     out
 }
 
+fn is_abbreviation_before_dot(before_dot: &str) -> bool {
+    let token = before_dot.rsplit(char::is_whitespace).next().unwrap_or("");
+    let word = token.trim_start_matches(['"', '\'', '“', '‘', '(', '[']);
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "e.g" | "i.e"
+    )
+}
+
 /// Splits buffered `Out::Say` text into speech chunks for Pocket TTS:
 /// - **Before first dispatch (`first_chunk = true`):** low-latency start — dispatches on `.!?` with
 ///   `>= 4` words (still coalescing tiny 1-3 word openers like `"Yep!"` or `"Got it."`), on `\n`,
 ///   or on a clause break (`,` / `;` / `:` / `—`) once `>= 8` words are buffered.
 /// - **After first dispatch (`first_chunk = false`):** batches follow-up sentences on `.!?` with
 ///   `>= 10` words (or `\n`) so prosody stays smooth while audio is already playing.
-/// - When `force_all` is true (`Out::End`), flushes everything remaining.
+/// - Requires whitespace after `.`, `!`, `?`, `,`, `;`, `:` (after skipping any immediate closing
+///   quote/bracket `"`, `'`, `”`, `’`, `)`, `]`) so streaming token boundaries never split decimals
+///   (`3.14`), grouped numbers (`1,000`), times (`3:30`), URLs (`https://...`), ellipses (`...`), or
+///   abbreviations (`Dr.`, `e.g.`). When a turn ends on `.`, `Out::End` flushes via `force_all = true`.
 fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> Option<String> {
     if buf.trim().is_empty() {
         if force_all {
@@ -371,19 +393,36 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
         if ch == '\n' {
             return Some(end);
         }
-        let next = buf[end..].chars().next();
-        let at_boundary = next.is_none_or(|c| !c.is_alphanumeric());
-        if matches!(ch, '.' | '!' | '?') {
-            // Avoid splitting mid-decimal (`2.5`) or mid-ellipsis (`...`).
-            if !at_boundary || (ch == '.' && next == Some('.')) {
+        if first_chunk && ch == '—' {
+            return (buf[end..].chars().next().is_some()
+                && buf[..end].split_whitespace().count() >= 8)
+                .then_some(end);
+        }
+        let is_sent = matches!(ch, '.' | '!' | '?');
+        let is_clause = first_chunk && matches!(ch, ',' | ';' | ':');
+        if !is_sent && !is_clause {
+            return None;
+        }
+        if ch == '.' {
+            // Wait for the final dot of an ellipsis (`...`), and skip common abbreviations (`Dr.`, `e.g.`).
+            if buf[end..].starts_with('.') || is_abbreviation_before_dot(&buf[..idx]) {
                 return None;
             }
-            return (buf[..end].split_whitespace().count() >= min_sent_words).then_some(end);
         }
-        if first_chunk && matches!(ch, ',' | ';' | ':' | '—') && at_boundary {
-            return (buf[..end].split_whitespace().count() >= 8).then_some(end);
+        let mut split_end = end;
+        for c in buf[end..].chars() {
+            if matches!(c, '"' | '\'' | '”' | '’' | ')' | ']') {
+                split_end += c.len_utf8();
+            } else {
+                break;
+            }
         }
-        None
+        let followed_by_ws = buf[split_end..].chars().next().is_some_and(char::is_whitespace);
+        if !followed_by_ws {
+            return None;
+        }
+        let threshold = if is_sent { min_sent_words } else { 8 };
+        (buf[..split_end].split_whitespace().count() >= threshold).then_some(split_end)
     })?;
     Some(buf.drain(..split_at).collect())
 }
@@ -423,33 +462,124 @@ mod tests {
 
     #[test]
     fn first_sentence_dispatches_fast_while_coalescing_tiny_openers() {
-        // Tiny 2-word opener stays buffered until >=4 words reach sentence punctuation.
+        // Tiny 1-word opener stays buffered until >=4 words reach sentence punctuation + whitespace.
         let mut b = "Sure! ".to_string();
         assert_eq!(take_ready_sentence(&mut b, true, false), None);
 
         b.push_str("Opening Settings now.");
+        // Still waiting for whitespace (or Out::End) so streaming decimals/ellipses aren't split mid-token.
+        assert_eq!(take_ready_sentence(&mut b, true, false), None);
+        b.push_str(" Want dark mode?");
         assert_eq!(
             take_ready_sentence(&mut b, true, false),
             Some("Sure! Opening Settings now.".to_string())
         );
 
-        // Long run-on opening clause splits on comma/semicolon/colon/em-dash once >=8 words buffered.
+        // Long run-on opening clause splits on comma/semicolon/colon once >=8 words + whitespace buffered.
         let mut clause = "I am checking the Safari window on screen right now, and then I will click settings.".to_string();
         assert_eq!(
             take_ready_sentence(&mut clause, true, false),
             Some("I am checking the Safari window on screen right now,".to_string())
         );
 
+        // Em-dash splits even without trailing whitespace once >=8 words and next char is present.
+        let mut dash = "I am checking the Safari window on screen right now—let me click it.".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut dash, true, false),
+            Some("I am checking the Safari window on screen right now—".to_string())
+        );
+
         // Newline always dispatches immediately.
         let mut nl = "Opening now\nnext line".to_string();
         assert_eq!(take_ready_sentence(&mut nl, true, false), Some("Opening now\n".to_string()));
+    }
 
-        // Decimals / numbers with commas do not trigger mid-token splits.
-        let mut num = "Version 2.5 is ready.".to_string();
+    #[test]
+    fn streaming_tokens_do_not_split_decimals_ellipses_numbers_times_urls_abbrevs_or_quotes() {
+        let stream_all = |tokens: &[&str]| -> Vec<String> {
+            let mut buf = String::new();
+            let mut out = Vec::new();
+            for t in tokens {
+                buf.push_str(t);
+                while let Some(s) = take_ready_sentence(&mut buf, out.is_empty(), false) {
+                    out.push(s);
+                }
+            }
+            if let Some(rest) = take_ready_sentence(&mut buf, out.is_empty(), true) {
+                out.push(rest);
+            }
+            out
+        };
+
+        // Decimal `3.14` split across tokens ("3." then "14")
         assert_eq!(
-            take_ready_sentence(&mut num, true, false),
-            Some("Version 2.5 is ready.".to_string())
+            stream_all(&["Pi is roughly 3.", "14 in math. ", "Next sentence."]),
+            vec!["Pi is roughly 3.14 in math.", " Next sentence."]
         );
+
+        // Ellipsis `...` split across tokens (splits only after final `.` + whitespace)
+        assert_eq!(
+            stream_all(&["Hold on a second.", ".", ".", " okay we are ready."]),
+            vec!["Hold on a second...", " okay we are ready."]
+        );
+
+        // Grouped number `1,000` with >=8 words before comma
+        assert_eq!(
+            stream_all(&["I can see there are now more than 1,", "000 items listed here."]),
+            vec!["I can see there are now more than 1,000 items listed here."]
+        );
+
+        // Time `3:30` with >=8 words before colon
+        assert_eq!(
+            stream_all(&["Your next calendar meeting is scheduled right at 3:", "30 pm today."]),
+            vec!["Your next calendar meeting is scheduled right at 3:30 pm today."]
+        );
+
+        // URL `https://example.com` with >=8 words before colon/dot
+        assert_eq!(
+            stream_all(&["I am opening the webpage located directly at https:", "//example.", "com right now."]),
+            vec!["I am opening the webpage located directly at https://example.com right now."]
+        );
+
+        // Abbreviation `Dr. Smith`
+        assert_eq!(
+            stream_all(&["I found the email from Dr.", " Smith in Mail. ", "Opening it now."]),
+            vec!["I found the email from Dr. Smith in Mail.", " Opening it now."]
+        );
+
+        // Abbreviation `e.g. Safari`
+        assert_eq!(
+            stream_all(&["You can pick any browser e.", "g.", " Safari or Chrome. ", "Which one?"]),
+            vec!["You can pick any browser e.g. Safari or Chrome.", " Which one?"]
+        );
+
+        // Closing quote stays attached: `"Hello." Next`
+        assert_eq!(
+            stream_all(&["The dialog clearly says \"Hello.", "\" Next we click OK."]),
+            vec!["The dialog clearly says \"Hello.\"", " Next we click OK."]
+        );
+    }
+
+    #[test]
+    fn clear_dup_guard_and_interject_cancel_allow_subsequent_reply() {
+        let (lv, sink) = make_test_voice();
+        lv.on_say("Got it, updated the chart.");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 1);
+
+        // User interacts with canvas -> clears dup guard -> same phrase speaks again.
+        lv.clear_dup_guard();
+        lv.on_say("Got it, updated the chart.");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 2);
+
+        // Interjection-suppressed cancel also clears dup guard.
+        lv.on_interject();
+        lv.cancel("vad"); // suppressed during grace window, no cancel JSON emitted
+        assert_eq!(cmds(&sink).len(), 2);
+        lv.on_say("Got it, updated the chart.");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 3);
     }
 
     #[test]

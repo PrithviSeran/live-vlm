@@ -131,6 +131,10 @@ impl Sender {
     /// Computes the screen diff and encodes changed squares as PNG without holding any socket lock.
     /// Pair with [`send`] so microphone audio on a shared `Mutex<TcpStream>` never stalls behind
     /// motion search or PNG compression.
+    ///
+    /// **Ordering invariant:** `prepare_frame` immediately advances `Sender`'s internal screen copy,
+    /// so callers must write each returned `(ToEngine, Vec<u8>)` to the wire in the exact order
+    /// `prepare_frame` was called (single producer) without dropping or reordering frames.
     pub fn prepare_frame(
         &mut self,
         at: f64,

@@ -198,6 +198,9 @@ fn main() -> Result<()> {
         let l = line.clone();
         let overlay = CanvasOverlay::start(display, false, start, move |at, id, event, data| {
             println!("[{at:7.2}] [canvas event #{id} {event}]: {data}");
+            if let Some(lv) = &l.local_voice {
+                lv.clear_dup_guard();
+            }
             let _ = send(&mut *l.stream.lock().unwrap(), &ToEngine::CanvasEvent { at, id, event, data }, &[]);
         })?;
         let (pic, cap) = *line.dims.lock().unwrap();

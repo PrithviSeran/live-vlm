@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, mpsc};
 
 /// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
 const FADE_SAMPLES: usize = 120;
-/// Maximum queued playback audio (~30 s @ 24 kHz, ~2.8 MB) so fast-than-real-time TTS (e.g.
-/// Caramel-2 at RTF ~0.3–0.5) never overflows and drops the middle of a multi-second reply.
+/// Maximum queued playback audio (~30 s @ 24 kHz, ~2.8 MB) so faster-than-real-time TTS (Kyutai
+/// Pocket TTS MLX at ~13-17x real time) never overflows and drops the middle of a multi-second reply.
 /// User barge-in still flushes the entire queue in 5 ms via [`PlaybackQueue::stop`].
 const MAX_QUEUED: usize = RATE * 30;
 
