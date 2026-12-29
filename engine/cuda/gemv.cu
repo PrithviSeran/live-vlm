@@ -254,19 +254,29 @@ void dispatch_gemv_bf16_shape(
     bool use_smem,
     cudaStream_t stream
 ) {
-    if (n >= 1024) {
-        const int blocks = (n + 7) / 8;
-        if (use_smem) {
-            gemv_bf16_nk_kernel<MConst, 4, 2, true><<<blocks, 128, x_smem, stream>>>(x, w, y, m, n, k);
+    if constexpr (MConst == 1) {
+        // M = 1: zero SMEM copy (x is <= 8 KB and L1/L2 resident), maximize active warps/SM on Hopper.
+        if (n >= 1024) {
+            const int blocks = (n + 3) / 4;
+            gemv_bf16_nk_kernel<1, 4, 1, false><<<blocks, 128, 0, stream>>>(x, w, y, m, n, k);
         } else {
-            gemv_bf16_nk_kernel<MConst, 4, 2, false><<<blocks, 128, 0, stream>>>(x, w, y, m, n, k);
+            gemv_bf16_nk_kernel<1, 1, 1, false><<<n, 32, 0, stream>>>(x, w, y, m, n, k);
         }
     } else {
-        const int blocks = (n + 1) / 2;
-        if (use_smem) {
-            gemv_bf16_nk_kernel<MConst, 2, 1, true><<<blocks, 64, x_smem, stream>>>(x, w, y, m, n, k);
+        if (n >= 1024) {
+            const int blocks = (n + 7) / 8;
+            if (use_smem) {
+                gemv_bf16_nk_kernel<MConst, 4, 2, true><<<blocks, 128, x_smem, stream>>>(x, w, y, m, n, k);
+            } else {
+                gemv_bf16_nk_kernel<MConst, 4, 2, false><<<blocks, 128, 0, stream>>>(x, w, y, m, n, k);
+            }
         } else {
-            gemv_bf16_nk_kernel<MConst, 2, 1, false><<<blocks, 64, 0, stream>>>(x, w, y, m, n, k);
+            const int blocks = (n + 1) / 2;
+            if (use_smem) {
+                gemv_bf16_nk_kernel<MConst, 2, 1, true><<<blocks, 64, x_smem, stream>>>(x, w, y, m, n, k);
+            } else {
+                gemv_bf16_nk_kernel<MConst, 2, 1, false><<<blocks, 64, 0, stream>>>(x, w, y, m, n, k);
+            }
         }
     }
 }

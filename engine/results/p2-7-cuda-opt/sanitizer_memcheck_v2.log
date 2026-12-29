@@ -1,0 +1,12 @@
+========= COMPUTE-SANITIZER
+
+running 5 tests
+test gpu::p27_bf16_mtp_dense_and_sparse_parity ... ok
+test gpu::p27b_moe_decode_qwen4_bf16_subwarp8_parity ... ok
+test gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity ... ok
+test gpu::p27e_gemv_bf16_parity ... ok
+test gpu::p27f_ngram_gpu_single_graph_matches_cpu_ngram ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 13.88s
+
+========= ERROR SUMMARY: 0 errors

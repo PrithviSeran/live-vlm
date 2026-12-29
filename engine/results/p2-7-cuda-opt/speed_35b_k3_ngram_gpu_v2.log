@@ -1,0 +1,98 @@
+loaded /workspace/qwen4 in 75 s: 40 layers, BF16 on Cuda(CudaDevice(DeviceId(1)))
+
+the prompt, 1021 tokens, read in 0.39 s. That includes whatever the first use of the GPU costs.
+writing, 64 tokens one at a time: 3.9 ms a token, 258.9 tokens a second
+
+the same, each part waited for, which itself costs: 11.4 ms a token. Part by part:
+                                                                    ms  share   ms a layer
+  looking the token up                                            0.03     0%             
+  setting up: positions, and the copies the layers mix            0.05     0%             
+  the n-gram embedding                                            0.11     1%    0.108 x 1
+  mixing the copies, before the mixer                             1.64    14%   0.041 x 40
+  the recurrent mixer                                             2.14    19%   0.071 x 30
+  attention                                                       0.78     7%   0.078 x 10
+  mixing the copies, before the experts                           1.54    14%   0.039 x 40
+  the experts                                                     2.64    23%   0.066 x 40
+  adding back                                                     2.04    18%   0.025 x 80
+  the last mix                                                    0.05     0%             
+  scores for every token there is                                 0.30     3%             
+  choosing the next token                                         0.03     0%             
+
+reading, many tokens in one call:
+    tokens    ms a call     ms a token  tokens a second
+         1          3.6           3.62              276
+         4         24.5           6.11              164
+        16         34.4           2.15              466
+        64         56.8           0.89             1127
+       256         78.4           0.31             3265
+      1024        221.8           0.22             4618
+[mtp-prof K=3] acc=2/3 fused=8.83ms commit+catchup=0.32ms total=9.15ms
+[mtp-prof K=3] acc=3/3 fused=8.73ms commit+catchup=0.19ms total=8.91ms
+[mtp-prof K=3] acc=2/3 fused=8.83ms commit+catchup=0.31ms total=9.14ms
+[mtp-prof K=3] acc=3/3 fused=8.99ms commit+catchup=0.19ms total=9.18ms
+[mtp-prof K=3] acc=3/3 fused=9.47ms commit+catchup=0.19ms total=9.66ms
+[mtp-prof K=3] acc=0/3 fused=9.39ms commit+catchup=0.14ms total=9.52ms
+[mtp-prof K=3] acc=0/3 fused=8.70ms commit+catchup=0.14ms total=8.84ms
+[mtp-prof K=3] acc=1/3 fused=8.85ms commit+catchup=0.23ms total=9.08ms
+[mtp-prof K=3] acc=2/3 fused=9.06ms commit+catchup=0.72ms total=9.78ms
+[mtp-prof K=3] acc=2/3 fused=8.92ms commit+catchup=0.30ms total=9.22ms
+[mtp-prof K=3] acc=3/3 fused=9.07ms commit+catchup=0.19ms total=9.26ms
+[mtp-prof K=3] acc=1/3 fused=9.21ms commit+catchup=0.23ms total=9.45ms
+[mtp-prof K=3] acc=0/3 fused=8.65ms commit+catchup=0.14ms total=8.79ms
+[mtp-prof K=3] acc=0/3 fused=8.85ms commit+catchup=0.13ms total=8.98ms
+[mtp-prof K=3] acc=3/3 fused=8.71ms commit+catchup=0.19ms total=8.90ms
+[mtp-prof K=3] acc=1/3 fused=9.51ms commit+catchup=0.24ms total=9.74ms
+[mtp-prof K=3] acc=0/3 fused=9.15ms commit+catchup=0.13ms total=9.28ms
+[mtp-prof K=3] acc=3/3 fused=8.93ms commit+catchup=0.19ms total=9.12ms
+[mtp-prof K=3] acc=0/3 fused=9.15ms commit+catchup=0.14ms total=9.28ms
+[mtp-prof K=3] acc=0/3 fused=8.64ms commit+catchup=0.14ms total=8.78ms
+[mtp-prof K=3] acc=0/3 fused=8.68ms commit+catchup=0.13ms total=8.81ms
+[mtp-prof K=3] acc=0/3 fused=8.55ms commit+catchup=0.14ms total=8.68ms
+[mtp-prof K=3] acc=0/3 fused=8.68ms commit+catchup=0.13ms total=8.82ms
+[mtp-prof K=3] acc=0/3 fused=8.66ms commit+catchup=0.14ms total=8.79ms
+[mtp-prof K=3] acc=3/3 fused=8.83ms commit+catchup=0.19ms total=9.02ms
+[mtp-prof K=3] acc=1/3 fused=8.98ms commit+catchup=0.24ms total=9.22ms
+[mtp-prof K=3] acc=1/3 fused=8.63ms commit+catchup=0.24ms total=8.87ms
+[mtp-prof K=3] acc=1/3 fused=8.69ms commit+catchup=0.23ms total=8.92ms
+[mtp-prof K=3] acc=0/3 fused=8.77ms commit+catchup=0.14ms total=8.91ms
+[mtp-prof K=3] acc=0/3 fused=8.93ms commit+catchup=0.13ms total=9.07ms
+[mtp-prof K=3] acc=1/3 fused=8.59ms commit+catchup=0.23ms total=8.83ms
+[mtp-prof K=3] acc=2/3 fused=8.85ms commit+catchup=0.91ms total=9.76ms
+
+writing as the loop does, through a session with a mark before each token: 4.5 ms a token, 223.9 tokens a second
+  MTP stats (prose, K=3): 30 cycles, 33/90 drafts accepted (1.10 avg accepted/cycle, 2.10 tok/cycle)
+[mtp-prof K=3] acc=3/3 fused=8.89ms commit+catchup=0.19ms total=9.08ms
+[mtp-prof K=3] acc=3/3 fused=8.89ms commit+catchup=0.19ms total=9.08ms
+[mtp-prof K=3] acc=3/3 fused=8.86ms commit+catchup=0.19ms total=9.05ms
+[mtp-prof K=3] acc=3/3 fused=9.33ms commit+catchup=0.19ms total=9.52ms
+[mtp-prof K=3] acc=3/3 fused=9.44ms commit+catchup=0.19ms total=9.63ms
+[mtp-prof K=3] acc=3/3 fused=9.01ms commit+catchup=0.19ms total=9.20ms
+[mtp-prof K=3] acc=3/3 fused=9.23ms commit+catchup=0.19ms total=9.42ms
+[mtp-prof K=3] acc=3/3 fused=9.35ms commit+catchup=0.19ms total=9.54ms
+[mtp-prof K=3] acc=3/3 fused=9.63ms commit+catchup=0.20ms total=9.82ms
+[mtp-prof K=3] acc=3/3 fused=9.20ms commit+catchup=0.19ms total=9.38ms
+[mtp-prof K=3] acc=2/3 fused=9.42ms commit+catchup=0.31ms total=9.73ms
+[mtp-prof K=3] acc=3/3 fused=8.94ms commit+catchup=0.19ms total=9.12ms
+[mtp-prof K=3] acc=0/3 fused=8.88ms commit+catchup=0.13ms total=9.02ms
+[mtp-prof K=3] acc=2/3 fused=8.63ms commit+catchup=0.31ms total=8.94ms
+[mtp-prof K=3] acc=0/3 fused=8.96ms commit+catchup=0.14ms total=9.09ms
+[mtp-prof K=3] acc=0/3 fused=8.60ms commit+catchup=0.14ms total=8.73ms
+[mtp-prof K=3] acc=0/3 fused=8.71ms commit+catchup=0.13ms total=8.85ms
+[mtp-prof K=3] acc=0/3 fused=9.01ms commit+catchup=0.14ms total=9.15ms
+[mtp-prof K=3] acc=0/3 fused=8.62ms commit+catchup=0.13ms total=8.75ms
+[mtp-prof K=3] acc=2/3 fused=8.70ms commit+catchup=0.30ms total=9.00ms
+[mtp-prof K=3] acc=0/3 fused=9.00ms commit+catchup=0.13ms total=9.13ms
+[mtp-prof K=3] acc=0/3 fused=8.49ms commit+catchup=0.14ms total=8.63ms
+[mtp-prof K=3] acc=0/3 fused=8.96ms commit+catchup=0.13ms total=9.09ms
+[mtp-prof K=3] acc=0/3 fused=8.92ms commit+catchup=0.14ms total=9.06ms
+[mtp-prof K=3] acc=0/3 fused=8.53ms commit+catchup=0.13ms total=8.66ms
+[mtp-prof K=3] acc=0/3 fused=8.79ms commit+catchup=0.13ms total=8.92ms
+[mtp-prof K=3] acc=0/3 fused=8.94ms commit+catchup=0.14ms total=9.07ms
+[mtp-prof K=3] acc=0/3 fused=8.55ms commit+catchup=0.14ms total=8.68ms
+[mtp-prof K=3] acc=1/3 fused=8.74ms commit+catchup=0.23ms total=8.97ms
+[mtp-prof K=3] acc=0/3 fused=8.65ms commit+catchup=0.13ms total=8.78ms
+[mtp-prof K=3] acc=1/3 fused=8.52ms commit+catchup=0.23ms total=8.76ms
+writing XML tool call through a session (with per-token mark): 4.1 ms a token, 241.2 tokens a second
+  MTP stats (XML tool call, K=3): 29 cycles, 35/87 drafts accepted (1.21 avg accepted/cycle, 2.21 tok/cycle)
+  sample: "<tool_call>\n<function=click>\n<parameter=coordinate>\n[50, 50]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|endoftext|># 1. 背景与目标#\n\n用户需要一个可长期维护的“本地优先”个人知识库：把散落在浏览器书签、"
+the context was 4033 tokens long at the end. Others report 96 tokens a second for Qwen4-35B-A3B on one H200.

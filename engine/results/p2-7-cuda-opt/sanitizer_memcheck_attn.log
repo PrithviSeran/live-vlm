@@ -1,0 +1,21 @@
+========= COMPUTE-SANITIZER
+
+running 1 test
+test gpu::p27g_attn_dense_prefill_wmma_bf16_parity ... FAILED
+
+failures:
+
+---- gpu::p27g_attn_dense_prefill_wmma_bf16_parity stdout ----
+
+thread 'gpu::p27g_attn_dense_prefill_wmma_bf16_parity' (4625) panicked at tests/cuda_p2.rs:1761:9:
+P2.7G full tiny BF16 prefill (T=24, WMMA MoE + WMMA Attn) mismatch: worst=7.79e-2 rel=1.61e-1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gpu::p27g_attn_dense_prefill_wmma_bf16_parity
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.57s
+
+========= Target application returned an error
+========= ERROR SUMMARY: 0 errors

@@ -1,0 +1,59 @@
+   Compiling engine v0.1.0 (/workspace/engine)
+    Finished `release` profile [optimized + debuginfo] target(s) in 8.80s
+     Running unittests src/lib.rs (target/release/build/engine/2734a64af8f1f7f1/out/engine-2734a64af8f1f7f1)
+
+running 50 tests
+test action::tests::bad_calls_are_refused ... ok
+test action::tests::canvas_draw_and_canvas_ops_parse_roundtrip_and_resolve_regions ... ok
+test action::tests::good_calls ... ok
+test action::tests::hold_key_parses_and_clamps_duration ... ok
+test action::tests::region_calls_parse_and_resolve ... ok
+test action::tests::set_keys_parses_nonblocking_state_and_empty_release ... ok
+test action::tests::wait_parses_defaults_and_clamps_duration ... ok
+test action::tests::zoom_parses_roundtrips_and_resolves_nested_regions ... ok
+test hear::tests::sound_survives_the_trip ... ok
+test meter::tests::times_what_the_user_waits_for ... ok
+test nn::tests::sigmoid_keeps_small_results_in_16_bit ... ok
+test patches::tests::a_slow_fade_adds_up_until_it_is_sent ... ok
+test patches::tests::a_square_that_changes_back_before_its_turn_is_owed_nothing ... ok
+test patches::tests::distance_is_the_size_of_the_difference ... ok
+test patches::tests::only_what_changed_is_sent ... ok
+test patches::tests::region_clustering_and_rect_mapping ... ok
+test patches::tests::the_best_rectangle_leaves_out_what_a_move_would_spoil ... ok
+test patches::tests::nothing_waits_longer_than_the_backlog_takes_to_send ... ok
+test patches::tests::an_update_that_does_not_fit_the_screen_is_refused ... ok
+test patches::tests::a_change_that_is_not_a_move_is_not_called_one ... ok
+test patches::tests::a_page_that_is_not_lined_up_with_the_squares_is_moved_to_the_pixel ... ok
+test stt::tests::interleaved_rope_matches_scalar_formula ... ok
+test patches::tests::without_moves_the_whole_page_is_sent ... ok
+test patches::tests::blank_lines_do_not_end_what_moved ... ok
+test stt::tests::rotating_kv_cache_exact_context_append_matches_positions ... ok
+test patches::tests::a_scrolled_page_is_moved_and_only_the_new_part_is_sent ... ok
+test stt::tests::rotating_kv_cache_multi_step_wrap_matches_positions ... ok
+test patches::tests::what_moved_does_not_spread_into_what_stayed_the_same ... ok
+test wire::tests::native_zoom_and_zoom_image_roundtrip ... ok
+test patches::tests::a_dragged_window_is_moved_and_only_what_it_uncovered_is_sent ... ok
+test wire::tests::sound_arrives_as_it_was_sent ... ok
+test wire::tests::user_input_marker_roundtrips_for_trace_debugging ... ok
+test patches::tests::what_was_sent_as_squares_can_move_later ... ok
+test stt::tests::rotating_kv_cache_wraps_past_750_steps_and_resets ... ok
+test session::tests::random_choice_follows_the_odds ... ok
+test patches::tests::what_stayed_where_it_was_has_no_say ... ok
+test hear::tests::a_word_list_is_read ... ok
+test patches::tests::what_moved_is_only_what_has_somewhere_to_have_come_from ... ok
+test wire::tests::active_app_and_voice_mode_roundtrip ... ok
+test wire::tests::frames_that_do_not_fit_are_refused ... ok
+test wire::tests::passive_frame_roundtrips_distinctly_from_active_frame ... ok
+test wire::tests::prepare_frame_and_decoupled_decode_preserve_exact_screen ... ok
+test patches::tests::a_page_scrolled_sideways_is_moved_the_same_way ... ok
+test wire::tests::the_engine_has_the_screen_exactly_and_is_sent_only_what_changed ... ok
+test patches::tests::applying_what_was_cut_rebuilds_the_screen ... ok
+test vision::tests::crop_and_scale_box_pads_tiny_boxes_and_magnifies_cleanly ... ok
+test vision::tests::downscale_max_width_area_averages_and_pads_to_unit ... ok
+test session::tests::choose_prefilter_matches_exact_full_sort ... ok
+test stt::mimi::tests::streaming_causal_conv_matches_full_forward ... ok
+test hear::tests::fresh_reset_is_deterministic has been running for over 60 seconds
+test hear::tests::fresh_reset_is_deterministic ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 98.38s
+

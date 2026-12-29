@@ -1,0 +1,974 @@
+========= COMPUTE-SANITIZER
+
+running 8 tests
+test gpu::cuda_p27a_mtp_kv_only_and_1tok_sync_match_eager ... ok
+test gpu::cuda_p27a_ngram_inplace_conv_matches_reference ... ok
+test gpu::cuda_p27a_verify_argmax_v_matches_cpu_with_ties_and_bf16_vec ... ok
+test gpu::p27b_moe_decode_qwen4_bf16_subwarp8_parity ... ok
+test gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity ... ========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (32,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (33,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (34,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (35,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (36,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (37,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (38,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (39,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (40,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (41,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (42,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (43,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (44,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (45,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (46,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (47,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (48,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (49,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (50,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (51,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (52,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (53,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (54,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (55,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (56,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (57,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (58,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (59,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (60,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (61,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (62,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+========= Barrier error detected. Divergent thread(s) in block.
+=========     at nvjet_tst_64x8_64x16_1x1_v_bz_TNT+0x900
+=========     by thread (63,0,0) in block (0,0,0)
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cuLaunchKernelEx [0x367cf9] in libcuda.so.1
+=========         Host Frame:  [0x3479340] in libcublasLt.so.12
+=========         Host Frame:  [0x356c9d4] in libcublasLt.so.12
+=========         Host Frame:  [0xf83a1d] in libcublasLt.so.12
+=========         Host Frame:  [0x10be858] in libcublasLt.so.12
+=========         Host Frame: cublasLtTSTMatmul [0x10e20d3] in libcublasLt.so.12
+=========         Host Frame:  [0x1c1d89] in libcublas.so.12
+=========         Host Frame:  [0x1c3743] in libcublas.so.12
+=========         Host Frame:  [0x19cd6b] in libcublas.so.12
+=========         Host Frame:  [0x19fb1d] in libcublas.so.12
+=========         Host Frame: cublasGemmStridedBatchedEx [0xe99e4] in libcublas.so.12
+=========         Host Frame: _RNvNtNtCsl7R61Omuhvp_6cudarc6cublas6result23gemm_strided_batched_ex in result.rs:454 [0x3bef788] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNtCs5YV4q9We4UG_11candle_core12cuda_backend25gemm_strided_batched_bf16 in mod.rs:2727 [0x398168a] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvXss_NtCs5YV4q9We4UG_11candle_core12cuda_backendNtB5_11CudaStorageNtNtB7_7backend14BackendStorage6matmul in mod.rs:2273 [0x398bdc5] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMNtCs5YV4q9We4UG_11candle_core7storageNtB2_7Storage6matmul in storage.rs:790 [0x3ba736f] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvMs1_NtCs5YV4q9We4UG_11candle_core6tensorNtB5_6Tensor6matmul in tensor.rs:1543 [0x3b92860] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvYNCNvNtCs1VmBLF64iTC_7cuda_p23gpu50p27c_add_back_hc_norm_and_stream_mix_verify_parity0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_onceB8_.llvm.15317388176048502441 in function.rs:250 [0x36d1bb6] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvCsfwulM1hmVM9_4test28___rust_begin_short_backtraceINtNtCsiNekjdl96nZ_4core6result6ResultuNtNtCs5SeityxpVkl_5alloc6string6StringEFEBQ_EB2_ in lib.rs:701 [0x3721bca] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNCNvCsfwulM1hmVM9_4test8run_test0B3_ in lib.rs:645 [0x372eda4] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RINvNtNtCs6dJFaLZZr4u_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCsfwulM1hmVM9_4test8run_tests_0uEB1b_ in backtrace.rs:166 [0x3728693] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNSNvYNCINvNtNtCs6dJFaLZZr4u_3std6thread9lifecycle15spawn_uncheckedNCNvCsfwulM1hmVM9_4test8run_tests_0uEs_0INtNtNtCsiNekjdl96nZ_4core3ops8function6FnOnceuE9call_once6vtableB17_ in function.rs:250 [0x3731e31] in cuda_p2-cee4fa4aec770625
+=========         Host Frame: _RNvNvMs0_NtNtNtCs6dJFaLZZr4u_3std3sys6thread4unixNtB7_6Thread3new12thread_start in unix.rs:127 [0x3c8d62e] in cuda_p2-cee4fa4aec770625
+=========         Host Frame:  [0x9c873] in libc.so.6
+=========         Host Frame: __clone [0x129903] in libc.so.6
+========= 
+FAILED
+test gpu::p27e_gemv_bf16_parity ... FAILED
+test gpu::p27g_moe_prefill_wmma_bf16_parity ... FAILED
+test gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity ... FAILED
+
+failures:
+
+---- gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity stdout ----
+
+thread 'gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity' (5842) panicked at tests/common/mod.rs:39:98:
+called `Result::unwrap()` on an `Err` value: DriverError(CUDA_ERROR_LAUNCH_FAILED, "unspecified launch failure")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- gpu::p27e_gemv_bf16_parity stdout ----
+
+thread 'gpu::p27e_gemv_bf16_parity' (5844) panicked at tests/cuda_p2.rs:1454:39:
+CUDA device 0 required for --features cuda tests: CublasError(CUBLAS_STATUS_NOT_INITIALIZED)
+
+---- gpu::p27g_moe_prefill_wmma_bf16_parity stdout ----
+
+thread 'gpu::p27g_moe_prefill_wmma_bf16_parity' (5845) panicked at tests/cuda_p2.rs:1683:39:
+CUDA device 0 required: CublasError(CUBLAS_STATUS_NOT_INITIALIZED)
+
+---- gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity stdout ----
+
+thread 'gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity' (5846) panicked at tests/cuda_p2.rs:1766:39:
+CUDA device 0 required: CublasError(CUBLAS_STATUS_NOT_INITIALIZED)
+
+
+failures:
+    gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity
+    gpu::p27e_gemv_bf16_parity
+    gpu::p27g_moe_prefill_wmma_bf16_parity
+    gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity
+
+test result: FAILED. 4 passed; 4 failed; 0 ignored; 0 measured; 12 filtered out; finished in 3.63s
+
+========= Target application returned an error
+========= ERROR SUMMARY: 32 errors

@@ -548,7 +548,7 @@ impl Vision {
         #[cfg(feature = "cuda")]
         if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
             let (q, k, v) = crate::cuda::vit_qkv_rope_split(&qkv, cos, sin, heads, dim)?;
-            if self.dtype == DType::BF16 && dim <= 128 {
+            if self.dtype == DType::BF16 && dim <= 128 && n > 8192 {
                 return crate::cuda::vit_flash_attn_bf16(&q, &k, &v, scale);
             }
             let run_chunk = |qh: &Tensor, kh: &Tensor, vh: &Tensor| -> Result<Tensor> {

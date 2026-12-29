@@ -758,8 +758,8 @@ pub fn vit_patchify_u8(
     if n_patches == 0 {
         return Ok(Tensor::zeros((0, patch_elems), dtype, device)?);
     }
-    for rc in coords.chunks_exact(2) {
-        let (r, c) = (rc[0] as usize, rc[1] as usize);
+    for &[r, c] in coords.as_chunks::<2>().0 {
+        let (r, c) = (r as usize, c as usize);
         ensure!(
             r.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|y| y <= img_height)
                 && c.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|x| x <= img_width),

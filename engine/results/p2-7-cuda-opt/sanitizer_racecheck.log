@@ -1,0 +1,317 @@
+========= COMPUTE-SANITIZER
+
+running 10 tests
+test gpu::cuda_p27a_mtp_kv_only_and_1tok_sync_match_eager ... ========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [304 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [304 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [16 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x720 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x760 in common.cuh:80 [4 hazards]
+========= 
+========= Warning: Race reported between Read access at qwen4::block_reduce_sum(float)+0x1500 in common.cuh:86
+=========     and Write access at qwen4::block_reduce_sum(float)+0x1b10 in common.cuh:80 [64 hazards]
+========= 
+ok
+test gpu::cuda_p27a_ngram_inplace_conv_matches_reference ... ok
+test gpu::cuda_p27a_verify_argmax_v_matches_cpu_with_ties_and_bf16_vec ... ok
+test gpu::p27_bf16_mtp_dense_and_sparse_parity ... ok
+test gpu::p27b_moe_decode_qwen4_bf16_subwarp8_parity ... ok
+test gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity ... ok
+test gpu::p27e_gemv_bf16_parity ... ok
+test gpu::p27f_ngram_gpu_single_graph_matches_cpu_ngram ... ok
+test gpu::p27g_moe_prefill_wmma_bf16_parity ... ok
+test gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 423.23s
+
+========= RACECHECK SUMMARY: 100 hazards displayed (13 errors, 753 warnings)

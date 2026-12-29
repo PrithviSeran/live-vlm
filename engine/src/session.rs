@@ -584,8 +584,9 @@ impl Session {
     pub fn release_snapshot(&mut self, id: SnapshotId) {
         #[cfg(feature = "cuda")]
         if let Some(pool) = self.cuda.pool.as_mut() {
-            if self.cuda.snaps.back().is_some_and(|s| s.id == id) {
-                let snap = self.cuda.snaps.pop_back().expect("checked non-empty");
+            if self.cuda.snaps.back().map(|s| s.id) == Some(id)
+                && let Some(snap) = self.cuda.snaps.pop_back()
+            {
                 pool.release_slot(snap.slot);
             }
             return;

@@ -1,0 +1,41 @@
+   Compiling engine v0.1.0 (/workspace/engine)
+    Finished `release` profile [optimized + debuginfo] target(s) in 6.34s
+     Running tests/cuda_p2.rs (target/release/build/engine/cee4fa4aec770625/out/cuda_p2-cee4fa4aec770625)
+
+running 20 tests
+test gpu::cuda_p27a_verify_argmax_v_matches_cpu_with_ties_and_bf16_vec ... ok
+test gpu::p27b_moe_decode_qwen4_bf16_subwarp8_parity ... ok
+test gpu::cuda_p27a_ngram_inplace_conv_matches_reference ... ok
+test gpu::p27e_gemv_bf16_parity ... ok
+test gpu::rmsnorm_cuda_matches_candle_f32_and_bf16 ... ok
+test gpu::p27c_add_back_hc_norm_and_stream_mix_verify_parity ... ok
+test gpu::vit_cuda_kernels_match_candle_f32_and_bf16 ... ok
+test gpu::p27g_vit_patchify_u8_and_flash_attn_bf16_parity ... ok
+test gpu::p27g_moe_prefill_wmma_bf16_parity ... ok
+test gpu::sparse_attn_and_slab_pool_match_candle ... ok
+test gpu::stream_mix_add_back_ngram_argmax_match_candle ... ok
+test native_moe_layout_matches_tiny_gold ... ok
+test gpu::p27_bf16_mtp_dense_and_sparse_parity ... ok
+test gpu::p27g_attn_dense_prefill_wmma_bf16_parity ... FAILED
+test gpu::gdn_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::p27f_ngram_gpu_single_graph_matches_cpu_ngram ... ok
+test gpu::moe_cuda_matches_candle_decode_and_prefill ... ok
+test gpu::cuda_p27a_mtp_kv_only_and_1tok_sync_match_eager ... ok
+test gpu::cuda_graph_decode_matches_candle_across_dense_sparse_and_rollback ... ok
+test gpu::cuda_mtp_speculative_decode_matches_exact_across_rejections_sparse_and_rollback ... ok
+
+failures:
+
+---- gpu::p27g_attn_dense_prefill_wmma_bf16_parity stdout ----
+
+thread 'gpu::p27g_attn_dense_prefill_wmma_bf16_parity' (4400) panicked at tests/cuda_p2.rs:1761:9:
+P2.7G full tiny BF16 prefill (T=24, WMMA MoE + WMMA Attn) mismatch: worst=7.79e-2 rel=1.61e-1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gpu::p27g_attn_dense_prefill_wmma_bf16_parity
+
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.67s
+
+error: test failed, to rerun pass `--test cuda_p2`

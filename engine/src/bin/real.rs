@@ -1949,7 +1949,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     };
 
     let time_op = |flusher: &mut L2Flusher, label: &str, bytes: f64, f: &dyn Fn() -> Result<Vec<Tensor>>| -> Result<f64> {
-        let us = bench_median_us(&dev, &timer, flusher, 3, vit_iters, || f())?;
+        let us = bench_median_us(&dev, &timer, flusher, 3, vit_iters, f)?;
         print_row(label, us, bytes, None);
         Ok(us)
     };

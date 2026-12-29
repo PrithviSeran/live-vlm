@@ -170,153 +170,68 @@ __global__ void moe_decode_gate_up_silu_kernel(
     int inner,
     int top_k
 ) {
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    T* sx = reinterpret_cast<T*>(smem_raw);
-
-    // Cooperatively load x[0..hidden] into SMEM once per block.
-    if constexpr (sizeof(T) == 2) {
-        if ((hidden & 7) == 0 && qwen4::is_aligned16(x) && qwen4::is_aligned16(sx)) {
-            const int n8 = hidden >> 3;
-            const uint4* x8 = reinterpret_cast<const uint4*>(x);
-            uint4* sx8 = reinterpret_cast<uint4*>(sx);
-            for (int j = threadIdx.x; j < n8; j += blockDim.x) {
-                sx8[j] = x8[j];
-            }
-        } else {
-            for (int j = threadIdx.x; j < hidden; j += blockDim.x) {
-                sx[j] = x[j];
-            }
-        }
-    } else {
-        for (int j = threadIdx.x; j < hidden; j += blockDim.x) {
-            sx[j] = x[j];
-        }
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row0 = blockIdx.x * 8 + warp * 2;
-    const int row1 = row0 + 1;
+    const int row = blockIdx.x * 4 + warp;
     const int k_slot = blockIdx.y;
-
-    if (row0 >= inner) {
-        return;
-    }
-    const bool has_r1 = (row1 < inner);
+    if (row >= inner) return;
 
     const size_t H = static_cast<size_t>(hidden);
     const size_t I = static_cast<size_t>(inner);
     const T* w_base = (k_slot < top_k)
         ? (gate_up + static_cast<size_t>(top_idx[k_slot]) * (2 * I) * H)
         : shared_gate_up;
-    const T* w_gate0 = w_base + static_cast<size_t>(row0) * H;
-    const T* w_up0 = w_base + static_cast<size_t>(row0 + inner) * H;
-    const T* w_gate1 = has_r1 ? (w_base + static_cast<size_t>(row1) * H) : nullptr;
-    const T* w_up1 = has_r1 ? (w_base + static_cast<size_t>(row1 + inner) * H) : nullptr;
+    const T* w_gate = w_base + static_cast<size_t>(row) * H;
+    const T* w_up = w_base + static_cast<size_t>(row + inner) * H;
 
-    float acc_g0 = 0.0f;
-    float acc_u0 = 0.0f;
-    float acc_g1 = 0.0f;
-    float acc_u1 = 0.0f;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
     bool vec = false;
     if constexpr (sizeof(T) == 2) {
-        if ((hidden & 7) == 0 && qwen4::is_aligned16(sx) && qwen4::is_aligned16(w_gate0) && qwen4::is_aligned16(w_up0)) {
+        if ((hidden & 7) == 0 && qwen4::is_aligned16(x) && qwen4::is_aligned16(w_gate) && qwen4::is_aligned16(w_up)) {
             const int n8 = hidden >> 3;
-            const uint4* xv = reinterpret_cast<const uint4*>(sx);
-            const uint4* gv0 = reinterpret_cast<const uint4*>(w_gate0);
-            const uint4* uv0 = reinterpret_cast<const uint4*>(w_up0);
-            if (has_r1) {
-                const uint4* gv1 = reinterpret_cast<const uint4*>(w_gate1);
-                const uint4* uv1 = reinterpret_cast<const uint4*>(w_up1);
-                #pragma unroll 4
-                for (int i = lane; i < n8; i += 32) {
-                    const uint4 xraw = xv[i];
-                    const uint4 g0raw = __ldg(gv0 + i);
-                    const uint4 u0raw = __ldg(uv0 + i);
-                    const uint4 g1raw = __ldg(gv1 + i);
-                    const uint4 u1raw = __ldg(uv1 + i);
-                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xraw);
-                    const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0raw);
-                    const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0raw);
-                    const __nv_bfloat162* g1_2 = reinterpret_cast<const __nv_bfloat162*>(&g1raw);
-                    const __nv_bfloat162* u1_2 = reinterpret_cast<const __nv_bfloat162*>(&u1raw);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 xf = __bfloat1622float2(x2[c]);
-                        const float2 g0f = __bfloat1622float2(g0_2[c]);
-                        const float2 u0f = __bfloat1622float2(u0_2[c]);
-                        const float2 g1f = __bfloat1622float2(g1_2[c]);
-                        const float2 u1f = __bfloat1622float2(u1_2[c]);
-                        acc_g0 = fmaf(xf.x, g0f.x, acc_g0);
-                        acc_g0 = fmaf(xf.y, g0f.y, acc_g0);
-                        acc_u0 = fmaf(xf.x, u0f.x, acc_u0);
-                        acc_u0 = fmaf(xf.y, u0f.y, acc_u0);
-                        acc_g1 = fmaf(xf.x, g1f.x, acc_g1);
-                        acc_g1 = fmaf(xf.y, g1f.y, acc_g1);
-                        acc_u1 = fmaf(xf.x, u1f.x, acc_u1);
-                        acc_u1 = fmaf(xf.y, u1f.y, acc_u1);
-                    }
-                }
-            } else {
-                #pragma unroll 4
-                for (int i = lane; i < n8; i += 32) {
-                    const uint4 xraw = xv[i];
-                    const uint4 g0raw = __ldg(gv0 + i);
-                    const uint4 u0raw = __ldg(uv0 + i);
-                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xraw);
-                    const __nv_bfloat162* g0_2 = reinterpret_cast<const __nv_bfloat162*>(&g0raw);
-                    const __nv_bfloat162* u0_2 = reinterpret_cast<const __nv_bfloat162*>(&u0raw);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 xf = __bfloat1622float2(x2[c]);
-                        const float2 g0f = __bfloat1622float2(g0_2[c]);
-                        const float2 u0f = __bfloat1622float2(u0_2[c]);
-                        acc_g0 = fmaf(xf.x, g0f.x, acc_g0);
-                        acc_g0 = fmaf(xf.y, g0f.y, acc_g0);
-                        acc_u0 = fmaf(xf.x, u0f.x, acc_u0);
-                        acc_u0 = fmaf(xf.y, u0f.y, acc_u0);
-                    }
+            const uint4* xv = reinterpret_cast<const uint4*>(x);
+            const uint4* gv = reinterpret_cast<const uint4*>(w_gate);
+            const uint4* uv = reinterpret_cast<const uint4*>(w_up);
+            #pragma unroll 4
+            for (int i = lane; i < n8; i += 32) {
+                const uint4 xraw = __ldg(xv + i);
+                const uint4 graw = __ldg(gv + i);
+                const uint4 uraw = __ldg(uv + i);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xraw);
+                const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&graw);
+                const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uraw);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 xf = __bfloat1622float2(x2[c]);
+                    const float2 gf = __bfloat1622float2(g2[c]);
+                    const float2 uf = __bfloat1622float2(u2[c]);
+                    acc_g = fmaf(xf.x, gf.x, acc_g);
+                    acc_g = fmaf(xf.y, gf.y, acc_g);
+                    acc_u = fmaf(xf.x, uf.x, acc_u);
+                    acc_u = fmaf(xf.y, uf.y, acc_u);
                 }
             }
             vec = true;
         }
     }
     if (!vec) {
-        if (has_r1) {
-            for (int j = lane; j < hidden; j += 32) {
-                const float xv = qwen4::to_f32(sx[j]);
-                acc_g0 = fmaf(xv, qwen4::to_f32(w_gate0[j]), acc_g0);
-                acc_u0 = fmaf(xv, qwen4::to_f32(w_up0[j]), acc_u0);
-                acc_g1 = fmaf(xv, qwen4::to_f32(w_gate1[j]), acc_g1);
-                acc_u1 = fmaf(xv, qwen4::to_f32(w_up1[j]), acc_u1);
-            }
-        } else {
-            for (int j = lane; j < hidden; j += 32) {
-                const float xv = qwen4::to_f32(sx[j]);
-                acc_g0 = fmaf(xv, qwen4::to_f32(w_gate0[j]), acc_g0);
-                acc_u0 = fmaf(xv, qwen4::to_f32(w_up0[j]), acc_u0);
-            }
+        for (int j = lane; j < hidden; j += 32) {
+            const float xv = qwen4::to_f32(x[j]);
+            acc_g = fmaf(xv, qwen4::to_f32(w_gate[j]), acc_g);
+            acc_u = fmaf(xv, qwen4::to_f32(w_up[j]), acc_u);
         }
     }
 
-    acc_g0 = qwen4::warp_reduce_sum(acc_g0);
-    acc_u0 = qwen4::warp_reduce_sum(acc_u0);
+    acc_g = qwen4::warp_reduce_sum(acc_g);
+    acc_u = qwen4::warp_reduce_sum(acc_u);
     if (lane == 0) {
-        inter[static_cast<size_t>(k_slot) * I + static_cast<size_t>(row0)] =
-            qwen4::from_f32<T>(qwen4::silu_f32(acc_g0) * acc_u0);
-    }
-    if (has_r1) {
-        acc_g1 = qwen4::warp_reduce_sum(acc_g1);
-        acc_u1 = qwen4::warp_reduce_sum(acc_u1);
-        if (lane == 0) {
-            inter[static_cast<size_t>(k_slot) * I + static_cast<size_t>(row1)] =
-                qwen4::from_f32<T>(qwen4::silu_f32(acc_g1) * acc_u1);
-        }
+        inter[static_cast<size_t>(k_slot) * I + static_cast<size_t>(row)] =
+            qwen4::from_f32<T>(qwen4::silu_f32(acc_g) * acc_u);
     }
 }
 
-template <typename T, bool SubWarp8>
+template <typename T, bool Fast64>
 __global__ void moe_decode_down_reduce_kernel(
     const T* __restrict__ inter,
     const T* __restrict__ down,
@@ -330,8 +245,6 @@ __global__ void moe_decode_down_reduce_kernel(
     int top_k,
     int active
 ) {
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    T* s_inter = reinterpret_cast<T*>(smem_raw);
     __shared__ uint32_t s_top_idx[MOE_MAX_TOPK];
     __shared__ float s_top_w[MOE_MAX_TOPK + 1];
 
@@ -343,36 +256,20 @@ __global__ void moe_decode_down_reduce_kernel(
     if (tid == 0 && active > top_k) {
         s_top_w[top_k] = shared_w[0];
     }
-
-    const int total_inter = active * inner;
-    if constexpr (sizeof(T) == 2) {
-        if ((total_inter & 7) == 0 && qwen4::is_aligned16(inter) && qwen4::is_aligned16(s_inter)) {
-            const int n8 = total_inter >> 3;
-            const uint4* in8 = reinterpret_cast<const uint4*>(inter);
-            uint4* s8 = reinterpret_cast<uint4*>(s_inter);
-            for (int j = tid; j < n8; j += blockDim.x) {
-                s8[j] = in8[j];
-            }
-        } else {
-            for (int j = tid; j < total_inter; j += blockDim.x) {
-                s_inter[j] = inter[j];
-            }
-        }
-    } else {
-        for (int j = tid; j < total_inter; j += blockDim.x) {
-            s_inter[j] = inter[j];
-        }
-    }
     __syncthreads();
 
     const size_t H = static_cast<size_t>(hidden);
     const size_t I = static_cast<size_t>(inner);
 
-    if constexpr (SubWarp8 && sizeof(T) == 2) {
-        // 8 lanes per output row (64 threads = 8 rows/block), coalesced 128 B loads, ONE width-8 shuffle after all experts.
-        const int sub_warp = tid >> 3;
-        const int sub_lane = tid & 7;
-        const int row = blockIdx.x * 8 + sub_warp;
+    if constexpr (Fast64 && sizeof(T) == 2) {
+        // High-occupancy Hopper/Ada path: 2 rows/block x 64 threads/row (1024 blocks = 4096 warps = 31 warps/SM on H200).
+        // Zero dynamic SMEM (inter is only ~9 KB and stays L1/L2 resident). For inner=512 (n8=64), 1 uint4 load/thread/expert.
+        __shared__ float s_red[2][2];
+        const int row_in_blk = tid >> 6;
+        const int lane64 = tid & 63;
+        const int half_w = lane64 >> 5;
+        const int lane = tid & 31;
+        const int row = blockIdx.x * 2 + row_in_blk;
         const int n8 = inner >> 3;
         float total = 0.0f;
 
@@ -382,13 +279,12 @@ __global__ void moe_decode_down_reduce_kernel(
                     ? (down + (static_cast<size_t>(s_top_idx[k_slot]) * H + static_cast<size_t>(row)) * I)
                     : (shared_down + static_cast<size_t>(row) * I);
                 const float w = s_top_w[k_slot];
-                const uint4* iv8 = reinterpret_cast<const uint4*>(s_inter + static_cast<size_t>(k_slot) * I);
+                const uint4* iv8 = reinterpret_cast<const uint4*>(inter + static_cast<size_t>(k_slot) * I);
                 const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
 
                 float acc = 0.0f;
-                #pragma unroll 4
-                for (int i = sub_lane; i < n8; i += 8) {
-                    const uint4 iv = iv8[i];
+                for (int i = lane64; i < n8; i += 64) {
+                    const uint4 iv = __ldg(iv8 + i);
                     const uint4 wv = __ldg(wv8 + i);
                     const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&iv);
                     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
@@ -404,20 +300,19 @@ __global__ void moe_decode_down_reduce_kernel(
             }
         }
 
-        #pragma unroll
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            total += __shfl_xor_sync(0xffffffffu, total, offset);
+        total = qwen4::warp_reduce_sum(total);
+        if (lane == 0) {
+            s_red[row_in_blk][half_w] = total;
         }
-        if (row < hidden && sub_lane == 0) {
-            out[row] = qwen4::from_f32<T>(total);
+        __syncthreads();
+        if (row < hidden && lane64 == 0) {
+            out[row] = qwen4::from_f32<T>(s_red[row_in_blk][0] + s_red[row_in_blk][1]);
         }
     } else {
         const int warp = tid >> 5;
         const int lane = tid & 31;
         const int row = blockIdx.x * 4 + warp;
-        if (row >= hidden) {
-            return;
-        }
+        if (row >= hidden) return;
 
         float total = 0.0f;
         for (int k_slot = 0; k_slot < active; ++k_slot) {
@@ -425,7 +320,7 @@ __global__ void moe_decode_down_reduce_kernel(
                 ? (down + (static_cast<size_t>(s_top_idx[k_slot]) * H + static_cast<size_t>(row)) * I)
                 : (shared_down + static_cast<size_t>(row) * I);
             const float w = s_top_w[k_slot];
-            const T* iv = s_inter + static_cast<size_t>(k_slot) * I;
+            const T* iv = inter + static_cast<size_t>(k_slot) * I;
 
             float acc = 0.0f;
             bool vec = false;
@@ -958,26 +853,25 @@ int launch_moe_decode(
     QWEN4_CUDA_CHECK_LAST();
 
     const int active = fuse_shared ? (top_k + 1) : top_k;
-    const dim3 gu_grid((inner + 7) / 8, active);
-    const size_t gu_smem = static_cast<size_t>(hidden) * sizeof(T);
-    moe_decode_gate_up_silu_kernel<T><<<gu_grid, 128, gu_smem, stream>>>(
+    const dim3 gu_grid((inner + 3) / 4, active);
+    moe_decode_gate_up_silu_kernel<T><<<gu_grid, 128, 0, stream>>>(
         x, gate_up, fuse_shared ? shared_gate_up : nullptr, top_idx, inter, hidden, inner, top_k
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    const size_t dn_smem = static_cast<size_t>(active) * static_cast<size_t>(inner) * sizeof(T);
-    const bool use_sub8 = (sizeof(T) == 2) && ((inner & 63) == 0)
+    const bool use_fast64 = (sizeof(T) == 2) && ((inner & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(inter) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(down) & 15u) == 0u)
         && (!fuse_shared || ((reinterpret_cast<uintptr_t>(shared_down) & 15u) == 0u));
-    if (use_sub8) {
-        const int dn_grid = (hidden + 7) / 8;
-        moe_decode_down_reduce_kernel<T, true><<<dn_grid, 64, dn_smem, stream>>>(
+    if (use_fast64) {
+        const int dn_grid = (hidden + 1) / 2;
+        moe_decode_down_reduce_kernel<T, true><<<dn_grid, 128, 0, stream>>>(
             inter, down, fuse_shared ? shared_down : nullptr, top_idx, top_w, fuse_shared ? shared_w : nullptr,
             out, hidden, inner, top_k, active
         );
     } else {
         const int dn_grid = (hidden + 3) / 4;
-        moe_decode_down_reduce_kernel<T, false><<<dn_grid, 128, dn_smem, stream>>>(
+        moe_decode_down_reduce_kernel<T, false><<<dn_grid, 128, 0, stream>>>(
             inter, down, fuse_shared ? shared_down : nullptr, top_idx, top_w, fuse_shared ? shared_w : nullptr,
             out, hidden, inner, top_k, active
         );

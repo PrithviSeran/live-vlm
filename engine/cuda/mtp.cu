@@ -1573,6 +1573,290 @@ __host__ __device__ __forceinline__ size_t round_up_16(size_t b) {
     return (b + 15u) & ~static_cast<size_t>(15u);
 }
 
+// Zero-spill, high-occupancy BF16 verify gate_up + silu for V <= 4 (MTP K <= 3):
+// 1 row/warp (4 rows/block), grid = ((inner+3)/4, max_u), zero SMEM, zero local arrays (STACK:0).
+__global__ void verify_moe_gate_up_silu_v4_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate_up,
+    const __nv_bfloat16* __restrict__ shared_gate_up,
+    const uint32_t* __restrict__ unique_e,
+    const uint32_t* __restrict__ unique_mask,
+    const uint8_t* __restrict__ unique_slot,
+    const int32_t* __restrict__ num_unique,
+    __nv_bfloat16* __restrict__ inter,
+    int hidden,
+    int inner,
+    int top_k
+) {
+    const int u = blockIdx.y;
+    if (u >= *num_unique) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= inner) return;
+
+    const uint32_t e = unique_e[u];
+    const uint32_t mask = unique_mask[u];
+    const size_t H = static_cast<size_t>(hidden);
+    const size_t I = static_cast<size_t>(inner);
+    const __nv_bfloat16* w_base = (e == UINT32_MAX)
+        ? shared_gate_up
+        : (gate_up + static_cast<size_t>(e) * (2 * I) * H);
+    const uint4* wg8 = reinterpret_cast<const uint4*>(w_base + static_cast<size_t>(row) * H);
+    const uint4* wu8 = reinterpret_cast<const uint4*>(w_base + static_cast<size_t>(inner + row) * H);
+    const int n8 = hidden >> 3;
+
+    const bool m0 = (mask & 1u) != 0u;
+    const bool m1 = (mask & 2u) != 0u;
+    const bool m2 = (mask & 4u) != 0u;
+    const bool m3 = (mask & 8u) != 0u;
+
+    const uint4* x0 = m0 ? reinterpret_cast<const uint4*>(x) : nullptr;
+    const uint4* x1 = m1 ? reinterpret_cast<const uint4*>(x + H) : nullptr;
+    const uint4* x2 = m2 ? reinterpret_cast<const uint4*>(x + 2 * H) : nullptr;
+    const uint4* x3 = m3 ? reinterpret_cast<const uint4*>(x + 3 * H) : nullptr;
+
+    float ag0 = 0.0f, au0 = 0.0f;
+    float ag1 = 0.0f, au1 = 0.0f;
+    float ag2 = 0.0f, au2 = 0.0f;
+    float ag3 = 0.0f, au3 = 0.0f;
+
+    #pragma unroll 4
+    for (int j = lane; j < n8; j += 32) {
+        const uint4 gv = __ldg(wg8 + j);
+        const uint4 uv = __ldg(wu8 + j);
+        const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+        const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+        const float2 g0f = __bfloat1622float2(g2[0]), g1f = __bfloat1622float2(g2[1]);
+        const float2 g2f = __bfloat1622float2(g2[2]), g3f = __bfloat1622float2(g2[3]);
+        const float2 u0f = __bfloat1622float2(u2[0]), u1f = __bfloat1622float2(u2[1]);
+        const float2 u2f = __bfloat1622float2(u2[2]), u3f = __bfloat1622float2(u2[3]);
+
+        if (m0) {
+            const uint4 xv = __ldg(x0 + j);
+            const __nv_bfloat162* x2p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 f0 = __bfloat1622float2(x2p[0]), f1 = __bfloat1622float2(x2p[1]);
+            const float2 f2 = __bfloat1622float2(x2p[2]), f3 = __bfloat1622float2(x2p[3]);
+            ag0 = fmaf(f0.x, g0f.x, fmaf(f0.y, g0f.y, fmaf(f1.x, g1f.x, fmaf(f1.y, g1f.y, ag0))));
+            ag0 = fmaf(f2.x, g2f.x, fmaf(f2.y, g2f.y, fmaf(f3.x, g3f.x, fmaf(f3.y, g3f.y, ag0))));
+            au0 = fmaf(f0.x, u0f.x, fmaf(f0.y, u0f.y, fmaf(f1.x, u1f.x, fmaf(f1.y, u1f.y, au0))));
+            au0 = fmaf(f2.x, u2f.x, fmaf(f2.y, u2f.y, fmaf(f3.x, u3f.x, fmaf(f3.y, u3f.y, au0))));
+        }
+        if (m1) {
+            const uint4 xv = __ldg(x1 + j);
+            const __nv_bfloat162* x2p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 f0 = __bfloat1622float2(x2p[0]), f1 = __bfloat1622float2(x2p[1]);
+            const float2 f2 = __bfloat1622float2(x2p[2]), f3 = __bfloat1622float2(x2p[3]);
+            ag1 = fmaf(f0.x, g0f.x, fmaf(f0.y, g0f.y, fmaf(f1.x, g1f.x, fmaf(f1.y, g1f.y, ag1))));
+            ag1 = fmaf(f2.x, g2f.x, fmaf(f2.y, g2f.y, fmaf(f3.x, g3f.x, fmaf(f3.y, g3f.y, ag1))));
+            au1 = fmaf(f0.x, u0f.x, fmaf(f0.y, u0f.y, fmaf(f1.x, u1f.x, fmaf(f1.y, u1f.y, au1))));
+            au1 = fmaf(f2.x, u2f.x, fmaf(f2.y, u2f.y, fmaf(f3.x, u3f.x, fmaf(f3.y, u3f.y, au1))));
+        }
+        if (m2) {
+            const uint4 xv = __ldg(x2 + j);
+            const __nv_bfloat162* x2p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 f0 = __bfloat1622float2(x2p[0]), f1 = __bfloat1622float2(x2p[1]);
+            const float2 f2 = __bfloat1622float2(x2p[2]), f3 = __bfloat1622float2(x2p[3]);
+            ag2 = fmaf(f0.x, g0f.x, fmaf(f0.y, g0f.y, fmaf(f1.x, g1f.x, fmaf(f1.y, g1f.y, ag2))));
+            ag2 = fmaf(f2.x, g2f.x, fmaf(f2.y, g2f.y, fmaf(f3.x, g3f.x, fmaf(f3.y, g3f.y, ag2))));
+            au2 = fmaf(f0.x, u0f.x, fmaf(f0.y, u0f.y, fmaf(f1.x, u1f.x, fmaf(f1.y, u1f.y, au2))));
+            au2 = fmaf(f2.x, u2f.x, fmaf(f2.y, u2f.y, fmaf(f3.x, u3f.x, fmaf(f3.y, u3f.y, au2))));
+        }
+        if (m3) {
+            const uint4 xv = __ldg(x3 + j);
+            const __nv_bfloat162* x2p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 f0 = __bfloat1622float2(x2p[0]), f1 = __bfloat1622float2(x2p[1]);
+            const float2 f2 = __bfloat1622float2(x2p[2]), f3 = __bfloat1622float2(x2p[3]);
+            ag3 = fmaf(f0.x, g0f.x, fmaf(f0.y, g0f.y, fmaf(f1.x, g1f.x, fmaf(f1.y, g1f.y, ag3))));
+            ag3 = fmaf(f2.x, g2f.x, fmaf(f2.y, g2f.y, fmaf(f3.x, g3f.x, fmaf(f3.y, g3f.y, ag3))));
+            au3 = fmaf(f0.x, u0f.x, fmaf(f0.y, u0f.y, fmaf(f1.x, u1f.x, fmaf(f1.y, u1f.y, au3))));
+            au3 = fmaf(f2.x, u2f.x, fmaf(f2.y, u2f.y, fmaf(f3.x, u3f.x, fmaf(f3.y, u3f.y, au3))));
+        }
+    }
+
+    const int active_slots = top_k + 1;
+    if (m0) {
+        ag0 = qwen4::warp_reduce_sum(ag0);
+        au0 = qwen4::warp_reduce_sum(au0);
+        if (lane == 0) {
+            const int s0 = static_cast<int>(unique_slot[u * MTP_MAX_V + 0]);
+            inter[static_cast<size_t>(s0) * I + row] = __float2bfloat16(qwen4::silu_f32(ag0) * au0);
+        }
+    }
+    if (m1) {
+        ag1 = qwen4::warp_reduce_sum(ag1);
+        au1 = qwen4::warp_reduce_sum(au1);
+        if (lane == 0) {
+            const int s1 = static_cast<int>(unique_slot[u * MTP_MAX_V + 1]);
+            inter[(static_cast<size_t>(active_slots) + s1) * I + row] = __float2bfloat16(qwen4::silu_f32(ag1) * au1);
+        }
+    }
+    if (m2) {
+        ag2 = qwen4::warp_reduce_sum(ag2);
+        au2 = qwen4::warp_reduce_sum(au2);
+        if (lane == 0) {
+            const int s2 = static_cast<int>(unique_slot[u * MTP_MAX_V + 2]);
+            inter[(static_cast<size_t>(2 * active_slots) + s2) * I + row] = __float2bfloat16(qwen4::silu_f32(ag2) * au2);
+        }
+    }
+    if (m3) {
+        ag3 = qwen4::warp_reduce_sum(ag3);
+        au3 = qwen4::warp_reduce_sum(au3);
+        if (lane == 0) {
+            const int s3 = static_cast<int>(unique_slot[u * MTP_MAX_V + 3]);
+            inter[(static_cast<size_t>(3 * active_slots) + s3) * I + row] = __float2bfloat16(qwen4::silu_f32(ag3) * au3);
+        }
+    }
+}
+
+// Zero-spill, high-occupancy BF16 verify down + reduce for V <= 4 (MTP K <= 3):
+// 2 rows/block x 64 threads/row (1024 blocks = 4096 warps = 31 warps/SM on H200),
+// zero dynamic SMEM (inter is 36 KB and stays L2 resident), pure scalar tot0..tot3 (STACK:0).
+__global__ void verify_moe_down_reduce_v4_bf16_kernel(
+    const __nv_bfloat16* __restrict__ inter,
+    const __nv_bfloat16* __restrict__ down,
+    const __nv_bfloat16* __restrict__ shared_down,
+    const float* __restrict__ top_w,
+    const float* __restrict__ shared_w,
+    const uint32_t* __restrict__ unique_e,
+    const uint32_t* __restrict__ unique_mask,
+    const uint8_t* __restrict__ unique_slot,
+    const int32_t* __restrict__ num_unique,
+    __nv_bfloat16* __restrict__ out,
+    int hidden,
+    int inner,
+    int top_k,
+    int v_tokens
+) {
+    __shared__ uint32_t s_ue[64];
+    __shared__ uint32_t s_um[64];
+    __shared__ uint8_t s_us[64 * 4];
+    __shared__ float s_w[4 * 33];
+    __shared__ float s_red[2][2][4];
+
+    const int tid = threadIdx.x;
+    const int active_slots = top_k + 1;
+    const int nu = *num_unique;
+
+    const int total_w = v_tokens * active_slots;
+    for (int idx = tid; idx < total_w; idx += blockDim.x) {
+        const int t = idx / active_slots;
+        const int slot = idx - t * active_slots;
+        s_w[idx] = (slot < top_k) ? top_w[t * top_k + slot] : shared_w[t];
+    }
+    for (int u = tid; u < nu; u += blockDim.x) {
+        s_ue[u] = unique_e[u];
+        s_um[u] = unique_mask[u];
+        s_us[u * 4 + 0] = unique_slot[u * MTP_MAX_V + 0];
+        s_us[u * 4 + 1] = unique_slot[u * MTP_MAX_V + 1];
+        s_us[u * 4 + 2] = unique_slot[u * MTP_MAX_V + 2];
+        s_us[u * 4 + 3] = unique_slot[u * MTP_MAX_V + 3];
+    }
+    __syncthreads();
+
+    const int row_in_blk = tid >> 6;
+    const int lane64 = tid & 63;
+    const int half_w = lane64 >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 2 + row_in_blk;
+    const size_t H = static_cast<size_t>(hidden);
+    const size_t I = static_cast<size_t>(inner);
+    const int n8 = inner >> 3;
+
+    float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+
+    if (row < hidden) {
+        for (int u = 0; u < nu; ++u) {
+            const uint32_t e = s_ue[u];
+            const uint32_t mask = s_um[u];
+            const __nv_bfloat16* w_row = (e == UINT32_MAX)
+                ? (shared_down + static_cast<size_t>(row) * I)
+                : (down + (static_cast<size_t>(e) * H + static_cast<size_t>(row)) * I);
+            const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
+
+            const bool m0 = (mask & 1u) != 0u;
+            const bool m1 = (mask & 2u) != 0u;
+            const bool m2 = (mask & 4u) != 0u;
+            const bool m3 = (mask & 8u) != 0u;
+
+            const int s0 = m0 ? static_cast<int>(s_us[u * 4 + 0]) : 0;
+            const int s1 = m1 ? static_cast<int>(s_us[u * 4 + 1]) : 0;
+            const int s2 = m2 ? static_cast<int>(s_us[u * 4 + 2]) : 0;
+            const int s3 = m3 ? static_cast<int>(s_us[u * 4 + 3]) : 0;
+
+            const uint4* iv0 = m0 ? reinterpret_cast<const uint4*>(inter + static_cast<size_t>(s0) * I) : nullptr;
+            const uint4* iv1 = m1 ? reinterpret_cast<const uint4*>(inter + static_cast<size_t>(active_slots + s1) * I) : nullptr;
+            const uint4* iv2 = m2 ? reinterpret_cast<const uint4*>(inter + static_cast<size_t>(2 * active_slots + s2) * I) : nullptr;
+            const uint4* iv3 = m3 ? reinterpret_cast<const uint4*>(inter + static_cast<size_t>(3 * active_slots + s3) * I) : nullptr;
+
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int i = lane64; i < n8; i += 64) {
+                const uint4 wraw = __ldg(wv8 + i);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                const float2 w0f = __bfloat1622float2(w2[0]), w1f = __bfloat1622float2(w2[1]);
+                const float2 w2f = __bfloat1622float2(w2[2]), w3f = __bfloat1622float2(w2[3]);
+
+                if (m0) {
+                    const uint4 ir = __ldg(iv0 + i);
+                    const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&ir);
+                    const float2 f0 = __bfloat1622float2(i2[0]), f1 = __bfloat1622float2(i2[1]);
+                    const float2 f2 = __bfloat1622float2(i2[2]), f3 = __bfloat1622float2(i2[3]);
+                    a0 = fmaf(f0.x, w0f.x, fmaf(f0.y, w0f.y, fmaf(f1.x, w1f.x, fmaf(f1.y, w1f.y, a0))));
+                    a0 = fmaf(f2.x, w2f.x, fmaf(f2.y, w2f.y, fmaf(f3.x, w3f.x, fmaf(f3.y, w3f.y, a0))));
+                }
+                if (m1) {
+                    const uint4 ir = __ldg(iv1 + i);
+                    const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&ir);
+                    const float2 f0 = __bfloat1622float2(i2[0]), f1 = __bfloat1622float2(i2[1]);
+                    const float2 f2 = __bfloat1622float2(i2[2]), f3 = __bfloat1622float2(i2[3]);
+                    a1 = fmaf(f0.x, w0f.x, fmaf(f0.y, w0f.y, fmaf(f1.x, w1f.x, fmaf(f1.y, w1f.y, a1))));
+                    a1 = fmaf(f2.x, w2f.x, fmaf(f2.y, w2f.y, fmaf(f3.x, w3f.x, fmaf(f3.y, w3f.y, a1))));
+                }
+                if (m2) {
+                    const uint4 ir = __ldg(iv2 + i);
+                    const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&ir);
+                    const float2 f0 = __bfloat1622float2(i2[0]), f1 = __bfloat1622float2(i2[1]);
+                    const float2 f2 = __bfloat1622float2(i2[2]), f3 = __bfloat1622float2(i2[3]);
+                    a2 = fmaf(f0.x, w0f.x, fmaf(f0.y, w0f.y, fmaf(f1.x, w1f.x, fmaf(f1.y, w1f.y, a2))));
+                    a2 = fmaf(f2.x, w2f.x, fmaf(f2.y, w2f.y, fmaf(f3.x, w3f.x, fmaf(f3.y, w3f.y, a2))));
+                }
+                if (m3) {
+                    const uint4 ir = __ldg(iv3 + i);
+                    const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&ir);
+                    const float2 f0 = __bfloat1622float2(i2[0]), f1 = __bfloat1622float2(i2[1]);
+                    const float2 f2 = __bfloat1622float2(i2[2]), f3 = __bfloat1622float2(i2[3]);
+                    a3 = fmaf(f0.x, w0f.x, fmaf(f0.y, w0f.y, fmaf(f1.x, w1f.x, fmaf(f1.y, w1f.y, a3))));
+                    a3 = fmaf(f2.x, w2f.x, fmaf(f2.y, w2f.y, fmaf(f3.x, w3f.x, fmaf(f3.y, w3f.y, a3))));
+                }
+            }
+            if (m0) tot0 = fmaf(s_w[s0], a0, tot0);
+            if (m1) tot1 = fmaf(s_w[active_slots + s1], a1, tot1);
+            if (m2) tot2 = fmaf(s_w[2 * active_slots + s2], a2, tot2);
+            if (m3) tot3 = fmaf(s_w[3 * active_slots + s3], a3, tot3);
+        }
+    }
+
+    tot0 = qwen4::warp_reduce_sum(tot0);
+    if (v_tokens > 1) tot1 = qwen4::warp_reduce_sum(tot1);
+    if (v_tokens > 2) tot2 = qwen4::warp_reduce_sum(tot2);
+    if (v_tokens > 3) tot3 = qwen4::warp_reduce_sum(tot3);
+
+    if (lane == 0) {
+        s_red[row_in_blk][half_w][0] = tot0;
+        s_red[row_in_blk][half_w][1] = tot1;
+        s_red[row_in_blk][half_w][2] = tot2;
+        s_red[row_in_blk][half_w][3] = tot3;
+    }
+    __syncthreads();
+
+    if (row < hidden && lane64 == 0) {
+        out[row] = __float2bfloat16(s_red[row_in_blk][0][0] + s_red[row_in_blk][1][0]);
+        if (v_tokens > 1) out[H + row] = __float2bfloat16(s_red[row_in_blk][0][1] + s_red[row_in_blk][1][1]);
+        if (v_tokens > 2) out[2 * H + row] = __float2bfloat16(s_red[row_in_blk][0][2] + s_red[row_in_blk][1][2]);
+        if (v_tokens > 3) out[3 * H + row] = __float2bfloat16(s_red[row_in_blk][0][3] + s_red[row_in_blk][1][3]);
+    }
+}
+
 template <typename T, bool SubWarp8>
 __global__ void verify_moe_down_reduce_v_kernel(
     const T* __restrict__ inter,
@@ -2294,6 +2578,39 @@ int launch_verify_moe_v(
     QWEN4_CUDA_CHECK_LAST();
 
     const int max_u = v_tokens * top_k + 1;
+    const int active_slots = top_k + 1;
+    if constexpr (sizeof(T) == 2) {
+        const bool fast_v4 = (v_tokens <= 4) && (max_u <= 64) && (active_slots <= 33)
+            && ((hidden & 7) == 0) && ((inner & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(shared_gate_up) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(inter) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(down) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(shared_down) & 15u) == 0u);
+        if (fast_v4) {
+            verify_moe_gate_up_silu_v4_bf16_kernel<<<dim3((inner + 3) / 4, max_u), 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x),
+                reinterpret_cast<const __nv_bfloat16*>(gate_up),
+                reinterpret_cast<const __nv_bfloat16*>(shared_gate_up),
+                unique_e, unique_mask, unique_slot, num_unique,
+                reinterpret_cast<__nv_bfloat16*>(inter),
+                hidden, inner, top_k
+            );
+            QWEN4_CUDA_CHECK_LAST();
+
+            verify_moe_down_reduce_v4_bf16_kernel<<<(hidden + 1) / 2, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(inter),
+                reinterpret_cast<const __nv_bfloat16*>(down),
+                reinterpret_cast<const __nv_bfloat16*>(shared_down),
+                top_w, shared_w, unique_e, unique_mask, unique_slot, num_unique,
+                reinterpret_cast<__nv_bfloat16*>(out),
+                hidden, inner, top_k, v_tokens
+            );
+            return static_cast<int>(cudaGetLastError());
+        }
+    }
+
     const int row_tiles = (inner + 7) / 8;
     const int total_max_work = max_u * row_tiles;
     const int gu_blocks = (total_max_work < 528) ? total_max_work : 528;
@@ -2304,7 +2621,6 @@ int launch_verify_moe_v(
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    const int active_slots = top_k + 1;
     const size_t dn_smem =
         round_up_16(static_cast<size_t>(v_tokens) * active_slots * inner * sizeof(T))
         + round_up_16(static_cast<size_t>(v_tokens) * active_slots * sizeof(float))

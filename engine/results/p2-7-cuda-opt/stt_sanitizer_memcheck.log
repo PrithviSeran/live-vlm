@@ -1,0 +1,18 @@
+========= COMPUTE-SANITIZER
+loaded in 1.8 s on cuda; words come out 0.5 s after they are said (pause_frames=3 = 240 ms)
+  1.12 s  Open
+  1.28 s  the
+  1.84 s  settings
+  2.00 s  and
+  2.24 s  turn
+  2.48 s  on
+  2.72 s  dark
+  2.96 s  mode.
+  2.96 s  (pause)
+  4.00 s  Wait,
+  4.40 s  stop,
+  5.04 s  don't send
+  5.44 s  that.
+  5.92 s  (pause)
+4.7 s of speech and 3 s of quiet: 146 ms of work for each 80 ms of sound on average, 419 ms at worst
+========= ERROR SUMMARY: 0 errors

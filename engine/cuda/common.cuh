@@ -83,7 +83,9 @@ __device__ __forceinline__ float block_reduce_sum(float val) {
     if (warp == 0) total = warp_reduce_sum(total);
     if (threadIdx.x == 0) smem[0] = total;
     __syncthreads();
-    return smem[0];
+    float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ float block_reduce_max(float val) {
@@ -98,7 +100,9 @@ __device__ __forceinline__ float block_reduce_max(float val) {
     if (warp == 0) total = warp_reduce_max(total);
     if (threadIdx.x == 0) smem[0] = total;
     __syncthreads();
-    return smem[0];
+    float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 // Vectorized BF16 dot product over 8-element `uint4` chunks with arbitrary starting index and stride.

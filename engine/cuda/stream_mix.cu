@@ -265,8 +265,9 @@ __global__ void add_back_hc_norm_kernel(
 
 // ---------------------------------------------------------------- StreamMix decode (T = 1)
 
-// Step 2 (T = 1): Fused down_and_back GEMV: 2 output rows per block (256 threads), staging normed[wide] in SMEM when <= 32 KB.
-template <typename T, bool UseSmem>
+// Step 2 (T = 1): Fused down_and_back GEMV: 1 output row per block (256 threads = 2080 warps = 15.8 warps/SM on H200).
+// Zero SMEM copy (normed is 16 KB and stays L1/L2 resident).
+template <typename T>
 __global__ void stream_mix_down_back_1tok_kernel(
     const T* __restrict__ normed,
     const T* __restrict__ down_and_back,
@@ -277,133 +278,60 @@ __global__ void stream_mix_down_back_1tok_kernel(
     int lowrank,
     int streams
 ) {
+    const int row = blockIdx.x;
+    if (row >= db_rows) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = (blockDim.x + 31) >> 5;
 
-    const T* src_normed = normed;
-    if constexpr (UseSmem) {
-        extern __shared__ __align__(16) unsigned char smem_raw[];
-        T* s_normed = reinterpret_cast<T*>(smem_raw);
-        if constexpr (sizeof(T) == 2) {
-            if ((wide & 7) == 0 && qwen4::is_aligned16(normed) && qwen4::is_aligned16(s_normed)) {
-                const int n8 = wide >> 3;
-                const uint4* n8_in = reinterpret_cast<const uint4*>(normed);
-                uint4* n8_s = reinterpret_cast<uint4*>(s_normed);
-                for (int i = tid; i < n8; i += blockDim.x) {
-                    n8_s[i] = n8_in[i];
-                }
-            } else {
-                for (int j = tid; j < wide; j += blockDim.x) s_normed[j] = normed[j];
-            }
-        } else {
-            for (int j = tid; j < wide; j += blockDim.x) s_normed[j] = normed[j];
-        }
-        __syncthreads();
-        src_normed = s_normed;
-    }
-
-    const int row0 = blockIdx.x * 2;
-    const int row1 = row0 + 1;
-    if (row0 >= db_rows) return;
-    const bool has_r1 = (row1 < db_rows);
-
     const size_t W = static_cast<size_t>(wide);
-    const T* w_row0 = down_and_back + static_cast<size_t>(row0) * W;
-    const T* w_row1 = has_r1 ? (down_and_back + static_cast<size_t>(row1) * W) : nullptr;
+    const T* w_row = down_and_back + static_cast<size_t>(row) * W;
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    float acc = 0.0f;
     bool vec = false;
     if constexpr (sizeof(T) == 2) {
-        if ((wide & 7) == 0 && qwen4::is_aligned16(src_normed) && qwen4::is_aligned16(w_row0)) {
+        if ((wide & 7) == 0 && qwen4::is_aligned16(normed) && qwen4::is_aligned16(w_row)) {
             const int n8 = wide >> 3;
-            const uint4* nv = reinterpret_cast<const uint4*>(src_normed);
-            const uint4* w0v = reinterpret_cast<const uint4*>(w_row0);
-            if (has_r1) {
-                const uint4* w1v = reinterpret_cast<const uint4*>(w_row1);
-                #pragma unroll 4
-                for (int i = tid; i < n8; i += blockDim.x) {
-                    const uint4 nr = nv[i];
-                    const uint4 w0r = __ldg(w0v + i);
-                    const uint4 w1r = __ldg(w1v + i);
-                    const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nr);
-                    const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
-                    const __nv_bfloat162* w1_2 = reinterpret_cast<const __nv_bfloat162*>(&w1r);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 nf = __bfloat1622float2(n2[c]);
-                        const float2 w0f = __bfloat1622float2(w0_2[c]);
-                        const float2 w1f = __bfloat1622float2(w1_2[c]);
-                        acc0 = fmaf(nf.x, w0f.x, acc0); acc0 = fmaf(nf.y, w0f.y, acc0);
-                        acc1 = fmaf(nf.x, w1f.x, acc1); acc1 = fmaf(nf.y, w1f.y, acc1);
-                    }
-                }
-            } else {
-                #pragma unroll 4
-                for (int i = tid; i < n8; i += blockDim.x) {
-                    const uint4 nr = nv[i];
-                    const uint4 w0r = __ldg(w0v + i);
-                    const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nr);
-                    const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float2 nf = __bfloat1622float2(n2[c]);
-                        const float2 w0f = __bfloat1622float2(w0_2[c]);
-                        acc0 = fmaf(nf.x, w0f.x, acc0); acc0 = fmaf(nf.y, w0f.y, acc0);
-                    }
+            const uint4* nv = reinterpret_cast<const uint4*>(normed);
+            const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+            #pragma unroll 4
+            for (int i = tid; i < n8; i += blockDim.x) {
+                const uint4 nr = __ldg(nv + i);
+                const uint4 wr = __ldg(wv + i);
+                const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nr);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 nf = __bfloat1622float2(n2[c]);
+                    const float2 wf = __bfloat1622float2(w2[c]);
+                    acc = fmaf(nf.x, wf.x, acc);
+                    acc = fmaf(nf.y, wf.y, acc);
                 }
             }
             vec = true;
         }
     }
     if (!vec) {
-        if (has_r1) {
-            for (int j = tid; j < wide; j += blockDim.x) {
-                const float nv = qwen4::to_f32(src_normed[j]);
-                acc0 = fmaf(nv, qwen4::to_f32(w_row0[j]), acc0);
-                acc1 = fmaf(nv, qwen4::to_f32(w_row1[j]), acc1);
-            }
-        } else {
-            for (int j = tid; j < wide; j += blockDim.x) {
-                acc0 = fmaf(qwen4::to_f32(src_normed[j]), qwen4::to_f32(w_row0[j]), acc0);
-            }
+        for (int j = tid; j < wide; j += blockDim.x) {
+            acc = fmaf(qwen4::to_f32(normed[j]), qwen4::to_f32(w_row[j]), acc);
         }
     }
 
-    acc0 = qwen4::warp_reduce_sum(acc0);
-    if (has_r1) acc1 = qwen4::warp_reduce_sum(acc1);
-
-    __shared__ float smem0[32];
-    __shared__ float smem1[32];
-    if (lane == 0) {
-        smem0[warp] = acc0;
-        if (has_r1) smem1[warp] = acc1;
-    }
+    acc = qwen4::warp_reduce_sum(acc);
+    __shared__ float smem[32];
+    if (lane == 0) smem[warp] = acc;
     __syncthreads();
 
     if (warp == 0) {
-        float t0 = (lane < nwarps) ? smem0[lane] : 0.0f;
-        t0 = qwen4::warp_reduce_sum(t0);
+        float total = (lane < nwarps) ? smem[lane] : 0.0f;
+        total = qwen4::warp_reduce_sum(total);
         if (lane == 0) {
-            const float scaled = t0 / static_cast<float>(streams);
-            if (row0 < lowrank) {
-                low_out[row0] = qwen4::from_f32<T>(qwen4::silu_f32(scaled));
+            const float scaled = total / static_cast<float>(streams);
+            if (row < lowrank) {
+                low_out[row] = qwen4::from_f32<T>(qwen4::silu_f32(scaled));
             } else if (back_out != nullptr) {
-                back_out[row0 - lowrank] = qwen4::from_f32<T>(qwen4::sigmoid_f32(scaled) * 2.0f);
-            }
-        }
-        if (has_r1) {
-            float t1 = (lane < nwarps) ? smem1[lane] : 0.0f;
-            t1 = qwen4::warp_reduce_sum(t1);
-            if (lane == 0) {
-                const float scaled = t1 / static_cast<float>(streams);
-                if (row1 < lowrank) {
-                    low_out[row1] = qwen4::from_f32<T>(qwen4::silu_f32(scaled));
-                } else if (back_out != nullptr) {
-                    back_out[row1 - lowrank] = qwen4::from_f32<T>(qwen4::sigmoid_f32(scaled) * 2.0f);
-                }
+                back_out[row - lowrank] = qwen4::from_f32<T>(qwen4::sigmoid_f32(scaled) * 2.0f);
             }
         }
     }
@@ -420,98 +348,50 @@ __global__ void stream_mix_up_mean_1tok_kernel(
     int lowrank,
     int streams
 ) {
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    T* s_low = reinterpret_cast<T*>(smem_raw);
-    if constexpr (sizeof(T) == 2) {
-        if ((lowrank & 7) == 0 && qwen4::is_aligned16(low) && qwen4::is_aligned16(s_low)) {
-            const int n8 = lowrank >> 3;
-            const uint4* l8 = reinterpret_cast<const uint4*>(low);
-            uint4* s8 = reinterpret_cast<uint4*>(s_low);
-            for (int j = threadIdx.x; j < n8; j += blockDim.x) s8[j] = l8[j];
-        } else {
-            for (int j = threadIdx.x; j < lowrank; j += blockDim.x) s_low[j] = low[j];
-        }
-    } else {
-        for (int j = threadIdx.x; j < lowrank; j += blockDim.x) s_low[j] = low[j];
-    }
-    __syncthreads();
-
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const size_t H = static_cast<size_t>(hidden);
     const size_t L = static_cast<size_t>(lowrank);
 
     if constexpr (Fast4x8 && sizeof(T) == 2) {
-        // 4 streams x 8 lanes inside 1 warp; 2 output rows per warp (8 rows/block with 128 threads).
-        const int d0 = blockIdx.x * 8 + warp * 2;
-        const int d1 = d0 + 1;
-        if (d0 >= hidden) return;
-        const bool has_d1 = (d1 < hidden);
+        // 4 streams x 8 lanes inside 1 warp; 1 output row per warp (4 rows/block = 512 blocks = 2048 warps on H200).
+        // Zero SMEM copy (low is 512 B and stays L1 resident).
+        const int d = blockIdx.x * 4 + warp;
+        if (d >= hidden) return;
 
         const int s = lane >> 3;
         const int sl = lane & 7;
         const int n8 = lowrank >> 3;
-        const size_t idx0 = static_cast<size_t>(s) * H + static_cast<size_t>(d0);
-        const uint4* lv8 = reinterpret_cast<const uint4*>(s_low);
-        const uint4* w0v8 = reinterpret_cast<const uint4*>(up + idx0 * L);
+        const size_t idx = static_cast<size_t>(s) * H + static_cast<size_t>(d);
+        const uint4* lv8 = reinterpret_cast<const uint4*>(low);
+        const uint4* wv8 = reinterpret_cast<const uint4*>(up + idx * L);
 
-        float dot0 = 0.0f;
-        float dot1 = 0.0f;
-        if (has_d1) {
-            const size_t idx1 = idx0 + 1;
-            const uint4* w1v8 = reinterpret_cast<const uint4*>(up + idx1 * L);
-            #pragma unroll 4
-            for (int i = sl; i < n8; i += 8) {
-                const uint4 lr = lv8[i];
-                const uint4 w0r = __ldg(w0v8 + i);
-                const uint4 w1r = __ldg(w1v8 + i);
-                const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lr);
-                const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
-                const __nv_bfloat162* w1_2 = reinterpret_cast<const __nv_bfloat162*>(&w1r);
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const float2 lf = __bfloat1622float2(l2[c]);
-                    const float2 w0f = __bfloat1622float2(w0_2[c]);
-                    const float2 w1f = __bfloat1622float2(w1_2[c]);
-                    dot0 = fmaf(lf.x, w0f.x, dot0); dot0 = fmaf(lf.y, w0f.y, dot0);
-                    dot1 = fmaf(lf.x, w1f.x, dot1); dot1 = fmaf(lf.y, w1f.y, dot1);
-                }
-            }
-        } else {
-            #pragma unroll 4
-            for (int i = sl; i < n8; i += 8) {
-                const uint4 lr = lv8[i];
-                const uint4 w0r = __ldg(w0v8 + i);
-                const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lr);
-                const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const float2 lf = __bfloat1622float2(l2[c]);
-                    const float2 w0f = __bfloat1622float2(w0_2[c]);
-                    dot0 = fmaf(lf.x, w0f.x, dot0); dot0 = fmaf(lf.y, w0f.y, dot0);
-                }
+        float dot = 0.0f;
+        #pragma unroll 4
+        for (int i = sl; i < n8; i += 8) {
+            const uint4 lr = __ldg(lv8 + i);
+            const uint4 wr = __ldg(wv8 + i);
+            const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lr);
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 lf = __bfloat1622float2(l2[c]);
+                const float2 wf = __bfloat1622float2(w2[c]);
+                dot = fmaf(lf.x, wf.x, dot);
+                dot = fmaf(lf.y, wf.y, dot);
             }
         }
 
         #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
-            dot0 += __shfl_xor_sync(0xffffffffu, dot0, offset);
-            if (has_d1) dot1 += __shfl_xor_sync(0xffffffffu, dot1, offset);
+            dot += __shfl_xor_sync(0xffffffffu, dot, offset);
         }
 
-        float term0 = (sl == 0) ? (qwen4::sigmoid_f32(dot0) * qwen4::to_f32(normed[idx0])) : 0.0f;
-        term0 += __shfl_xor_sync(0xffffffffu, term0, 8);
-        term0 += __shfl_xor_sync(0xffffffffu, term0, 16);
+        float term = (sl == 0) ? (qwen4::sigmoid_f32(dot) * qwen4::to_f32(normed[idx])) : 0.0f;
+        term += __shfl_xor_sync(0xffffffffu, term, 8);
+        term += __shfl_xor_sync(0xffffffffu, term, 16);
         if (lane == 0) {
-            mixed_out[d0] = qwen4::from_f32<T>(term0 * 0.25f);
-        }
-        if (has_d1) {
-            float term1 = (sl == 0) ? (qwen4::sigmoid_f32(dot1) * qwen4::to_f32(normed[idx0 + 1])) : 0.0f;
-            term1 += __shfl_xor_sync(0xffffffffu, term1, 8);
-            term1 += __shfl_xor_sync(0xffffffffu, term1, 16);
-            if (lane == 0) {
-                mixed_out[d1] = qwen4::from_f32<T>(term1 * 0.25f);
-            }
+            mixed_out[d] = qwen4::from_f32<T>(term * 0.25f);
         }
     } else {
         const int d = blockIdx.x * 4 + warp;
@@ -524,14 +404,14 @@ __global__ void stream_mix_up_mean_1tok_kernel(
             float dot = 0.0f;
             bool vec = false;
             if constexpr (sizeof(T) == 2) {
-                if ((lowrank & 7) == 0 && qwen4::is_aligned16(s_low) && qwen4::is_aligned16(w_row)) {
-                    dot = qwen4::dot_bf16_vec8(s_low, w_row, lowrank >> 3, lane, 32);
+                if ((lowrank & 7) == 0 && qwen4::is_aligned16(low) && qwen4::is_aligned16(w_row)) {
+                    dot = qwen4::dot_bf16_vec8(low, w_row, lowrank >> 3, lane, 32);
                     vec = true;
                 }
             }
             if (!vec) {
                 for (int j = lane; j < lowrank; j += 32) {
-                    dot = fmaf(qwen4::to_f32(s_low[j]), qwen4::to_f32(w_row[j]), dot);
+                    dot = fmaf(qwen4::to_f32(low[j]), qwen4::to_f32(w_row[j]), dot);
                 }
             }
             dot = qwen4::warp_reduce_sum(dot);
@@ -921,28 +801,20 @@ int launch_stream_mix_decode_impl(
     }
 
     const int db_rows = lowrank + (back_out != nullptr ? streams : 0);
-    const int db_blocks = (db_rows + 1) / 2;
-    const size_t db_smem = static_cast<size_t>(wide) * sizeof(T);
-    if (db_smem <= 32u * 1024u) {
-        stream_mix_down_back_1tok_kernel<T, true><<<db_blocks, 256, db_smem, stream>>>(
-            scratch_normed, down_and_back, scratch_low, back_out, wide, db_rows, lowrank, streams
-        );
-    } else {
-        stream_mix_down_back_1tok_kernel<T, false><<<db_blocks, 256, 0, stream>>>(
-            scratch_normed, down_and_back, scratch_low, back_out, wide, db_rows, lowrank, streams
-        );
-    }
+    stream_mix_down_back_1tok_kernel<T><<<db_rows, 256, 0, stream>>>(
+        scratch_normed, down_and_back, scratch_low, back_out, wide, db_rows, lowrank, streams
+    );
     QWEN4_CUDA_CHECK_LAST();
 
-    const size_t up_smem = static_cast<size_t>(lowrank) * sizeof(T);
     const bool fast4x8 = (sizeof(T) == 2) && (streams == 4) && ((lowrank & 63) == 0)
+        && ((reinterpret_cast<uintptr_t>(scratch_low) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u);
     if (fast4x8) {
-        stream_mix_up_mean_1tok_kernel<T, true><<<(hidden + 7) / 8, 128, up_smem, stream>>>(
+        stream_mix_up_mean_1tok_kernel<T, true><<<(hidden + 3) / 4, 128, 0, stream>>>(
             scratch_low, up, scratch_normed, mixed_out, hidden, lowrank, streams
         );
     } else {
-        stream_mix_up_mean_1tok_kernel<T, false><<<(hidden + 3) / 4, 128, up_smem, stream>>>(
+        stream_mix_up_mean_1tok_kernel<T, false><<<(hidden + 3) / 4, 128, 0, stream>>>(
             scratch_low, up, scratch_normed, mixed_out, hidden, lowrank, streams
         );
     }

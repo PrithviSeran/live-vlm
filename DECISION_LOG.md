@@ -75,12 +75,16 @@ flowchart LR
   4. On live macOS (`mac-client/src/source.rs`, `mac-client/src/main.rs`), negotiate `ToEngine::NativeZoom { enabled: true }` and capture true **`2×` Retina pixels** via `SCScreenshotManager::capture_sample_buffer` off the TCP reader thread (so barge-in `Out::StopSound` never stalls), falling back seamlessly to local `shown` crops on `Event::Refused`.
 - **Measured Outcome:** Zero-shot Foveated Zoom (zero zoom training!) immediately jumped `eval-real-v1` by **`+5.4 pp`** on Stock (`40.5% → 45.9%`) and **`+7.3 pp`** on E6 (`44.5% → 51.8%`), and E8 lifted post-zoom in-box pass to **`56.4%`** while cutting zoom-cap stalls from `13 → 3`. In live testing (`e8-always-live-v2`), the model autonomously triggered Native Retina `2×` Zoom on tiny Bluetooth popovers and Calendar events.
 
-### D3. Local Apple Silicon Kyutai Pocket TTS MLX + CoreAudio Hardware AEC (`ac7b2ba`, `936641a`, `8a20faa`)
-- **Problem:** Running TTS on the remote H200 alongside Qwen4 + STT introduced GPU contention, SSH audio buffering latency, and sluggish barge-in; earlier Caramel-2 MLX audio also had quality/speed tradeoffs. Additionally, during live testing, cancelling playback on a user barge-in left `last_spoken` populated in `local_tts.rs`, causing 25 seconds of silent text-only turns when the model repeated its clarifying prompt.
+### D3. Local Apple Silicon Kyutai Pocket TTS MLX + Native `candle-core 0.11.1` Kyutai STT (`ac7b2ba`, `936641a`, `8a20faa`, Kyutai A0–A3)
+- **Problem:** Running TTS on the remote H200 alongside Qwen4 + STT introduced GPU contention, SSH audio buffering latency, and sluggish barge-in; earlier Caramel-2 / Qwen3-TTS (`6,517` lines) was superseded. On the STT side, `moshi 0.6.4` pulled a second incompatible `candle-core 0.9.1` dependency tree and ran with 560 ms silence pause and non-stream-isolated CUDA execution.
 - **Decision:**
-  1. Move TTS fully onto the local Mac via **Kyutai Pocket TTS MLX** (`mac-client/src/local_tts.rs`, `pocket_mlx.py`, ~12× real-time, ~150ms TTFA, 5ms local fade-out barge-in), leaving the H200 100% dedicated to Qwen4 + Kyutai STT.
-  2. Use CoreAudio `VoiceProcessingIO` hardware AEC so the mic captures user barge-in cleanly while speaker audio plays.
-  3. Clear `last_spoken` / `last_spoken_at` on `LocalVoice::cancel` and restrict verbatim duplicate audio suppression to `< 6s` with no intervening cancel (`8a20faa`).
+  1. Delete legacy Caramel-2 / Qwen3-TTS (`engine/src/tts/*`, `speak.rs`, `bin/speak.rs`, `tests/tts.rs`, `reference/check_tts.py`, `mac-client/caramel_mlx.py`) and `Out::Sound` (**Stage A0**).
+  2. Optimize local Mac **Kyutai Pocket TTS MLX** (`mac-client/pocket_mlx.py`, `mac-client/src/local_tts.rs`) with cached speaker KV prefix restore (O(1) zero-copy slice views), `_BLOCK_FRAMES=12`, direct `generate_audio_stream`, 2 full warmups, fast pre-first-dispatch splitting, and duplicate-guard fixes (**Stage A1**).
+  3. Cut STT end-of-utterance pause from `7 → 3` frames (`560 ms → 240 ms`, `--stt-pause-frames`), batch silence flush, isolate CUDA STT on `Device::new_cuda_with_stream(0)`, parallelize `spawn_ears()` + `Model::load()`, decouple `ToEngine::Sound` from `decode_png`, and unlock `Sender::prepare_frame` (**Stage A2**).
+  4. Replace `moshi` / `candle-old` / `candle-nn` completely with native `candle-core 0.11.1` encoder-only Mimi + 16-layer Kyutai STT LM (`engine/src/stt/{mod,mimi,lm,cuda}.rs` + `engine/cuda/stt.cu`) (**Stage A3**).
+- **Measured Outcome (`engine/results/kyutai-audio-opt/`):**
+  - **Pocket TTS (Mac):** **14.3–17.6 ms TTFA** (down from `204.4 ms`, **12× faster**), **0.0 ms underrun**, **16.7–17.5× RT**.
+  - **Native Kyutai STT:** `0/1600` RVQ code mismatches & `0/50` token mismatches (`max_logit_diff = 1.86e-4`) vs `moshi 0.6.4`; `12/12` `assets/cases/sound/*.wav` 100% identical; **H200 CUDA** `1.6 s` warm load, **`8 ms` avg / `21 ms` worst** per 80 ms chunk (10× RT, 1.9× avg / 2.5× worst faster than `ENGINE_OPS=candle`), `0` `compute-sanitizer memcheck` errors; **Mac Metal** `1.0 s → 0.5 s` load, `34–37 ms → 24–26 ms` avg.
 
 ### D4. Interactive See-Through Canvas Engine (`936641a`, `d7a6f8b`, `388fddb`, `8a20faa`)
 - **Problem:** A live assistant needs a visual channel back to the user (pointing, labeling live video/camera feeds, whiteboards, floating widgets) without blocking underlying desktop clicks.
@@ -114,6 +118,26 @@ flowchart LR
 
 ### D8. Apple Silicon MLX Backend (`574b1b0`, `936641a`)
 - **Decision:** Implement an Apple Silicon MLX backend behind the exact same `Mind`/`Given` traits so the streaming loop, region crops, canvas, and Pocket TTS run identically on local Macs or remote H200 CUDA GPUs.
+
+### D9. Phase 2.7 CUDA & Engine Throughput Optimizations (`P2.7A–G`, `engine/results/p2-7-cuda-opt/`)
+- **Problem:** After Stage P2.6B (`f680f26`), H200 `T=1` decode sat at `5.0 ms` (`199 tok/s`, 28% HBM peak), `MTP K=3` cycle time at `11.6 ms`, `commit+catchup` at `0.62–0.85 ms`, and 1,024-token prefill at `585 ms` (`425 ms` = 73% scalar MoE prefill).
+- **Decision (Group A Exact Math — IEEE FP32 accumulation, no `--use_fast_math`, zero atomics):**
+  1. **P2.7A (Host/Graph):** `Settings::measure_quiet` (`false` in `with_live()`), graph-backed `t=1 && sync_mtp`, KV-only `catchup_exec` & `MtpHead::forward_cuda`, `Mind::unmark()` LIFO snapshot release, fused `draft_exec` StreamMix, 2-stage `verify_argmax_v`, in-place dilated Ngram conv, `choose()` `20*temp` pre-filter.
+  2. **P2.7B–E (High-Occupancy Zero-Spill Decode & Verify Kernels):** Eliminated `STACK:192`/`STACK:128` local-memory register spills and SMEM-copy occupancy bottlenecks in `moe.cu`, `mtp.cu`, `stream_mix.cu`, and `gemv.cu` (`Fast64` 31 warps/SM `moe_decode_down_reduce`, zero-spill `verify_moe_{gate_up_silu,down_reduce}_v4_bf16`, fused `add_back_hc_norm`, `V>1` `stream_mix_verify_v`, vectorized `float4`/`uint4` Sparse Attention verify, native `[N,K]` `qwen4_gemv_bf16`, `float2` coalesced GDN).
+  3. **P2.7F (Opt-in `--ngram-gpu`):** GPU-resident 41 GB Ngram table with post-load VRAM headroom guard (`table + 5 GiB`) and single-graph fused `draft_and_verify_exec` (`draft -> ngram_gather_gpu -> verify`).
+  4. **P2.7G (BF16 WMMA Tensor-Core Prefill & ViT `u8` Patchify):** `nvcuda::wmma` `16×16×16` BF16 Tensor-Core MoE prefill (`moe.cu`) and Q-tiled dense causal Sparse Attention prefill (`sparse_attn.cu`), plus `qwen4_vit_patchify_u8` (8× smaller RGB H2D). Kept `Vision::block_attn` on Hopper cuBLAS + `softmax_scale_inplace` (`2,853 GB/s`) for `N <= 8192` after H200 measurement showed custom WMMA ViT attention was slower at `N=3680`, gating `vit_flash_attn_bf16` to `N > 8192` for O(N) memory safety.
+- **Measured Outcome on H200 SXM (`engine/results/p2-7-cuda-opt/`, ~$2.87 total GPU spend, `0` `memcheck` errors, `0` `racecheck` hazards, `20/20` `cuda_p2`, `50/50` CUDA lib tests):**
+  | Metric (Qwen4-35B-A3B BF16, H200 SXM) | Baseline (P2.6B) | Phase 2.7 Measured | Speedup |
+  |---|---:|---:|---:|
+  | Raw 1-token forward (`T=1`) | `4.79 ms` (`209 tok/s`) | **`3.61 ms` (`277 tok/s`)** | **1.33× (+32.5%)** |
+  | `T=1` decode (`writing 64 tok`) | `5.0 ms` (`198.8 tok/s`) | **`3.9 ms` (`258.9 tok/s`)** | **1.30× (+30.2%)** |
+  | `T=1` marked session (`K=0`) | `5.1 ms` (`198.0 tok/s`) | **`3.9 ms` (`255.9 tok/s`)** | **1.29× (+29.2%)** |
+  | `MTP K=3` cycle (`verify` / total) | `9.84 ms` / `11.64 ms` | **`7.54 ms` / `8.9–9.1 ms`** (`8.5–8.9 ms` `--ngram-gpu`) | **1.28× faster cycle** (`449 tok/s` at `acc=3/3`) |
+  | `commit + catchup` | `0.62–0.85 ms` | **`0.13–0.19 ms`** | **3.5–4.5×** |
+  | Prefill `256` tokens | `161.5 ms` (`1,585 tok/s`) | **`78.4 ms` (`3,265 tok/s`)** | **2.06×** |
+  | Prefill `1,024` tokens | `584.8 ms` (`1,751 tok/s`) | **`221.0 ms` (`4,634 tok/s`)** | **2.65×** |
+  | MoE prefill `[1024 tok, 256 exp]` (40L) | `~425 ms` | **`81.2 ms`** | **5.23×** |
+  | MoE decode kernels `[1, 8+1]` (40L) | `~2.59 ms` | **`1.61 ms`** (`40.2 us/L`, `1,409 GB/s`) | **1.61×** |
 
 ---
 
@@ -169,6 +193,7 @@ flowchart LR
     --adapter /workspace/e8-clean-sft/adapter-e8-clean.safetensors \
     --ears /workspace/engine/assets/stt \
     --device cuda --dtype bf16 \
+    --ngram-gpu \
     --live --regions --macos-prompt --voice-mode --canvas --zoom \
     --think adaptive:96 --max-thought 512 \
     --trace-dir /workspace/e8-live-traces --port 7878
