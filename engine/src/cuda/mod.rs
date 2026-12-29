@@ -99,6 +99,18 @@ extern_typed! {
         hidden: c_int, lowrank: c_int, streams: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_stream_mix_decode_prenormed(qwen4_stream_mix_decode_prenormed_f32, qwen4_stream_mix_decode_prenormed_bf16)(
+        down_and_back: *const c_void, up: *const c_void,
+        normed_in: *mut c_void, scratch_low: *mut c_void, mixed_out: *mut c_void, back_out: *mut c_void,
+        hidden: c_int, lowrank: c_int, streams: c_int, stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_stream_mix_verify_v(qwen4_stream_mix_verify_v_f32, qwen4_stream_mix_verify_v_bf16)(
+        x: *const c_void, norm_scale: *const c_void, down_and_back: *const c_void, up: *const c_void,
+        scratch_normed: *mut c_void, scratch_low: *mut c_void, mixed_out: *mut c_void, back_out: *mut c_void,
+        tokens: c_int, hidden: c_int, lowrank: c_int, streams: c_int, eps: f32, skip_norm: c_int, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_stream_mix_split_act(qwen4_stream_mix_split_act_f32, qwen4_stream_mix_split_act_bf16)(
         db: *const c_void, low_out: *mut c_void, back_out: *mut c_void,
         tokens: c_int, lowrank: c_int, streams: c_int, stream: *mut c_void,
@@ -112,6 +124,12 @@ extern_typed! {
     fn qwen4_add_back(qwen4_add_back_f32, qwen4_add_back_bf16)(
         streams_in: *const c_void, out_in: *const c_void, back_in: *const c_void, dst: *mut c_void,
         tokens: c_int, hidden: c_int, streams: c_int, stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_add_back_hc_norm(qwen4_add_back_hc_norm_f32, qwen4_add_back_hc_norm_bf16)(
+        streams_in: *const c_void, out_in: *const c_void, back_in: *const c_void, norm_scale: *const c_void,
+        h_out: *mut c_void, normed_out: *mut c_void,
+        tokens: c_int, hidden: c_int, streams: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_argmax(qwen4_argmax_f32, qwen4_argmax_bf16)(
@@ -1124,6 +1142,115 @@ pub fn add_back(streams_in: &Tensor, out_in: &Tensor, back_in: &Tensor) -> Resul
         check_cuda(rc, "qwen4_add_back")?;
     }
     Ok(cuda_tensor(&dev, dst_slice, (tokens, wide)))
+}
+
+/// Fused `add_back + grouped RMSNorm`: returns `(h_out, normed_out)` in one kernel launch (P2.7C).
+pub fn add_back_hc_norm(
+    streams_in: &Tensor, out_in: &Tensor, back_in: &Tensor, norm_scale: &Tensor, eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let (streams_in, out_in, back_in) = (contig(streams_in)?, contig(out_in)?, contig(back_in)?);
+    let norm_scale = contig(&norm_scale.to_dtype(DType::F32)?)?;
+    let dtype = streams_in.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16) && out_in.dtype() == dtype && back_in.dtype() == dtype, "add_back_hc_norm dtype mismatch");
+    let (tokens, wide) = streams_in.dims2()?;
+    let (ot, hidden) = out_in.dims2()?;
+    let (bt, streams) = back_in.dims2()?;
+    ensure!(ot == tokens && bt == tokens && hidden > 0 && streams > 0 && wide == streams * hidden, "add_back_hc_norm shape mismatch");
+    ensure!(norm_scale.dims() == [streams, hidden] || norm_scale.dims() == [wide], "add_back_hc_norm scale shape mismatch");
+
+    let ((ss, sl), (os, ol), (bs, bl), (ns, nl)) = (
+        streams_in.storage_and_layout(), out_in.storage_and_layout(),
+        back_in.storage_and_layout(), norm_scale.storage_and_layout(),
+    );
+    let (sc, oc, bc, nc) = (
+        as_cuda(&ss, "add_back_hc_norm")?, as_cuda(&os, "add_back_hc_norm")?,
+        as_cuda(&bs, "add_back_hc_norm")?, as_cuda(&ns, "add_back_hc_norm")?,
+    );
+    let dev = sc.device.clone();
+    check_same_device(&dev, &[oc, bc, nc], "add_back_hc_norm")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut h_out = alloc_slice(&dev, dtype, tokens * wide)?;
+    let mut normed_out = alloc_slice(&dev, dtype, tokens * wide)?;
+    {
+        let (sp, _gs) = storage_const_ptr(sc, sl, &stream, dtype)?;
+        let (op, _go) = storage_const_ptr(oc, ol, &stream, dtype)?;
+        let (bp, _gb) = storage_const_ptr(bc, bl, &stream, dtype)?;
+        let (np, _gn) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (hp, _gh) = slice_mut_ptr(&mut h_out, &stream);
+        let (nop, _gno) = slice_mut_ptr(&mut normed_out, &stream);
+        let rc = unsafe {
+            qwen4_add_back_hc_norm(
+                dtype, sp, op, bp, np, hp, nop,
+                tokens as c_int, hidden as c_int, streams as c_int, eps as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_add_back_hc_norm")?;
+    }
+    Ok((cuda_tensor(&dev, h_out, (tokens, wide)), cuda_tensor(&dev, normed_out, (tokens, wide))))
+}
+
+/// Fused `V <= 8` StreamMix verify kernel: returns `(mixed, Option<back>)` (P2.7C).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_verify_v(
+    x: &Tensor, norm_scale: &Tensor, down_and_back: &Tensor, up: &Tensor,
+    hidden: usize, lowrank: usize, streams: usize, has_back: bool, eps: f64,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let (x, down_and_back, up) = (contig(x)?, contig(down_and_back)?, contig(up)?);
+    let norm_scale = contig(&norm_scale.to_dtype(DType::F32)?)?;
+    let dtype = x.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16) && down_and_back.dtype() == dtype && up.dtype() == dtype, "stream_mix_verify_v dtype mismatch");
+    let (tokens, wide) = x.dims2()?;
+    ensure!((1..=8).contains(&tokens) && wide == streams * hidden, "stream_mix_verify_v shape mismatch");
+    let db_rows = lowrank + if has_back { streams } else { 0 };
+    ensure!(down_and_back.dims() == [db_rows, wide] && up.dims() == [wide, lowrank], "stream_mix_verify_v weight shape mismatch");
+
+    let ((xs, xl), (ns, nl), (dbs, dbl), (us, ul)) = (
+        x.storage_and_layout(), norm_scale.storage_and_layout(),
+        down_and_back.storage_and_layout(), up.storage_and_layout(),
+    );
+    let (xc, nc, dbc, uc) = (
+        as_cuda(&xs, "stream_mix_verify_v")?, as_cuda(&ns, "stream_mix_verify_v")?,
+        as_cuda(&dbs, "stream_mix_verify_v")?, as_cuda(&us, "stream_mix_verify_v")?,
+    );
+    let dev = xc.device.clone();
+    check_same_device(&dev, &[nc, dbc, uc], "stream_mix_verify_v")?;
+    set_device(&dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut s_normed = alloc_slice(&dev, dtype, tokens * wide)?;
+    let mut s_low = alloc_slice(&dev, dtype, tokens * lowrank)?;
+    let mut mixed = alloc_slice(&dev, dtype, tokens * hidden)?;
+    let mut back = if has_back { Some(alloc_slice(&dev, dtype, tokens * streams)?) } else { None };
+    {
+        let (xp, _gx) = storage_const_ptr(xc, xl, &stream, dtype)?;
+        let (np, _gn) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (dbp, _gdb) = storage_const_ptr(dbc, dbl, &stream, dtype)?;
+        let (up_p, _gu) = storage_const_ptr(uc, ul, &stream, dtype)?;
+        let (snp, _gsn) = slice_mut_ptr(&mut s_normed, &stream);
+        let (slp, _gsl) = slice_mut_ptr(&mut s_low, &stream);
+        let (mp, _gm) = slice_mut_ptr(&mut mixed, &stream);
+        let (bp, _gb) = match back.as_mut() {
+            Some(b) => {
+                let (p, g) = slice_mut_ptr(b, &stream);
+                (p, Some(g))
+            }
+            None => (std::ptr::null_mut(), None),
+        };
+        let rc = unsafe {
+            qwen4_stream_mix_verify_v(
+                dtype, xp, np, dbp, up_p, snp, slp, mp, bp,
+                tokens as c_int, hidden as c_int, lowrank as c_int, streams as c_int,
+                eps as f32, 0, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_stream_mix_verify_v")?;
+    }
+    Ok((
+        cuda_tensor(&dev, mixed, (tokens, hidden)),
+        back.map(|b| cuda_tensor(&dev, b, (tokens, streams))),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

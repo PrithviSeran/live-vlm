@@ -804,13 +804,21 @@ impl CudaDecodePlan {
                 };
                 check_cuda(rc, "graph_embed_rope_1tok")?;
 
-                let run_sm = |sm: &SmPtrs, h_in: u64, mixed_out: *mut c_void, back_out: *mut c_void| -> Result<()> {
+                let run_sm = |sm: &SmPtrs, h_in: u64, mixed_out: *mut c_void, back_out: *mut c_void, prenormed: bool| -> Result<()> {
                     let rc = unsafe {
-                        super::qwen4_stream_mix_decode(
-                            dtype, h_in as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
-                            p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
-                            hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
-                        )
+                        if prenormed {
+                            super::qwen4_stream_mix_decode_prenormed(
+                                dtype, sm.db as *const c_void, sm.up as *const c_void,
+                                p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
+                                hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, raw_stream,
+                            )
+                        } else {
+                            super::qwen4_stream_mix_decode(
+                                dtype, h_in as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
+                                p_sm_normed as *mut c_void, p_sm_low as *mut c_void, mixed_out, back_out,
+                                hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
+                            )
+                        }
                     };
                     check_cuda(rc, "graph_stream_mix")
                 };
@@ -825,7 +833,21 @@ impl CudaDecodePlan {
                     check_cuda(rc, "graph_add_back")
                 };
 
-                for l in &pinned.layers {
+                let run_add_back_hc_norm = |h_in: u64, h_out: u64, next_sm: &SmPtrs| -> Result<()> {
+                    let rc = unsafe {
+                        super::qwen4_add_back_hc_norm(
+                            dtype, h_in as *const c_void, p_layer_out as *const c_void, p_back as *const c_void,
+                            next_sm.scale as *const c_void, h_out as *mut c_void, p_sm_normed as *mut c_void,
+                            1, hidden as c_int, hc as c_int, next_sm.eps, raw_stream,
+                        )
+                    };
+                    check_cuda(rc, "graph_add_back_hc_norm")
+                };
+
+                let mut prenormed = false;
+                let mut wrote_pending_h = false;
+
+                for (layer_idx, l) in pinned.layers.iter().enumerate() {
                     if let Some(n) = &l.ngram {
                         gemm1(0, p_ngram_e, n.key_w, p_ngram_k, wide, n.ngram_in)?;
                         gemm1(0, p_ngram_e, n.val_w, p_ngram_v, hidden, n.ngram_in)?;
@@ -858,9 +880,10 @@ impl CudaDecodePlan {
                             super::qwen4_graph_add_inplace(dtype, cur_h as *mut c_void, p_ngram_out as *const c_void, wide as c_int, raw_stream)
                         };
                         check_cuda(rc_add, "graph_ngram_add")?;
+                        prenormed = false;
                     }
 
-                    run_sm(&l.mix_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void)?;
+                    run_sm(&l.mix_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void, prenormed)?;
                     match &l.mixer {
                         MixerPtrs::Rec(r) => {
                             let (qkv, z) = (2 * r.key_heads * r.kd + r.heads * r.vd, r.heads * r.vd);
@@ -904,10 +927,11 @@ impl CudaDecodePlan {
                         }
                     }
 
-                    run_add_back(cur_h, alt_h)?;
+                    // Fuse mixer add_back with this layer's `moe_in` HC-Norm.
+                    run_add_back_hc_norm(cur_h, alt_h, &l.moe_in)?;
                     std::mem::swap(&mut cur_h, &mut alt_h);
 
-                    run_sm(&l.moe_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void)?;
+                    run_sm(&l.moe_in, cur_h, p_mixed as *mut c_void, p_back as *mut c_void, true)?;
                     gemm1(0, p_mixed, l.moe.router_sg, p_moe_router, l.moe.num_experts + 1, hidden)?;
                     let rc_moe = unsafe {
                         super::qwen4_moe_decode_fused(
@@ -921,15 +945,39 @@ impl CudaDecodePlan {
                         )
                     };
                     check_cuda(rc_moe, "graph_moe")?;
-                    run_add_back(cur_h, alt_h)?;
-                    std::mem::swap(&mut cur_h, &mut alt_h);
+
+                    if let Some(next_layer) = pinned.layers.get(layer_idx + 1) {
+                        if next_layer.ngram.is_none() {
+                            run_add_back_hc_norm(cur_h, alt_h, &next_layer.mix_in)?;
+                            std::mem::swap(&mut cur_h, &mut alt_h);
+                            prenormed = true;
+                        } else {
+                            run_add_back(cur_h, alt_h)?;
+                            std::mem::swap(&mut cur_h, &mut alt_h);
+                            prenormed = false;
+                        }
+                    } else {
+                        // Last layer: write directly to `pending_h_offset` (if present) and pre-norm for `last_mix`.
+                        let h_dst = match state.layout.pending_h_offset {
+                            Some(ph_off) => {
+                                wrote_pending_h = true;
+                                act_base + ph_off as u64
+                            }
+                            None => alt_h,
+                        };
+                        run_add_back_hc_norm(cur_h, h_dst, &pinned.last_mix)?;
+                        cur_h = h_dst;
+                        prenormed = true;
+                    }
                 }
 
-                if let Some(ph_off) = state.layout.pending_h_offset {
+                if !wrote_pending_h
+                    && let Some(ph_off) = state.layout.pending_h_offset
+                {
                     memcpy_d2d_async((act_base + ph_off as u64) as *mut c_void, cur_h as *const c_void, wide * dt_b, raw_stream)?;
                 }
 
-                run_sm(&pinned.last_mix, cur_h, last_hidden_ptr, std::ptr::null_mut())?;
+                run_sm(&pinned.last_mix, cur_h, last_hidden_ptr, std::ptr::null_mut(), prenormed)?;
 
                 if include_head {
                     gemm1(0, last_hidden_ptr as u64, pinned.lm_head_p, p_logits, vocab, hidden)?;

@@ -290,10 +290,8 @@ impl CudaMtpPlan {
         let p_mtp_last = arena.alloc_u8(&dev, hidden * dtype_bytes)?;
 
         let p_sm_normed = arena.alloc_u8(&dev, v_tokens * wide * dtype_bytes)?;
-        let p_sm_db = arena.alloc_u8(&dev, v_tokens * (max_lowrank + hc_count) * dtype_bytes)?;
         let p_sm_low = arena.alloc_u8(&dev, v_tokens * max_lowrank * dtype_bytes)?;
         let p_sm_back = arena.alloc_u8(&dev, v_tokens * hc_count * dtype_bytes)?;
-        let p_sm_up = arena.alloc_u8(&dev, v_tokens * wide * dtype_bytes)?;
         let p_layer_in = arena.alloc_u8(&dev, v_tokens * hidden * dtype_bytes)?;
         let p_layer_out = arena.alloc_u8(&dev, v_tokens * hidden * dtype_bytes)?;
 
@@ -381,40 +379,33 @@ impl CudaMtpPlan {
             cublas.gemm(trans_w, x, w, y, m_rows, n_cols, k_dim, dtype)
         };
 
-        let run_sm = |sm: &SmPtrs, h_ptr: u64, out_ptr: u64, back_ptr: *mut c_void, tokens: usize| -> Result<()> {
-            let rc1 = unsafe {
-                super::qwen4_rmsnorm(
-                    dtype, h_ptr as *const c_void, sm.scale as *const c_void, p_sm_normed as *mut c_void,
-                    tokens as c_int, sm.streams as c_int, hidden as c_int, sm.eps, raw_stream,
+        let run_sm_v = |sm: &SmPtrs, h_ptr: u64, out_ptr: u64, back_ptr: *mut c_void, tokens: usize, prenormed: bool| -> Result<()> {
+            let rc = unsafe {
+                super::qwen4_stream_mix_verify_v(
+                    dtype, h_ptr as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
+                    p_sm_normed as *mut c_void, p_sm_low as *mut c_void, out_ptr as *mut c_void, back_ptr,
+                    tokens as c_int, hidden as c_int, sm.lowrank as c_int, sm.streams as c_int,
+                    sm.eps, if prenormed { 1 } else { 0 }, raw_stream,
                 )
             };
-            check_cuda(rc1, "mtp_sm_rmsnorm")?;
-            let db_cols = sm.lowrank + if back_ptr.is_null() { 0 } else { sm.streams };
-            gemm(1, p_sm_normed, sm.db, p_sm_db, tokens, db_cols, wide)?;
-            let rc2 = unsafe {
-                super::qwen4_stream_mix_split_act(
-                    dtype, p_sm_db as *const c_void, p_sm_low as *mut c_void, back_ptr,
-                    tokens as c_int, sm.lowrank as c_int, sm.streams as c_int, raw_stream,
-                )
-            };
-            check_cuda(rc2, "mtp_sm_split")?;
-            gemm(1, p_sm_low, sm.up, p_sm_up, tokens, wide, sm.lowrank)?;
-            let rc3 = unsafe {
-                super::qwen4_stream_mix_sigmoid_mean(
-                    dtype, p_sm_up as *const c_void, p_sm_normed as *const c_void, out_ptr as *mut c_void,
-                    tokens as c_int, hidden as c_int, sm.streams as c_int, raw_stream,
-                )
-            };
-            check_cuda(rc3, "mtp_sm_mean")
+            check_cuda(rc, "mtp_sm_verify_v")
         };
 
-        let run_sm_1tok = |sm: &SmPtrs, h_ptr: u64, out_ptr: *mut c_void, back_ptr: *mut c_void| -> Result<()> {
+        let run_sm_1tok = |sm: &SmPtrs, h_ptr: u64, out_ptr: *mut c_void, back_ptr: *mut c_void, prenormed: bool| -> Result<()> {
             let rc = unsafe {
-                super::qwen4_stream_mix_decode(
-                    dtype, h_ptr as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
-                    p_sm_normed as *mut c_void, p_sm_low as *mut c_void, out_ptr, back_ptr,
-                    hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
-                )
+                if prenormed {
+                    super::qwen4_stream_mix_decode_prenormed(
+                        dtype, sm.db as *const c_void, sm.up as *const c_void,
+                        p_sm_normed as *mut c_void, p_sm_low as *mut c_void, out_ptr, back_ptr,
+                        hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, raw_stream,
+                    )
+                } else {
+                    super::qwen4_stream_mix_decode(
+                        dtype, h_ptr as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
+                        p_sm_normed as *mut c_void, p_sm_low as *mut c_void, out_ptr, back_ptr,
+                        hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
+                    )
+                }
             };
             check_cuda(rc, "mtp_sm_decode_1tok")
         };
@@ -429,10 +420,21 @@ impl CudaMtpPlan {
             check_cuda(rc, "mtp_add_back")
         };
 
+        let run_add_back_hc_norm = |h_in: u64, h_out: u64, next_sm: &SmPtrs, tokens: usize| -> Result<()> {
+            let rc = unsafe {
+                super::qwen4_add_back_hc_norm(
+                    dtype, h_in as *const c_void, p_layer_out as *const c_void, p_sm_back as *const c_void,
+                    next_sm.scale as *const c_void, h_out as *mut c_void, p_sm_normed as *mut c_void,
+                    tokens as c_int, hidden as c_int, hc_count as c_int, next_sm.eps, raw_stream,
+                )
+            };
+            check_cuda(rc, "mtp_add_back_hc_norm")
+        };
+
         let mtp_attn_proj_cols = mtp_attn.proj_cols();
         let mtp_tail_ptr = (act_base + mtp_tail_offset) as *mut c_void;
 
-        // 1-token MTP draft layer body (fused 3-kernel StreamMix + full Attention + MoE + LM head + argmax).
+        // 1-token MTP draft layer body (fused StreamMix + add_back_hc_norm + full Attention + MoE + LM head + argmax).
         let emit_mtp_draft_step = |step_params_addr: u64, save_tail_0: bool, step_idx: usize| -> Result<()> {
             gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
             gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
@@ -441,7 +443,7 @@ impl CudaMtpPlan {
             };
             check_cuda(rc_fuse, "mtp_fuse_add")?;
 
-            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, p_sm_back as *mut c_void)?;
+            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, p_sm_back as *mut c_void, false)?;
             gemm(1, p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
             let rc_a = unsafe {
                 super::qwen4_graph_attn_1tok(
@@ -462,9 +464,9 @@ impl CudaMtpPlan {
                 memcpy_d2d_async(p_mtp_tail_per_step as *mut c_void, mtp_tail_ptr as *const c_void, cs.layout.attn_tail_bytes, raw_stream)?;
             }
             gemm(0, p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
-            run_add_back(p_h_a, p_h_b, 1)?;
+            run_add_back_hc_norm(p_h_a, p_h_b, &mtp_moe_in, 1)?;
 
-            run_sm_1tok(&mtp_moe_in, p_h_b, p_layer_in as *mut c_void, p_sm_back as *mut c_void)?;
+            run_sm_1tok(&mtp_moe_in, p_h_b, p_layer_in as *mut c_void, p_sm_back as *mut c_void, true)?;
             gemm(0, p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
             let rc_moe = unsafe {
                 super::qwen4_moe_decode_fused(
@@ -478,9 +480,9 @@ impl CudaMtpPlan {
                 )
             };
             check_cuda(rc_moe, "mtp_moe_1tok")?;
-            run_add_back(p_h_b, p_h_a, 1)?;
+            run_add_back_hc_norm(p_h_b, p_h_a, &mtp_last_sm, 1)?;
 
-            run_sm_1tok(&mtp_last_sm, p_h_a, p_mtp_last as *mut c_void, std::ptr::null_mut())?;
+            run_sm_1tok(&mtp_last_sm, p_h_a, p_mtp_last as *mut c_void, std::ptr::null_mut(), true)?;
             gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
             let dst_tok_ptr = (p_draft_toks + ((step_idx + 1) * std::mem::size_of::<u32>()) as u64) as *mut u32;
             let rc_am = unsafe {
@@ -503,12 +505,6 @@ impl CudaMtpPlan {
                 gemm(0, p_verify_ngram_rows, n.key_w, p_ng_k, v_tokens, wide, n.ngram_in)?;
                 gemm(0, p_verify_ngram_rows, n.val_w, p_ng_v, v_tokens, hidden, n.ngram_in)?;
             }
-            if !w_rec || !w_attn {
-                gemm(1, p_sm_normed, l.mix_in.db, p_sm_db, v_tokens, l.mix_in.lowrank + hc_count, wide)?;
-                gemm(1, p_sm_low, l.mix_in.up, p_sm_up, v_tokens, wide, l.mix_in.lowrank)?;
-                gemm(1, p_sm_normed, l.moe_in.db, p_sm_db, v_tokens, l.moe_in.lowrank + hc_count, wide)?;
-                gemm(1, p_sm_low, l.moe_in.up, p_sm_up, v_tokens, wide, l.moe_in.lowrank)?;
-            }
             match &l.mixer {
                 MixerPtrs::Rec(r) if !w_rec => {
                     w_rec = true;
@@ -528,8 +524,6 @@ impl CudaMtpPlan {
                 gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
             }
         }
-        gemm(1, p_sm_normed, pinned.last_mix.db, p_sm_db, v_tokens, pinned.last_mix.lowrank, wide)?;
-        gemm(1, p_sm_low, pinned.last_mix.up, p_sm_up, v_tokens, wide, pinned.last_mix.lowrank)?;
         gemm(0, p_commit_last_hidden, pinned.lm_head_p, p_logits, v_tokens, vocab, hidden)?;
         cap_stream.sync("warmup_sync(mtp)")?;
 
@@ -576,7 +570,7 @@ impl CudaMtpPlan {
                 super::qwen4_mtp_fuse_add(dtype, p_e_proj as *const c_void, p_h_proj as *const c_void, p_h_a as *mut c_void, hidden as c_int, wide as c_int, raw_stream)
             };
             check_cuda(rc_fuse, "mtp_catchup_fuse_add")?;
-            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, std::ptr::null_mut())?;
+            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, std::ptr::null_mut(), false)?;
             gemm(1, p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
             let rc_kv = unsafe {
                 super::qwen4_graph_attn_kv_only_1tok(
@@ -608,8 +602,10 @@ impl CudaMtpPlan {
             let gdn_layer_steps_bytes = (v_tokens * cs.layout.rec_heads * step_stride_f32 * 4) as u64;
             let gdn_layer_qkv_bytes = (v_tokens * cs.layout.rec_qkv_dim * dtype_bytes) as u64;
             let attn_layer_sk_bytes = (v_tokens * cs.layout.attn_tail_stride * dtype_bytes) as u64;
+            let mut prenormed = false;
+            let mut wrote_commit_pending_h = false;
 
-            for l in &pinned.layers {
+            for (layer_idx, l) in pinned.layers.iter().enumerate() {
                 if let Some(n) = &l.ngram {
                     gemm(0, p_verify_ngram_rows, n.key_w, p_ng_k, v_tokens, wide, n.ngram_in)?;
                     gemm(0, p_verify_ngram_rows, n.val_w, p_ng_v, v_tokens, hidden, n.ngram_in)?;
@@ -634,9 +630,10 @@ impl CudaMtpPlan {
                         super::qwen4_graph_add_inplace(dtype, cur_h as *mut c_void, p_ng_out as *const c_void, (v_tokens * wide) as c_int, raw_stream)
                     };
                     check_cuda(rc_add, "verify_ngram_add")?;
+                    prenormed = false;
                 }
 
-                run_sm(&l.mix_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens)?;
+                run_sm_v(&l.mix_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens, prenormed)?;
                 match &l.mixer {
                     MixerPtrs::Rec(r) => {
                         let proj_cols = 2 * r.key_heads * r.kd + 2 * r.heads * r.vd + 2 * r.heads;
@@ -684,10 +681,10 @@ impl CudaMtpPlan {
                         gemm(0, p_attn_out, a.out_w, p_layer_out, v_tokens, hidden, a.heads * a.dim)?;
                     }
                 }
-                run_add_back(cur_h, alt_h, v_tokens)?;
+                run_add_back_hc_norm(cur_h, alt_h, &l.moe_in, v_tokens)?;
                 std::mem::swap(&mut cur_h, &mut alt_h);
 
-                run_sm(&l.moe_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens)?;
+                run_sm_v(&l.moe_in, cur_h, p_layer_in, p_sm_back as *mut c_void, v_tokens, true)?;
                 gemm(0, p_layer_in, l.moe.router_sg, p_moe_router, v_tokens, l.moe.num_experts + 1, hidden)?;
                 let rc_moe = unsafe {
                     super::qwen4_verify_moe_v(
@@ -703,19 +700,37 @@ impl CudaMtpPlan {
                     )
                 };
                 check_cuda(rc_moe, "verify_moe_v")?;
-                run_add_back(cur_h, alt_h, v_tokens)?;
-                std::mem::swap(&mut cur_h, &mut alt_h);
+
+                if let Some(next_layer) = pinned.layers.get(layer_idx + 1) {
+                    if next_layer.ngram.is_none() {
+                        run_add_back_hc_norm(cur_h, alt_h, &next_layer.mix_in, v_tokens)?;
+                        std::mem::swap(&mut cur_h, &mut alt_h);
+                        prenormed = true;
+                    } else {
+                        run_add_back(cur_h, alt_h, v_tokens)?;
+                        std::mem::swap(&mut cur_h, &mut alt_h);
+                        prenormed = false;
+                    }
+                } else {
+                    // Last layer: write all V rows directly into `p_commit_pending_h` and pre-norm for `last_mix`.
+                    run_add_back_hc_norm(cur_h, p_commit_pending_h, &pinned.last_mix, v_tokens)?;
+                    cur_h = p_commit_pending_h;
+                    prenormed = true;
+                    wrote_commit_pending_h = true;
+                }
             }
 
-            memcpy_d2d_async(p_commit_pending_h as *mut c_void, cur_h as *const c_void, v_tokens * wide * dtype_bytes, raw_stream)?;
+            if !wrote_commit_pending_h {
+                memcpy_d2d_async(p_commit_pending_h as *mut c_void, cur_h as *const c_void, v_tokens * wide * dtype_bytes, raw_stream)?;
+            }
             memcpy_d2d_async(
                 (act_base + pending_h_offset) as *mut c_void,
-                (cur_h + ((v_tokens - 1) * wide * dtype_bytes) as u64) as *const c_void,
+                (p_commit_pending_h + ((v_tokens - 1) * wide * dtype_bytes) as u64) as *const c_void,
                 wide * dtype_bytes,
                 raw_stream,
             )?;
 
-            run_sm(&pinned.last_mix, cur_h, p_commit_last_hidden, std::ptr::null_mut(), v_tokens)?;
+            run_sm_v(&pinned.last_mix, cur_h, p_commit_last_hidden, std::ptr::null_mut(), v_tokens, prenormed)?;
             memcpy_d2d_async(
                 (act_base + last_hidden_offset) as *mut c_void,
                 (p_commit_last_hidden + ((v_tokens - 1) * hidden * dtype_bytes) as u64) as *const c_void,
