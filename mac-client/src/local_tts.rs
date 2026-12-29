@@ -1,15 +1,15 @@
 //! Local Apple Silicon MLX Kyutai Pocket TTS streaming voice worker + single-utterance turn state machine.
 //!
-//! Runs Kyutai Pocket TTS (`pocket_mlx.py`, default voice `fantine`) locally on the Mac, leaving the
-//! remote H200 GPU 100% dedicated to Qwen4 + Kyutai STT with zero audio contention, zero SSH audio
-//! latency, and instant 5 ms CoreAudio fade-out barge-in.
+//! Runs Kyutai Pocket TTS (`pocket_mlx.py`, ~13-14x real time, ~15 ms TTFA, default voice `fantine`)
+//! locally on the Mac, leaving the remote H200 GPU 100% dedicated to Qwen4 + Kyutai STT with zero
+//! audio contention, zero SSH audio latency, and instant 5 ms CoreAudio fade-out barge-in.
 
 use crate::play::PlaybackQueue;
 use anyhow::{Context, Result, bail};
 use engine::hear::RATE;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,11 +20,14 @@ const BACKEND_NAME: &str = "Kyutai Pocket TTS MLX";
 /// immediately cancel the model's interjection before it finishes speaking.
 const INTERJECT_GRACE: Duration = Duration::from_millis(1800);
 
+/// Duplicate-audio suppression window for back-to-back identical completed turns with no cancel in between.
+const DUP_WINDOW: Duration = Duration::from_secs(6);
+
 struct State {
-    stdin: ChildStdin,
+    stdin: Box<dyn Write + Send>,
     /// Raw text accumulated for the currently streaming assistant turn.
     turn_buf: String,
-    /// Full sanitized text of the current turn (for verbatim-duplicate suppression).
+    /// Full text of the current turn (for verbatim-duplicate suppression).
     full_turn: String,
     /// Last completed assistant spoken turn (prevents looping identical sentences).
     last_spoken: String,
@@ -32,7 +35,7 @@ struct State {
     last_spoken_at: Option<Instant>,
     /// Whether this turn has already started speaking (at least one sentence dispatched).
     started_speaking: bool,
-    /// Whether this turn is suppressed as a verbatim duplicate of `last_spoken`.
+    /// Whether this turn is currently held/suppressed as a prefix/verbatim duplicate of `last_spoken`.
     suppress_dup: bool,
     /// Whether we are currently inside an open assistant spoken turn.
     in_turn: bool,
@@ -42,7 +45,7 @@ struct State {
 
 /// Manages the local Kyutai Pocket TTS MLX subprocess and enforces a clean single-utterance state machine:
 /// - At most one assistant turn speaks at a time (a newer turn replaces any stale unplayed narration).
-/// - Verbatim-duplicate consecutive turns are suppressed.
+/// - Verbatim-duplicate consecutive turns within 6 s are suppressed (unless cancelled by barge-in).
 /// - Any user interruption (`cancel`) immediately stops CoreAudio playback (5 ms fade) and cancels MLX.
 pub struct LocalVoice {
     epoch: Arc<AtomicU64>,
@@ -78,7 +81,7 @@ impl LocalVoice {
         let stdout = child.stdout.take().context("missing worker stdout")?;
         let stderr = child.stderr.take().context("missing worker stderr")?;
 
-        // Wait for `READY` line on stderr (typically ~1.5 s including MLX graph warmup).
+        // Wait for `READY` line on stderr (includes speaker KV caching + 2 warmup generations).
         let mut err_reader = BufReader::new(stderr);
         let mut line = String::new();
         loop {
@@ -130,7 +133,16 @@ impl LocalVoice {
             }
         });
 
-        Ok(Self {
+        Ok(Self::from_sink(Box::new(stdin), epoch, playback, Some(child)))
+    }
+
+    fn from_sink(
+        stdin: Box<dyn Write + Send>,
+        epoch: Arc<AtomicU64>,
+        playback: Arc<PlaybackQueue>,
+        child: Option<Child>,
+    ) -> Self {
+        Self {
             epoch,
             state: Mutex::new(State {
                 stdin,
@@ -144,8 +156,8 @@ impl LocalVoice {
                 interject_until: None,
             }),
             playback,
-            child: Mutex::new(Some(child)),
-        })
+            child: Mutex::new(child),
+        }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -165,14 +177,16 @@ impl LocalVoice {
         st.turn_buf.push_str(text);
         st.full_turn.push_str(text);
 
-        // Suppress verbatim-duplicate consecutive turns only when back-to-back (< 6 s) with no user cancel in between.
-        let recent_dup = st.last_spoken_at.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
+        // Hold back dispatch while the incoming turn matches the prefix of a back-to-back (< 6 s)
+        // completed turn so verbatim duplicates never leak an opening sentence; if the turn diverges,
+        // un-suppress and dispatch immediately.
+        let recent_dup = st.last_spoken_at.is_some_and(|t| t.elapsed() < DUP_WINDOW);
         if !st.started_speaking && !st.last_spoken.is_empty() {
             let cur = st.full_turn.trim();
-            if recent_dup && cur.len() >= 16 && st.last_spoken.starts_with(cur) {
+            if recent_dup && !cur.is_empty() && st.last_spoken.starts_with(cur) {
                 st.suppress_dup = true;
                 return;
-            } else if st.suppress_dup && (!recent_dup || !st.last_spoken.starts_with(cur)) {
+            } else if st.suppress_dup {
                 st.suppress_dup = false;
             }
         }
@@ -180,7 +194,11 @@ impl LocalVoice {
             return;
         }
 
-        while let Some(sentence) = take_ready_sentence(&mut st.turn_buf, false) {
+        loop {
+            let first_chunk = !st.started_speaking;
+            let Some(sentence) = take_ready_sentence(&mut st.turn_buf, first_chunk, false) else {
+                break;
+            };
             self.dispatch_sentence(&mut st, &sentence);
         }
     }
@@ -191,11 +209,13 @@ impl LocalVoice {
         if !st.in_turn {
             return;
         }
-        if !st.suppress_dup {
-            if let Some(rest) = take_ready_sentence(&mut st.turn_buf, true) {
+        let full = st.full_turn.trim().to_string();
+        let is_exact_dup = st.suppress_dup && !full.is_empty() && full == st.last_spoken;
+        if !is_exact_dup {
+            let first_chunk = !st.started_speaking;
+            if let Some(rest) = take_ready_sentence(&mut st.turn_buf, first_chunk, true) {
                 self.dispatch_sentence(&mut st, &rest);
             }
-            let full = st.full_turn.trim().to_string();
             if !full.is_empty() && st.started_speaking {
                 st.last_spoken = full;
                 st.last_spoken_at = Some(Instant::now());
@@ -203,10 +223,6 @@ impl LocalVoice {
         }
         st.turn_buf.clear();
         st.full_turn.clear();
-        // If playback was cancelled by user speech/barge-in, the user may not have heard the prior turn — never
-        // suppress a future reply as a verbatim duplicate of a cancelled utterance.
-        st.last_spoken.clear();
-        st.last_spoken_at = None;
         st.in_turn = false;
         st.started_speaking = false;
         st.suppress_dup = false;
@@ -245,7 +261,7 @@ impl LocalVoice {
         st.in_turn = false;
         st.started_speaking = false;
         st.suppress_dup = false;
-        let _ = send_json(&mut st.stdin, &format!(r#"{{"cmd":"cancel","epoch":{new_ep}}}"#));
+        let _ = send_json(&mut *st.stdin, &format!(r#"{{"cmd":"cancel","epoch":{new_ep}}}"#));
     }
 
     fn dispatch_sentence(&self, st: &mut State, sentence: &str) {
@@ -268,7 +284,7 @@ impl LocalVoice {
             self.epoch.load(Ordering::Acquire)
         };
         let escaped = json_quote(trimmed);
-        let _ = send_json(&mut st.stdin, &format!(r#"{{"cmd":"say","epoch":{ep},"text":{escaped}}}"#));
+        let _ = send_json(&mut *st.stdin, &format!(r#"{{"cmd":"say","epoch":{ep},"text":{escaped}}}"#));
     }
 }
 
@@ -281,7 +297,7 @@ impl Drop for LocalVoice {
     }
 }
 
-fn send_json(stdin: &mut ChildStdin, line: &str) -> Result<()> {
+fn send_json(stdin: &mut dyn Write, line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes())?;
     stdin.write_all(b"\n")?;
     stdin.flush()?;
@@ -332,11 +348,14 @@ fn json_quote(s: &str) -> String {
     out
 }
 
-/// Splits on sentence punctuation (`.!?`) once at least 10 words precede the punctuation (so short
-/// two-sentence replies like `"Yep, I hear you. What's up?"` stay in one utterance for steady pitch and
-/// natural prosody instead of splitting off tiny 2-word fragments), or on newlines, or flushes everything
-/// when `force_all` is true.
-fn take_ready_sentence(buf: &mut String, force_all: bool) -> Option<String> {
+/// Splits buffered `Out::Say` text into speech chunks for Pocket TTS:
+/// - **Before first dispatch (`first_chunk = true`):** low-latency start — dispatches on `.!?` with
+///   `>= 4` words (still coalescing tiny 1-3 word openers like `"Yep!"` or `"Got it."`), on `\n`,
+///   or on a clause break (`,` / `;` / `:` / `—`) once `>= 8` words are buffered.
+/// - **After first dispatch (`first_chunk = false`):** batches follow-up sentences on `.!?` with
+///   `>= 10` words (or `\n`) so prosody stays smooth while audio is already playing.
+/// - When `force_all` is true (`Out::End`), flushes everything remaining.
+fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> Option<String> {
     if buf.trim().is_empty() {
         if force_all {
             buf.clear();
@@ -346,11 +365,25 @@ fn take_ready_sentence(buf: &mut String, force_all: bool) -> Option<String> {
     if force_all {
         return Some(std::mem::take(buf));
     }
+    let min_sent_words = if first_chunk { 4 } else { 10 };
     let split_at = buf.char_indices().find_map(|(idx, ch)| {
         let end = idx + ch.len_utf8();
-        let is_nl = ch == '\n';
-        let is_sent = matches!(ch, '.' | '!' | '?') && buf[..end].split_whitespace().count() >= 10;
-        (is_nl || is_sent).then_some(end)
+        if ch == '\n' {
+            return Some(end);
+        }
+        let next = buf[end..].chars().next();
+        let at_boundary = next.is_none_or(|c| !c.is_alphanumeric());
+        if matches!(ch, '.' | '!' | '?') {
+            // Avoid splitting mid-decimal (`2.5`) or mid-ellipsis (`...`).
+            if !at_boundary || (ch == '.' && next == Some('.')) {
+                return None;
+            }
+            return (buf[..end].split_whitespace().count() >= min_sent_words).then_some(end);
+        }
+        if first_chunk && matches!(ch, ',' | ';' | ':' | '—') && at_boundary {
+            return (buf[..end].split_whitespace().count() >= 8).then_some(end);
+        }
+        None
     })?;
     Some(buf.drain(..split_at).collect())
 }
@@ -359,17 +392,139 @@ fn take_ready_sentence(buf: &mut String, force_all: bool) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_test_voice() -> (LocalVoice, SharedBuf) {
+        let sink = SharedBuf::default();
+        let lv = LocalVoice::from_sink(
+            Box::new(sink.clone()),
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(PlaybackQueue::new()),
+            None,
+        );
+        (lv, sink)
+    }
+
+    fn cmds(sink: &SharedBuf) -> Vec<serde_json::Value> {
+        let raw = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
     #[test]
-    fn sentence_splitter_coalesces_short_interjections() {
-        let mut b = "Yep, I hear you. What's up?".to_string();
-        assert_eq!(take_ready_sentence(&mut b, false), None);
-        assert_eq!(take_ready_sentence(&mut b, true), Some("Yep, I hear you. What's up?".to_string()));
+    fn first_sentence_dispatches_fast_while_coalescing_tiny_openers() {
+        // Tiny 2-word opener stays buffered until >=4 words reach sentence punctuation.
+        let mut b = "Sure! ".to_string();
+        assert_eq!(take_ready_sentence(&mut b, true, false), None);
+
+        b.push_str("Opening Settings now.");
+        assert_eq!(
+            take_ready_sentence(&mut b, true, false),
+            Some("Sure! Opening Settings now.".to_string())
+        );
+
+        // Long run-on opening clause splits on comma/semicolon/colon/em-dash once >=8 words buffered.
+        let mut clause = "I am checking the Safari window on screen right now, and then I will click settings.".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut clause, true, false),
+            Some("I am checking the Safari window on screen right now,".to_string())
+        );
+
+        // Newline always dispatches immediately.
+        let mut nl = "Opening now\nnext line".to_string();
+        assert_eq!(take_ready_sentence(&mut nl, true, false), Some("Opening now\n".to_string()));
+
+        // Decimals / numbers with commas do not trigger mid-token splits.
+        let mut num = "Version 2.5 is ready.".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut num, true, false),
+            Some("Version 2.5 is ready.".to_string())
+        );
+    }
+
+    #[test]
+    fn followup_sentences_keep_10_word_coalescing() {
+        let mut short = "Yep, I hear you. What's up?".to_string();
+        assert_eq!(take_ready_sentence(&mut short, false, false), None);
+        assert_eq!(
+            take_ready_sentence(&mut short, false, true),
+            Some("Yep, I hear you. What's up?".to_string())
+        );
 
         let mut long = "Cool Math Games is loaded in Safari and ready for you right now. What would you like to play?".to_string();
         assert_eq!(
-            take_ready_sentence(&mut long, false),
+            take_ready_sentence(&mut long, false, false),
             Some("Cool Math Games is loaded in Safari and ready for you right now.".to_string())
         );
-        assert_eq!(take_ready_sentence(&mut long, true), Some(" What would you like to play?".to_string()));
+        assert_eq!(
+            take_ready_sentence(&mut long, false, true),
+            Some(" What would you like to play?".to_string())
+        );
+    }
+
+    #[test]
+    fn on_end_preserves_last_spoken_and_suppresses_back_to_back_duplicates() {
+        let (lv, sink) = make_test_voice();
+
+        // Turn 1: speaks and completes cleanly.
+        lv.on_say("Sure! Opening Settings now.");
+        lv.on_end();
+        let sent1 = cmds(&sink);
+        assert_eq!(sent1.len(), 1);
+        assert_eq!(sent1[0]["cmd"], "say");
+        assert_eq!(sent1[0]["text"], "Sure! Opening Settings now.");
+
+        // Turn 2 (immediate verbatim duplicate): must be suppressed completely.
+        lv.on_say("Sure! ");
+        lv.on_say("Opening Settings now.");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 1, "back-to-back verbatim duplicate should be suppressed");
+
+        // Turn 3 (shares prefix then diverges): must NOT be suppressed.
+        lv.on_say("Sure! ");
+        lv.on_say("Closing Safari instead.");
+        lv.on_end();
+        let sent3 = cmds(&sink);
+        assert_eq!(sent3.len(), 2);
+        assert_eq!(sent3[1]["text"], "Sure! Closing Safari instead.");
+
+        // Turn 4 (shorter non-duplicate prefix of Turn 3): must still speak on on_end().
+        lv.on_say("Sure!");
+        lv.on_end();
+        let sent4 = cmds(&sink);
+        assert_eq!(sent4.len(), 3);
+        assert_eq!(sent4[2]["text"], "Sure!");
+    }
+
+    #[test]
+    fn cancel_clears_last_spoken_so_barge_in_allows_repeat() {
+        let (lv, sink) = make_test_voice();
+
+        lv.on_say("I can help you with that right now.");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 1);
+
+        // User barges in -> cancel clears last_spoken.
+        lv.cancel("vad");
+        assert_eq!(cmds(&sink).len(), 2);
+        assert_eq!(cmds(&sink)[1]["cmd"], "cancel");
+
+        // Repeating the exact same sentence after barge-in MUST speak (not be suppressed).
+        lv.on_say("I can help you with that right now.");
+        lv.on_end();
+        let all = cmds(&sink);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2]["cmd"], "say");
+        assert_eq!(all[2]["text"], "I can help you with that right now.");
     }
 }

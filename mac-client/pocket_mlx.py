@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
 """Persistent Apple Silicon MLX Kyutai Pocket TTS streaming worker for `mac-client`.
 
-Streams 24 kHz mono f32 PCM at ~11-12x real time (RTF ~0.08, ~130-200 ms TTFA) on M-series Macs
-directly into mac-client's CoreAudio PlaybackQueue with zero H200 GPU contention and instant barge-in.
+Streams 24 kHz mono f32 PCM at ~13-14x real time (~15 ms TTFA, 0 ms CoreAudio underrun) on M-series
+Macs directly into mac-client's CoreAudio PlaybackQueue with zero H200 GPU contention and instant
+5 ms local barge-in.
 
-Protocol (identical to `caramel_mlx.py`):
-  - Prints `READY` on stderr once weights are loaded and 1 warmup synthesis completes.
+Fast-path design:
+  - Speaker conditioning KV state is computed and evaluated once at startup (`get_state_for_audio_prompt`)
+    and restored in O(1) before/after every utterance (saving ~63 ms per sentence).
+  - Frames stream directly from `model.generate_audio_stream` with no 240 ms chunk holdback so
+    Frame 0 (80 ms = 1,920 samples) flushes immediately (~15 ms).
+  - `_BLOCK_FRAMES` defaults to 12 (configurable via `POCKET_BLOCK_FRAMES` or 4th CLI arg) so
+    Block 1 finishes (~48 ms) well inside Frame 0's 80 ms playback window (0 ms underrun).
+  - Two full warmup generations (short + ~15-word sentence, no early break) pre-compile both
+    `count=1` and `count=_BLOCK_FRAMES` graphs and 256/512 KV buckets before printing `READY`.
+
+Protocol:
+  - Prints `READY` on stderr once weights, speaker state, and warmup generations complete.
   - Reads JSON lines on stdin:
       {"cmd": "say", "epoch": 5, "text": "Yes, I can hear you."}
       {"cmd": "cancel", "epoch": 6}
@@ -24,18 +35,24 @@ import threading
 from pathlib import Path
 from typing import Optional, Tuple
 
+import mlx.core as mx
 import numpy as np
 
 # Keep Hugging Face / tqdm progress bars off stdout/stderr so protocol stays clean.
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+import mlx_audio.tts.models.pocket_tts.pocket_tts as pocket_tts_mod
 from mlx_audio.tts.utils import load_model
 
 DEFAULT_REPO = "mlx-community/pocket-tts"
 DEFAULT_VOICE = "fantine"
-STREAM_INTERVAL_S = 0.24
+DEFAULT_BLOCK_FRAMES = 12
 VALID_VOICES = ("alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma")
+WARMUP_SHORT = "... Ready."
+WARMUP_MEDIUM = (
+    "... Sure thing, I am opening Settings right now so we can check your display preferences together."
+)
 
 
 def sanitize_text(text: str) -> str:
@@ -72,7 +89,7 @@ def resolve_voice(speaker: str) -> Tuple[Optional[str], Optional[str]]:
     low = s.lower()
     if low in VALID_VOICES:
         return low, None
-    # Map legacy Caramel/Qwen speaker names gracefully onto natural Pocket TTS voices.
+    # Map legacy speaker names gracefully onto natural Pocket TTS voices.
     if low in ("male", "caramel-2-male", "aiden", "ryan"):
         return "alba", None
     if low in ("female", "caramel-2-female", "serena", "vivian"):
@@ -80,29 +97,73 @@ def resolve_voice(speaker: str) -> Tuple[Optional[str], Optional[str]]:
     return DEFAULT_VOICE, None
 
 
+def resolve_block_frames(argv: list[str]) -> int:
+    raw = argv[4] if len(argv) >= 5 else os.environ.get("POCKET_BLOCK_FRAMES")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_BLOCK_FRAMES
+    val = int(raw)
+    return max(1, min(val, 64))
+
+
+def build_cached_voice_state(model, voice_name: Optional[str], ref_audio: Optional[str], temp: float):
+    """Builds and materializes the speaker conditioning KV state once at startup."""
+    voice_prompt = model._resolve_audio_prompt(voice_name, ref_audio, False)
+    voice_state = model.get_state_for_audio_prompt(voice_prompt)
+    eval_tensors = [
+        t
+        for c in voice_state.get("flow_cache", [])
+        for t in (c.keys, c.values)
+        if t is not None
+    ]
+    if voice_state.get("voice_embedding") is not None:
+        eval_tensors.append(voice_state["voice_embedding"])
+    if eval_tensors:
+        mx.eval(eval_tensors)
+    voice_state["_sampling"] = model._sampling_params(temperature=temp)
+    prompt_num_frames = model._get_flow_cache_num_frames(voice_state)
+    prefix_kv = [(c.keys, c.values) for c in voice_state.get("flow_cache", [])]
+    return voice_state, prompt_num_frames, prefix_kv
+
+
+def reset_voice_state(voice_state, prompt_num_frames: int, prefix_kv) -> None:
+    """Restores cached speaker KV prefix tensors in O(1) so utterances never leak state."""
+    for cache, (keys, values) in zip(voice_state.get("flow_cache", []), prefix_kv):
+        cache.keys = keys
+        cache.values = values
+        cache.offset = prompt_num_frames
+
+
 def main():
     if len(sys.argv) < 2:
-        print("usage: pocket_mlx.py MODEL_OR_DIR [SPEAKER] [TEMP]", file=sys.stderr)
+        print("usage: pocket_mlx.py MODEL_OR_DIR [SPEAKER] [TEMP] [BLOCK_FRAMES]", file=sys.stderr)
         sys.exit(1)
 
     model_id = resolve_model_arg(sys.argv[1])
     speaker = sys.argv[2] if len(sys.argv) >= 3 else DEFAULT_VOICE
     temp = float(sys.argv[3]) if len(sys.argv) >= 4 else 0.7
+    block_frames = resolve_block_frames(sys.argv)
     voice_name, ref_audio = resolve_voice(speaker)
 
-    # Suppress library stdout chatter during load (stdout is reserved strictly for binary PCM frames).
+    # Set block size before load/compilation so Frame 1 completes within Frame 0's 80 ms window.
+    pocket_tts_mod._BLOCK_FRAMES = block_frames
+
+    # Suppress library stdout chatter during load/warmup (stdout is strictly binary PCM frames).
     saved_stdout = sys.stdout
     sys.stdout = sys.stderr
     try:
         model = load_model(model_id)
-        gen_kwargs = {"stream": True, "streaming_interval": STREAM_INTERVAL_S, "temperature": temp}
-        if ref_audio is not None:
-            gen_kwargs["ref_audio"] = ref_audio
-        else:
-            gen_kwargs["voice"] = voice_name
-        # Warm up MLX graph + voice embedding once before signalling READY.
-        for _ in model.generate(text="Ready.", **gen_kwargs):
-            break
+        voice_state, prompt_num_frames, prefix_kv = build_cached_voice_state(
+            model, voice_name, ref_audio, temp
+        )
+        # Run two complete warmup generations (no early break) to pre-compile count=1,
+        # count=block_frames, and 256/512 KV capacity buckets before serving real turns.
+        for warmup_text in (WARMUP_SHORT, WARMUP_MEDIUM):
+            reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
+            for frame in model.generate_audio_stream(
+                model_state=voice_state, text_to_generate=warmup_text
+            ):
+                _ = np.asarray(frame, dtype=np.float32)
+        reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
     finally:
         sys.stdout = saved_stdout
 
@@ -154,29 +215,45 @@ def main():
         # Leading ellipsis prevents Pocket TTS from swallowing short opening words (e.g. "Sure,", "Yep,").
         prompt = cleaned if cleaned.startswith(".") else f"... {cleaned}"
 
-        cancelled = lambda: ep < latest_epoch[0]
+        def cancelled() -> bool:
+            return ep < latest_epoch[0]
+
         last_sample = 0.0
         emitted_any = False
 
         # Keep stdout strictly binary during generation.
         sys.stdout = sys.stderr
+        gen = None
         try:
-            for res in model.generate(text=prompt, **gen_kwargs):
-                if cancelled():
-                    break
-                pcm = np.asarray(res.audio, dtype=np.float32).reshape(-1)
-                if pcm.size == 0:
-                    continue
-                pcm = np.clip(pcm, -1.0, 1.0)
-                last_sample = float(pcm[-1])
-                emitted_any = True
-                raw = pcm.astype("<f4", copy=False).tobytes()
-                out.write(struct.pack("<QI", ep, len(pcm)))
-                out.write(raw)
-                out.flush()
+            reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
+            if not cancelled():
+                gen = model.generate_audio_stream(
+                    model_state=voice_state, text_to_generate=prompt
+                )
+                for frame in gen:
+                    if cancelled():
+                        break
+                    pcm = np.asarray(frame, dtype=np.float32).reshape(-1)
+                    if pcm.size == 0:
+                        continue
+                    pcm = np.clip(pcm, -1.0, 1.0)
+                    last_sample = float(pcm[-1])
+                    emitted_any = True
+                    raw = pcm.astype("<f4", copy=False).tobytes()
+                    out.write(struct.pack("<QI", ep, len(pcm)))
+                    out.write(raw)
+                    out.flush()
+                    if cancelled():
+                        break
         except Exception as exc:
             print(f"[pocket-tts error] {exc}", file=sys.stderr, flush=True)
         finally:
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
             sys.stdout = saved_stdout
 
         if emitted_any and not cancelled():
