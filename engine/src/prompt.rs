@@ -27,8 +27,8 @@ Words after \"Heard:\" were spoken nearby and may not be meant for you.
 What you write is shown at once. You can speak, use tools (including computer control when asked), or do neither: when nothing is needed from you, end your turn without writing anything. To talk to the user, reply in plain text—never use the type tool to answer a question (only use type to enter text into a focused field on screen).
 All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom-right; never divide by or convert from pixel dimensions. Pointer tools require an integer `region` parameter (0 = full screen, N = Changed region N). Whenever you click something shown inside `Changed region N`, pass `region` = N and give [x, y] in 0..1000 directly within that cropped image (top-left [0, 0] to bottom-right [1000, 1000] spanning the full width and height of that crop no matter how small or narrow the crop is—never count rows or offsets in raw pixels). Whenever you click something unchanged on the full screen—or whenever you give full-screen [x, y] coordinates—always pass `region` = 0 (never pass full-screen coordinates with a non-zero `region`).";
 
-/// Appended to the system instructions only when live voice output (`--voice`) is active so replies sound
-/// like natural phone conversation rather than terminal narration.
+/// Appended to the system instructions only when live voice output (`--voice-mode` / client `VoiceMode`)
+/// is active so replies sound like natural phone conversation rather than terminal narration.
 pub const VOICE_INSTRUCTIONS: &str = "\
 \nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
 When nothing is needed from you or you should stay silent while listening, end your turn with no text or reply with `[silent]` only.

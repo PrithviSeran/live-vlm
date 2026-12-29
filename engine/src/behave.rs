@@ -652,6 +652,7 @@ impl Expect {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ParsedCall {
     Ok(Action),
     Malformed,

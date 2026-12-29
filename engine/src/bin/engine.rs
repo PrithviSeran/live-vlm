@@ -30,7 +30,6 @@ use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Vision};
 use engine::weights::{Weights, place};
 use engine::hear::Ears;
-use engine::speak::{VoiceCmd, VoiceConfig, VoiceHandle, spawn_voice};
 use engine::wire::{Arrived, Receiver, send};
 use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
@@ -44,9 +43,8 @@ fn main() -> Result<()> {
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut answers, mut once, mut live, mut quiet_idle, mut regions) = (None, None, false, false, false, false);
-    let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
-        (None, None, None, false, false, false, false);
-    let mut voice_cfg = VoiceConfig::default();
+    let (mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
+        (false, false, false, false);
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
         (None, None, None, None, None, None, None);
     while let Some(a) = args.next() {
@@ -82,10 +80,6 @@ fn main() -> Result<()> {
             zoom_mode = true;
             continue;
         }
-        if a == "--tts-greedy" {
-            voice_cfg.greedy = true;
-            continue;
-        }
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
             "--speed" => speed = value()?.parse()?,
@@ -96,14 +90,6 @@ fn main() -> Result<()> {
             "--model" => model = Some(PathBuf::from(value()?)),
             "--adapter" => adapter = Some(PathBuf::from(value()?)),
             "--ears" => ears = Some(PathBuf::from(value()?)),
-            "--voice" => voice_dir = Some(PathBuf::from(value()?)),
-            "--voice-device" => voice_device = Some(value()?),
-            "--voice-dtype" => voice_dtype = Some(value()?),
-            "--speaker" => voice_cfg.speaker = value()?,
-            "--tts-lang" => voice_cfg.language = value()?,
-            "--tts-instruct" => voice_cfg.instruct = Some(value()?),
-            "--tts-min-words" => voice_cfg.min_words = value()?.parse()?,
-            "--tts-steps" => voice_cfg.steps = Some(value()?.parse()?),
             "--answers" => answers = Some(PathBuf::from(value()?)),
             "--device" => device = value()?,
             "--dtype" => dtype = value()?,
@@ -157,16 +143,9 @@ fn main() -> Result<()> {
     }
 
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    // Candle-backed audio models (`moshi` STT and optional server-side TTS) use Metal when LLM is on MLX.
+    // Candle-backed Kyutai STT uses Metal when LLM is on MLX.
     let audio_device = if device == "mlx" { "metal" } else { device.as_str() };
     let ears = ears.map(|folder| listen(&folder, audio_device)).transpose()?;
-    let voice = voice_dir
-        .map(|folder| {
-            let vdev = voice_device.as_deref().unwrap_or(audio_device);
-            let vdt = voice_dtype.as_deref().unwrap_or(&dtype);
-            spawn_voice(&folder, vdev, vdt, voice_cfg.clone())
-        })
-        .transpose()?;
     let Some(dir) = model else {
         // With `--answers`, each client in turn is taken to play the next case in that folder, and the stand-in gets
         // it right. That tries everything round the model, end to end, with nothing left to chance.
@@ -185,7 +164,7 @@ fn main() -> Result<()> {
             let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
             let wait = Box::new(|s: f64| std::thread::sleep(Duration::from_secs_f64(s)));
             let mind = Scripted::new(tok.clone(), known, speeds, wait)?;
-            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
+            if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, Some(speeds), ears.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
                 println!("\nthat session ended with an error: {e:#}");
             }
             if once {
@@ -213,7 +192,7 @@ fn main() -> Result<()> {
                 )?;
                 let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
                 let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
+                if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
                     println!("\nthat session ended with an error: {e:#}");
                 }
                 if once {
@@ -242,7 +221,7 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
+        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
             println!("\nthat session ended with an error: {e:#}");
         }
         if once {
@@ -404,9 +383,7 @@ enum Sound {
         back: Arc<Mutex<TcpStream>>,
         start: Instant,
         epoch: Arc<AtomicU64>,
-        speaking_until_ms: Arc<AtomicU64>,
         interject_until_ms: Arc<AtomicU64>,
-        voice: Option<VoiceHandle>,
         local_voice: Arc<AtomicBool>,
     },
     Heard(Vec<f32>),
@@ -437,17 +414,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
         let (mut zero_samples, mut warned_muted) = (0usize, false);
         for sound in sounds {
             match sound {
-                Sound::Client { events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice } => {
+                Sound::Client { events, back, start, epoch, interject_until_ms, local_voice } => {
                     if let Err(e) = ears.fresh() {
                         println!("the ears could not start afresh: {e:#}");
                     }
                     if heard > 0 {
                         println!("the ears: {:.0} s of sound, {:.0} ms of work for each 80 ms", heard as f64 / engine::hear::RATE as f64, 80.0 * worked * engine::hear::RATE as f64 / heard as f64);
                     }
-                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice)), 0, 0.0, 0, false);
+                    (client, heard, worked, zero_samples, warned_muted) = (Some((events, back, start, epoch, interject_until_ms, local_voice)), 0, 0.0, 0, false);
                 }
                 Sound::Heard(samples) => {
-                    let Some((events, back, start, epoch, speaking_until_ms, interject_until_ms, voice, local_voice)) = &client else { continue };
+                    let Some((events, back, start, epoch, interject_until_ms, local_voice)) = &client else { continue };
                     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                     if peak == 0.0 {
                         zero_samples += samples.len();
@@ -476,29 +453,21 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                     // syllables don't immediately clip the model's interjection).
                     let now_ms = start.elapsed().as_millis() as u64;
                     let in_interject_grace = now_ms < interject_until_ms.load(Ordering::Acquire);
-                    if let Some(rms) = speech_onset_rms {
-                        let local = local_voice.load(Ordering::Acquire);
-                        if !in_interject_grace && (local || (voice.is_some() && now_ms < speaking_until_ms.load(Ordering::Acquire))) {
-                            println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
-                            speaking_until_ms.store(0, Ordering::Release);
-                            let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                            if let Some(v) = voice {
-                                let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
-                            }
-                            let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
-                        }
+                    if let Some(rms) = speech_onset_rms
+                        && !in_interject_grace
+                        && local_voice.load(Ordering::Acquire)
+                    {
+                        println!("\n[{:7.2}] [barge-in: vad rms={rms:.3}]", start.elapsed().as_secs_f64());
+                        let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                     }
                     for event in made_out {
                         match &event {
                             Event::Word(word) => {
                                 println!("\n[{:7.2}] heard: {word}", start.elapsed().as_secs_f64());
                                 // Immediately cancel any in-flight TTS playback unless inside interjection grace.
-                                if !in_interject_grace && (voice.is_some() || local_voice.load(Ordering::Acquire)) {
-                                    speaking_until_ms.store(0, Ordering::Release);
+                                if !in_interject_grace && local_voice.load(Ordering::Acquire) {
                                     let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                                    if let Some(v) = voice {
-                                        let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
-                                    }
                                     let _ = send(&mut *back.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                                 }
                                 let _ = send(&mut *back.lock().unwrap(), &Out::Word(word.clone()), &[]);
@@ -698,7 +667,6 @@ fn serve<M: Mind>(
     listener: &TcpListener,
     speeds: Option<Speeds>,
     ears: Option<&mpsc::Sender<Sound>>,
-    voice: Option<&VoiceHandle>,
     voice_mode: bool,
     canvas_mode: bool,
     macos_prompt: bool,
@@ -736,7 +704,7 @@ fn serve<M: Mind>(
         }
     }
     let _ = from_client.get_ref().set_read_timeout(None);
-    let effective_voice = voice.is_some() || voice_mode || client_voice;
+    let effective_voice = voice_mode || client_voice;
     let effective_canvas = canvas_mode || client_canvas;
     if client_voice || client_canvas || client_native_zoom {
         println!(
@@ -744,30 +712,19 @@ fn serve<M: Mind>(
             effective_voice, effective_canvas, client_native_zoom
         );
     }
-    // The ears and voice write to the client as well, so each message goes out whole.
+    // The ears write to the client as well, so each message goes out whole.
     let to_client = Arc::new(Mutex::new(client));
     let active_epoch = Arc::new(AtomicU64::new(1));
-    let speaking_until_ms = Arc::new(AtomicU64::new(0));
     let interject_until_ms = Arc::new(AtomicU64::new(0));
     let local_voice = Arc::new(AtomicBool::new(voice_mode || client_voice));
     let (tx, rx) = mpsc::channel::<Incoming>();
-    if let Some(voice) = voice {
-        voice.tx.send(VoiceCmd::Client {
-            back: to_client.clone(),
-            epoch: active_epoch.clone(),
-            speaking_until_ms: speaking_until_ms.clone(),
-            start,
-        })?;
-    }
     if let Some(ears) = ears {
         ears.send(Sound::Client {
             events: tx.clone(),
             back: to_client.clone(),
             start,
             epoch: active_epoch.clone(),
-            speaking_until_ms: speaking_until_ms.clone(),
             interject_until_ms: interject_until_ms.clone(),
-            voice: voice.cloned(),
             local_voice: local_voice.clone(),
         })?;
     }
@@ -820,11 +777,11 @@ fn serve<M: Mind>(
                 }
             }
         };
-        if let Some(first) = first_arrived {
-            if !dispatch(first, &mut ahead, &mut told) {
-                left.store(true, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
+        if let Some(first) = first_arrived
+            && !dispatch(first, &mut ahead, &mut told)
+        {
+            left.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
         }
         while let Ok(arrived) = receiver.arrived(&mut from_client) {
             if !dispatch(arrived, &mut ahead, &mut told) {
@@ -881,15 +838,11 @@ fn serve<M: Mind>(
             let t = now();
             match item {
                 Incoming::Event(e) | Incoming::EventWithApp(e, None) => {
-                    if matches!(e, Event::Typed(_) | Event::Heard(_)) {
-                        if voice.is_some() || local_voice.load(Ordering::Acquire) {
-                            speaking_until_ms.store(0, Ordering::Release);
-                            let new_epoch = active_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                            if let Some(v) = voice {
-                                let _ = v.tx.send(VoiceCmd::Cancel { new_epoch });
-                            }
-                            let _ = send(&mut *to_client.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
-                        }
+                    if matches!(e, Event::Typed(_) | Event::Heard(_))
+                        && local_voice.load(Ordering::Acquire)
+                    {
+                        let new_epoch = active_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = send(&mut *to_client.lock().unwrap(), &Out::StopSound { epoch: new_epoch }, &[]);
                     }
                     received += matches!(e, Event::Frame(_)) as usize;
                     if let Some(tr) = &mut tracer {
@@ -951,19 +904,6 @@ fn serve<M: Mind>(
             }
             if let Some(tr) = &mut tracer {
                 tr.on_out(o, after, &stream.openings, stream.compactions, stream.mind.context_tokens());
-            }
-            if let Some(v) = voice {
-                match o {
-                    Out::Say(text) => {
-                        let epoch = active_epoch.load(Ordering::Acquire);
-                        let _ = v.tx.send(VoiceCmd::Text { epoch, text: text.clone() });
-                    }
-                    Out::End => {
-                        let epoch = active_epoch.load(Ordering::Acquire);
-                        let _ = v.tx.send(VoiceCmd::Flush { epoch });
-                    }
-                    _ => {}
-                }
             }
             if send(&mut *to_client.lock().unwrap(), o, &[]).is_err() {
                 broken = true;

@@ -882,6 +882,7 @@ fn regions_bench(
             }
         }
     }
+    #[allow(clippy::type_complexity)]
     let mut arms: Vec<(&'static str, Shown, PromptMode, usize, String, ThinkMode, &'static str, PromptOptions)> = vec![];
     for (pv_tag, pv_opts) in &prompt_variants {
         for (label, shown, pmode, max_width, think_tag, think_mode) in &base_arms {

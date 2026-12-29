@@ -1789,8 +1789,7 @@ fn silent_sentinel_rewinds_turn_and_suppresses_speech() {
             "</think><|im_end|>".into()
         }
     });
-    let mut set = Settings::default();
-    set.silent_sentinel = true;
+    let set = Settings { silent_sentinel: true, ..Settings::default() };
     let events = vec![
         frame(0.0, &[]),
         typed(0.2, "stay quiet here"),
@@ -1947,8 +1946,7 @@ fn silent_sentinel_after_long_thought_survives_evicted_snapshot() {
         }
     });
     let mind = SmallSnapRing { inner, snaps: std::collections::VecDeque::new(), keep: 4 };
-    let mut set = Settings::default();
-    set.silent_sentinel = true;
+    let set = Settings { silent_sentinel: true, ..Settings::default() };
     let mut stream = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
     stream.deliver(frame(0.0, &[]).1, 0.0).unwrap();
     stream.deliver(typed(0.2, "okay cool").1, 0.2).unwrap();
@@ -1960,7 +1958,7 @@ fn silent_sentinel_after_long_thought_survives_evicted_snapshot() {
             break;
         }
     }
-    assert!(outs.iter().any(|o| *o == Out::Quiet), "expected Out::Quiet after long-thought [silent]");
+    assert!(outs.contains(&Out::Quiet), "expected Out::Quiet after long-thought [silent]");
     assert!(!outs.iter().any(|o| matches!(o, Out::Say(s) if s.contains("silent"))), "must not speak [silent]: {outs:?}");
 
     // Session MUST still be alive and answer subsequent user turns cleanly!
@@ -2119,7 +2117,7 @@ fn live_defaults_and_normalized_repeat_loop_guard() {
     let mind = scripted(&c, Speeds::TARGET, move |ctx| {
         let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
         let k = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let act = if k % 2 == 0 {
+        let act = if k.is_multiple_of(2) {
             Action::CanvasDraw(CanvasDraw {
                 shape: "text".into(),
                 coordinate: Some((500, 500)),

@@ -18,12 +18,15 @@ use std::time::{Duration, Instant};
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
+type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Option<String>>>>>>;
+type DimsTriple = ((usize, usize), (usize, usize), (usize, usize));
+
 pub struct CanvasOverlay {
     stdin: Mutex<ChildStdin>,
     next_req: AtomicU64,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Option<String>>>>>>,
+    pending: PendingMap,
     child: Mutex<Option<Child>>,
-    last_dims: Mutex<Option<((usize, usize), (usize, usize), (usize, usize))>>,
+    last_dims: Mutex<Option<DimsTriple>>,
 }
 
 impl CanvasOverlay {
@@ -62,8 +65,7 @@ impl CanvasOverlay {
             }
         });
 
-        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Option<String>>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let pend_rx = pending.clone();
         std::thread::spawn(move || {
@@ -72,8 +74,9 @@ impl CanvasOverlay {
             let mut ready_sent = false;
             while r.read_line(&mut line).unwrap_or(0) > 0 {
                 let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if !trimmed.is_empty()
+                    && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                {
                         match v.get("type").and_then(Value::as_str) {
                             Some("ready") => {
                                 if !ready_sent {
@@ -108,7 +111,6 @@ impl CanvasOverlay {
                             }
                             _ => {}
                         }
-                    }
                 }
                 line.clear();
             }
@@ -208,12 +210,12 @@ fn find_binary() -> Result<PathBuf> {
             return Ok(pb);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("canvas-overlay");
-            if sibling.exists() {
-                return Ok(sibling);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("canvas-overlay");
+        if sibling.exists() {
+            return Ok(sibling);
         }
     }
     bail!("canvas-overlay binary not found (rebuild mac-client with cargo build)");

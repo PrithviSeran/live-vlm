@@ -96,6 +96,7 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
 pub enum Out {
     /// The engine is ready for this client. Sent once, before anything else. The client answers with what its own
     /// clock shows, and only then sends the rest: a client that connects while the engine is busy has to wait, and
@@ -119,8 +120,6 @@ pub enum Out {
     Pause,
     /// A call was written but not fired, because its target changed first.
     Cancelled(String),
-    /// One 80 ms chunk of synthesized speech (`24 kHz` mono 16-bit LE PCM follows in the wire payload).
-    Sound { epoch: u64 },
     /// Immediately stop and flush queued playback for any utterance epoch older than `epoch`.
     StopSound { epoch: u64 },
     /// The model is proactively interjecting mid-sentence while the user is speaking (signals overlap grace).
@@ -1500,11 +1499,11 @@ impl<M: Mind> Stream<M> {
                     });
                     let has_held_line = !self.held_keys.is_empty();
                     self.input(&mut before, item.region.is_some() || has_app_line || has_held_line);
-                    if has_app_line {
-                        if let Some(app) = self.active_app.clone() {
-                            before.extend(self.tok.text(&format!("Active app: {app}\n")));
-                            self.last_shown_app = Some(app);
-                        }
+                    if has_app_line
+                        && let Some(app) = self.active_app.clone()
+                    {
+                        before.extend(self.tok.text(&format!("Active app: {app}\n")));
+                        self.last_shown_app = Some(app);
                     }
                     if has_held_line {
                         before.extend(self.tok.text(&format!("Held keys: {}\n", self.held_keys.join(", "))));
@@ -2289,10 +2288,10 @@ impl<M: Mind> Stream<M> {
             if let Some(hit) = check_limit(base_limit) {
                 return Some(hit);
             }
-            if limit > base_limit {
-                if let Some(hit) = check_limit(limit) {
-                    return Some(hit);
-                }
+            if limit > base_limit
+                && let Some(hit) = check_limit(limit)
+            {
+                return Some(hit);
             }
         }
         // Sliding-window pointer repeat guard (checked AFTER periodic 2..=5 cycles so true multi-step oscillations

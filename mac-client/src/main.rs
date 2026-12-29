@@ -1,19 +1,20 @@
-//! Sends the screen and the user's words to the engine, and shows what comes back: the model's words as it writes
-//! them, and its actions.
+//! Sends the screen and the user's words to the engine, and shows/speaks/executes what comes back.
 //!
-//! The screen is captured with every pixel as it is, and only what differs from the picture the engine already has
-//! is sent: see `engine::wire`.
+//! The screen is captured via ScreenCaptureKit, and only what differs from the picture the engine already has
+//! is sent: see `engine::wire`. By default actions are logged dry-run; pass `--act` to execute OS mouse/keyboard
+//! actions, `--canvas` for the transparent on-screen overlay, and `--voice pocket` for local Kyutai Pocket TTS MLX.
 //!
-//! This version never touches the mouse or keyboard: it only says what it would have done.
-//!
-//!     mac-client [--source test|busy|scroll|screen] [--sound mic|FILE.wav [--sound-at 2]] [--seconds N] [--fps 5] [--port 7878] [--say "words"] [--counts FILE] [--display 0]
+//!     mac-client [--source test|busy|scroll|screen] [--sound mic|FILE.wav [--sound-at 2]] [--act] [--canvas]
+//!                [--voice pocket|MODEL_OR_DIR [--speaker fantine]] [--speak] [--no-aec] [--record-audio FILE.wav]
+//!                [--max-width 1280] [--fps 5] [--seconds N] [--port 7878] [--say "words"] [--stdin] [--counts FILE] [--display 0]
 //!     mac-client --measure FILE [--samples FOLDER [--every 4]] [--source test|busy|scroll|screen] [--seconds N] [--fps 5] [--display 0]
 //!
-//! While it runs, a typed line is sent as words for the engine.
+//! While it runs, a typed line is sent as words for the engine (disabled by default while `--act` is active unless
+//! `--stdin` is passed, to avoid self-typing into a captured terminal).
 //!
-//! `--sound mic` sends what the microphone picks up, as it picks it up, alongside the screen. The engine turns it into
-//! words and gives them to the model while they are being spoken. It needs `--source screen`, because the microphone
-//! comes through the same capture, and it means the sound of the room leaves this Mac for wherever the engine runs.
+//! `--sound mic` sends what the microphone picks up, as it picks it up, alongside the screen. When combined with
+//! `--voice` / `--speak` (unless `--no-aec` is set), CoreAudio `VoiceProcessingIO` provides hardware acoustic echo
+//! cancellation so user speech barges in cleanly while Kyutai Pocket TTS is speaking.
 //! `--sound FILE.wav` plays a sound file to the engine instead, as if it were being said now, starting `--sound-at`
 //! seconds in: for trying things without a microphone. A line starting with "heard " sends a phrase as text, as if it
 //! had been said in no time.
@@ -36,7 +37,7 @@ use engine::action::Action;
 use engine::patches::UNIT;
 use engine::recorder::encode_png;
 use engine::stream::Out;
-use engine::hear::{CHUNK, RATE, from_bytes, to_bytes, wav};
+use engine::hear::{CHUNK, RATE, to_bytes, wav};
 use engine::wire::{Sender, ToEngine, receive, send};
 use local_tts::LocalVoice;
 use play::{AudioIo, PlaybackQueue};
@@ -65,7 +66,6 @@ fn main() -> Result<()> {
     let mut max_width = 0usize;
     let mut local_voice_spec: Option<String> = None;
     let mut speaker = "fantine".to_string();
-    let mut tts_steps = 10usize;
     let mut record_audio: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         if a == "--act" {
@@ -108,7 +108,6 @@ fn main() -> Result<()> {
                 speak = true;
             }
             "--speaker" => speaker = value,
-            "--tts-steps" => tts_steps = value.parse()?,
             "--record-audio" => record_audio = Some(PathBuf::from(value)),
             _ => bail!("unknown option {a}"),
         }
@@ -139,7 +138,7 @@ fn main() -> Result<()> {
     let local_voice = match (&local_voice_spec, &playback) {
         (Some(spec), Some(pb)) => {
             let t0 = Instant::now();
-            let lv = LocalVoice::start(spec, &speaker, tts_steps, pb.clone())?;
+            let lv = LocalVoice::start(spec, &speaker, pb.clone())?;
             println!(
                 "local {} voice ready in {:.2} s (speaker={speaker}, model={spec})",
                 lv.backend_name(),
@@ -227,14 +226,9 @@ fn main() -> Result<()> {
     let l = line.clone();
     let disc = disconnected.clone();
     std::thread::spawn(move || {
-        loop {
-            match receive::<Out>(&mut incoming) {
-                Ok((out, payload)) => {
-                    if l.act(out, &payload, width, height).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok((out, _payload)) = receive::<Out>(&mut incoming) {
+            if l.act(out, width, height).is_err() {
+                break;
             }
         }
         eprintln!("\n[mac-client] disconnected from engine");
@@ -398,25 +392,14 @@ impl Line {
 
     /// Shows what the model writes as it writes it, and answers for each action. Nothing here judges anything: what
     /// the user's words mean is the model's to decide.
-    fn act(&self, out: Out, payload: &[u8], width: usize, height: usize) -> Result<()> {
-        match out {
-            Out::Sound { epoch } => {
-                if self.local_voice.is_none() {
-                    if let Some(q) = &self.playback {
-                        q.push(epoch, &from_bytes(payload));
-                    }
-                }
-                return Ok(());
+    fn act(&self, out: Out, width: usize, height: usize) -> Result<()> {
+        if let Out::StopSound { epoch } = out {
+            if let Some(lv) = &self.local_voice {
+                lv.cancel("vad");
+            } else if let Some(q) = &self.playback {
+                q.stop(epoch);
             }
-            Out::StopSound { epoch } => {
-                if let Some(lv) = &self.local_voice {
-                    lv.cancel("vad");
-                } else if let Some(q) = &self.playback {
-                    q.stop(epoch);
-                }
-                return Ok(());
-            }
-            _ => {}
+            return Ok(());
         }
         let now = self.now();
         let mut open = self.open.lock().unwrap();

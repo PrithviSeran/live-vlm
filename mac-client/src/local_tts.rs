@@ -1,43 +1,20 @@
-//! Local Apple Silicon MLX streaming voice worker + single-utterance turn state machine.
+//! Local Apple Silicon MLX Kyutai Pocket TTS streaming voice worker + single-utterance turn state machine.
 //!
-//! Defaults to Kyutai Pocket TTS (`pocket_mlx.py`, ~12x real time, ~150 ms TTFA on M2 Pro, default voice
-//! `fantine`), and also auto-detects legacy Caramel-2 weight directories (`caramel_mlx.py`) if passed.
-//! Running TTS locally on the Mac leaves the remote H200 GPU 100% dedicated to Qwen4 + Kyutai STT with
-//! zero audio contention, zero SSH audio latency, and instant 5 ms local barge-in.
+//! Runs Kyutai Pocket TTS (`pocket_mlx.py`, default voice `fantine`) locally on the Mac, leaving the
+//! remote H200 GPU 100% dedicated to Qwen4 + Kyutai STT with zero audio contention, zero SSH audio
+//! latency, and instant 5 ms CoreAudio fade-out barge-in.
 
 use crate::play::PlaybackQueue;
 use anyhow::{Context, Result, bail};
 use engine::hear::RATE;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoiceBackend {
-    PocketTts,
-    Caramel2,
-}
-
-impl VoiceBackend {
-    pub fn detect(spec: &str) -> Self {
-        let p = Path::new(spec);
-        if p.join("voices.safetensors").is_file() {
-            Self::Caramel2
-        } else {
-            Self::PocketTts
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::PocketTts => "Kyutai Pocket TTS MLX",
-            Self::Caramel2 => "Caramel-2 MLX",
-        }
-    }
-}
+const BACKEND_NAME: &str = "Kyutai Pocket TTS MLX";
 
 /// Overlap grace window after a proactive mid-sentence interjection so trailing user syllables don't
 /// immediately cancel the model's interjection before it finishes speaking.
@@ -63,12 +40,11 @@ struct State {
     interject_until: Option<Instant>,
 }
 
-/// Manages the local MLX Caramel-2 subprocess and enforces a clean single-utterance state machine:
+/// Manages the local Kyutai Pocket TTS MLX subprocess and enforces a clean single-utterance state machine:
 /// - At most one assistant turn speaks at a time (a newer turn replaces any stale unplayed narration).
 /// - Verbatim-duplicate consecutive turns are suppressed.
 /// - Any user interruption (`cancel`) immediately stops CoreAudio playback (5 ms fade) and cancels MLX.
 pub struct LocalVoice {
-    backend: VoiceBackend,
     epoch: Arc<AtomicU64>,
     state: Mutex<State>,
     playback: Arc<PlaybackQueue>,
@@ -79,21 +55,12 @@ impl LocalVoice {
     pub fn start(
         model_spec: &str,
         speaker: &str,
-        steps: usize,
         playback: Arc<PlaybackQueue>,
     ) -> Result<Self> {
-        let backend = VoiceBackend::detect(model_spec);
-        let script_name = match backend {
-            VoiceBackend::PocketTts => "pocket_mlx.py",
-            VoiceBackend::Caramel2 => "caramel_mlx.py",
-        };
-        let script = find_script(script_name)?;
-        let python = find_python(backend);
+        let script = find_script("pocket_mlx.py")?;
+        let python = find_python();
         let mut cmd = Command::new(&python);
         cmd.arg(&script).arg(model_spec).arg(speaker);
-        if backend == VoiceBackend::Caramel2 {
-            cmd.arg(steps.to_string());
-        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -101,8 +68,7 @@ impl LocalVoice {
             .spawn()
             .with_context(|| {
                 format!(
-                    "spawning local {} worker ({} with {})",
-                    backend.name(),
+                    "spawning local {BACKEND_NAME} worker ({} with {})",
                     script.display(),
                     python.display()
                 )
@@ -119,7 +85,7 @@ impl LocalVoice {
             line.clear();
             let n = err_reader.read_line(&mut line)?;
             if n == 0 {
-                bail!("local {} worker exited before READY", backend.name());
+                bail!("local {BACKEND_NAME} worker exited before READY");
             }
             if line.trim() == "READY" {
                 break;
@@ -155,15 +121,16 @@ impl LocalVoice {
                     continue;
                 }
                 let pcm: Vec<f32> = raw
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
                     .collect();
                 pb_rx.push(chunk_epoch, &pcm);
             }
         });
 
         Ok(Self {
-            backend,
             epoch,
             state: Mutex::new(State {
                 stdin,
@@ -182,7 +149,7 @@ impl LocalVoice {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        self.backend.name()
+        BACKEND_NAME
     }
 
     /// Feeds streamed `Out::Say` text from Qwen4.
@@ -333,17 +300,15 @@ fn find_script(name: &str) -> Result<PathBuf> {
     bail!("could not locate {name}")
 }
 
-fn find_python(backend: VoiceBackend) -> PathBuf {
-    if backend == VoiceBackend::PocketTts {
-        let manifest_venv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python");
-        if manifest_venv.exists() {
-            return manifest_venv;
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd_venv = cwd.join("mac-client/.venv/bin/python");
-            if cwd_venv.exists() {
-                return cwd_venv;
-            }
+fn find_python() -> PathBuf {
+    let manifest_venv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python");
+    if manifest_venv.exists() {
+        return manifest_venv;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_venv = cwd.join("mac-client/.venv/bin/python");
+        if cwd_venv.exists() {
+            return cwd_venv;
         }
     }
     PathBuf::from("python3")
@@ -406,11 +371,5 @@ mod tests {
             Some("Cool Math Games is loaded in Safari and ready for you right now.".to_string())
         );
         assert_eq!(take_ready_sentence(&mut long, true), Some(" What would you like to play?".to_string()));
-    }
-
-    #[test]
-    fn voice_backend_detects_pocket_tts_by_default() {
-        assert_eq!(VoiceBackend::detect("pocket"), VoiceBackend::PocketTts);
-        assert_eq!(VoiceBackend::detect("mlx-community/pocket-tts"), VoiceBackend::PocketTts);
     }
 }

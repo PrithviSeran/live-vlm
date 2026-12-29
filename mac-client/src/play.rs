@@ -323,10 +323,10 @@ unsafe extern "C" fn input_capture_cb(
     let status = unsafe {
         AudioUnitRender(state.unit, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, &mut list)
     };
-    if status == 0 {
-        if let Some(tx) = &state.mic_tx {
-            let _ = tx.send(pcm);
-        }
+    if status == 0
+        && let Some(tx) = &state.mic_tx
+    {
+        let _ = tx.send(pcm);
     }
     status
 }
@@ -539,7 +539,7 @@ mod tests {
         assert!(out[FADE_SAMPLES..].iter().all(|&s| s == 0.0));
 
         // New epoch plays normally
-        q.push(2, &vec![0.5; 10]);
+        q.push(2, &[0.5; 10]);
         let mut next = vec![0.0; 10];
         q.drain_into(&mut next);
         assert!(next.iter().all(|&s| (s - 0.5).abs() < 1e-6));

@@ -1,30 +1,36 @@
 # Engine
 
-A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend + Phase 2 custom CUDA Graph & MTP kernels, verified against official PyTorch Qwen4). Overview and measured H200 results are in [../README.md](../README.md).
+A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend, Phase 2 custom CUDA Graph & MTP kernels, and Apple Silicon MLX backend, verified against official PyTorch Qwen4). Overview and measured results are in [../README.md](../README.md) and [../DECISION_LOG.md](../DECISION_LOG.md).
 
 ## Layout
 
 | Path | Responsibility |
 |---|---|
-| `src/config.rs`, `src/weights.rs` | Checkpoint `config.json` and mmap safetensors loading |
+| `src/config.rs`, `src/weights.rs` | Checkpoint `config.json`, mmap safetensors loading, and LoRA adapter injection |
 | `src/model.rs`, `src/nn.rs` | Qwen4 hybrid text layers (30 Gated DeltaNet + 10 sparse attention + MoE + n-gram PLE) and session state |
-| `src/ops.rs` | `Ops` trait (`delta_rule`, `sparse_attention`, `experts`) and Phase 1 `CandleOps` backend |
-| `src/vision.rs` | Patch extraction, 27-layer vision encoder, 3D mRoPE image positions |
-| `src/patches.rs` | 32×32 square diffing with motion detection (`Diff`) and lossless reconstruction (`cut`, `apply`) |
-| `src/tokenizer.rs`, `src/chat.rs`, `src/prompt.rs` | Tiktoken BPE tokenizer (isolated control tokens), chat formatting, system instructions |
-| `src/session.rs` | Open incremental session: append text/images, sample, snapshot, rollback |
-| `src/stream.rs` | Real-time loop: unified input stream, openings, user interruption, stale-target cancellation |
-| `src/action.rs` | Qwen4 tool schemas and parser (`click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`) |
-| `src/hear.rs` | Streaming speech-to-text via Kyutai `moshi` (`kyutai/stt-1b-en_fr-candle`) |
-| `src/wire.rs` | Length-prefixed JSON + PNG binary protocol (lossless screen diffing with moves) |
+| `src/ops.rs`, `src/cuda/` | `Ops` trait, Candle backend, and Phase 2 fused CUDA kernels / CUDA Graph decode / native MTP K=3 |
+| `src/mlx/` | Apple Silicon MLX backend behind the same `Mind` + `Given` traits (`--features mlx`) |
+| `src/vision.rs` | Patch extraction, 27-layer vision encoder, 3D mRoPE image positions, and foveated zoom cropping |
+| `src/patches.rs` | 32×32 square diffing with motion detection (`Diff`), connected-component `RegionsLocal` clustering, and lossless reconstruction (`cut`, `apply`) |
+| `src/tokenizer.rs`, `src/chat.rs`, `src/prompt.rs` | Tiktoken BPE tokenizer (isolated control tokens), chat formatting, and modular system instructions (`voice`, `canvas`, `macos`, `zoom`) |
+| `src/session.rs` | Open incremental session: append text/images, sample, 8+1 rollback snapshot ring, and base/episode checkpoints |
+| `src/stream.rs` | Real-time loop: unified input stream, openings, barge-in interruption, `[silent]` sentinel, Advancing Sawtooth compaction, repeat guard, and foveated zoom |
+| `src/action.rs` | Qwen4 tool schemas and parser (`click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `set_keys`, `wait`, `zoom`, `canvas_draw`, `canvas`) |
+| `src/hear.rs` | Streaming speech-to-text via Kyutai `moshi` (`kyutai/stt-1b-en_fr-candle`) with VAD speech-onset barge-in |
+| `src/wire.rs` | Length-prefixed JSON + PNG binary protocol (lossless screen diffing, Native Retina zoom, voice/canvas negotiation) |
 | `src/meter.rs`, `src/recorder.rs` | Real-time latency telemetry and deterministic session recording/replay |
 | `src/standin.rs` | Scripted timing stand-in (`Scripted`) and real-model adapter (`Real`) |
-| `src/behave.rs`, `src/bin/real.rs` | Real-model verification (`inputs`, `match`, `speed`, `behave`, `around`, `where`, `export`, `judge`) |
-| `src/bin/engine.rs`, `src/bin/play.rs`, `src/bin/hear.rs` | Server binary, end-to-end scripted client, standalone ASR CLI |
-| `reference/` | Official PyTorch reference generators, fine-tuning (`tune.py`), lesson builders, and verification scripts |
+| `src/behave.rs`, `src/bin/real.rs` | Real-model verification (`inputs`, `match`, `speed`, `behave`, `regions`, `compact-test`, `around`, `where`, `export`, `judge`) |
+| `src/bin/engine.rs`, `src/bin/play.rs`, `src/bin/hear.rs` | Server binary, end-to-end scripted client, standalone STT CLI |
+| `reference/` | Official PyTorch reference generators, LoRA fine-tuning (`tune.py`), eval/dataset builders, and verification scripts |
 | `pod/` | GPU pod packaging, setup, and staged run scripts (`pack.sh`, `setup.sh`, `run.sh`, `learn.sh`) |
-| `assets/` | Model weights, test fixtures, 31 behaviour cases (`assets/cases/`), and training lessons (untracked) |
-| `../mac-client/` | macOS ScreenCaptureKit client (captures logical pixels losslessly; logs actions without executing them) |
+| `assets/` | Model weights, test fixtures, behaviour cases (`assets/cases/`), and STT weights (untracked) |
+| `../mac-client/` | Native macOS client (ScreenCaptureKit, CoreAudio `VoiceProcessingIO` AEC, local Kyutai Pocket TTS MLX, Canvas overlay, CGEvent executor) |
+
+## Audio Architecture
+
+- **STT (Engine):** `src/hear.rs` runs Kyutai Streaming STT (`kyutai/stt-1b-en_fr-candle`) alongside Qwen4, streaming `Out::Word` / `Out::Pause` and firing instant VAD barge-in `Out::StopSound` signals to the client.
+- **TTS (Local Mac Client):** All speech synthesis runs locally on the Mac in `../mac-client` via **Kyutai Pocket TTS MLX** (`pocket_mlx.py`) → CoreAudio `VoiceProcessingIO` hardware AEC. The engine only negotiates `--voice-mode` / `ToEngine::VoiceMode` for conversational prompt formatting and barge-in signaling.
 
 ## Tests
 
@@ -32,7 +38,7 @@ A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend
 cargo test --release
 ```
 
-Covers numerical parity on the tiny model (`tests/text.rs`, `tests/image.rs`), incremental split/rollback invariance (`tests/session.rs`), 300-run randomized stream invariants and exact official-encoder token parity (`tests/stream.rs`), and end-to-end behaviour plumbing (`tests/behave.rs`). Use `ENGINE_DEVICE` (`cpu|metal|cuda`) and `ENGINE_DTYPE` (`f32|f16|bf16`) to target other backends.
+Covers numerical parity on the tiny model (`tests/text.rs`, `tests/image.rs`), incremental split/rollback invariance (`tests/session.rs`), 300-run randomized stream invariants, Sawtooth compaction, foveated zoom, and exact official-encoder token parity (`tests/stream.rs`), and end-to-end behaviour plumbing (`tests/behave.rs`). Use `ENGINE_DEVICE` (`cpu|metal|cuda`) and `ENGINE_DTYPE` (`f32|f16|bf16`) to target other backends.
 
 Real vision encoder check on 20 screens (~7 min on CPU):
 
@@ -67,9 +73,33 @@ Benchmark the diff/motion function standalone (no engine required):
 ../mac-client/target/release/mac-client --measure counts.txt --source screen --seconds 120
 ```
 
+## Live Server Invocation (H200 CUDA / Local MLX)
+
+```bash
+# H200 CUDA (BF16 + E8 LoRA adapter + always-live + RegionsLocal + macOS prompt + voice/canvas/zoom)
+cargo build --release --features cuda
+target/release/engine \
+  --model /workspace/qwen4 \
+  --adapter /workspace/adapter-e8-clean.safetensors \
+  --ears assets/stt \
+  --device cuda --dtype bf16 \
+  --live --regions --macos-prompt --voice-mode --canvas --zoom
+
+# Apple Silicon MLX (local Mac)
+cargo build --release --features mlx,metal
+target/release/engine --model /path/to/qwen4-mlx --ears assets/stt --device mlx --dtype bf16 --live --regions --voice-mode --canvas --zoom
+```
+
+Drive from the Mac over SSH tunnel:
+
+```bash
+ssh -N -L 7878:127.0.0.1:7878 root@HOST -p PORT
+../mac-client/target/release/mac-client --source screen --sound mic --act --canvas --voice pocket --speaker fantine --max-width 1280
+```
+
 ## End-to-End Case Suite (`play`)
 
-`play` connects over TCP like `mac-client`, streams screens and WAV speech, acknowledges actions, and grades every moment (without rollback). On macOS, Kyutai ASR needs `--features metal` to run faster than real time:
+`play` connects over TCP like `mac-client`, streams screens and WAV speech, acknowledges actions, and grades every moment (without rollback). On macOS, Kyutai STT needs `--features metal` to run faster than real time:
 
 ```bash
 cargo build --release --features metal
@@ -97,37 +127,4 @@ target/release/real behave --model /workspace/qwen4 --cases assets/cases --out r
 target/release/real around --model assets/qwen4 --vision assets/vision --frames FOLDER --device metal
 ```
 
-On a rented GPU pod: pack locally with `bash pod/pack.sh`, then on the pod run `bash pod/setup.sh` once followed by `bash pod/run.sh <tiny|match|speed|behave|play|serve|where|learn>`. To drive `serve` from this Mac over SSH:
-
-```bash
-ssh -N -L 7878:127.0.0.1:7878 root@HOST -p PORT
-../mac-client/target/release/mac-client --source screen --sound mic --say "Turn on Dark Mode"
-```
-
-## Changed-Square Fine-Tuning (`tune.py`)
-
-Trains rank-1 adapters on every MoE expert table and rank-16 adapters on Q/K/V of the 10 attention layers (base weights frozen) so Qwen4 given changed squares matches stock Qwen4 given whole frames. Trains on non-screen data (`assets/changes/`, 400 train / 170 held-out from COCO, MagicBrush, and open films) and evaluates zero-shot transfer to screens (`assets/cases/`, `assets/tune/unseen/`). Two arms run from the same seed and order: **words** (teacher distillation) and **words + states** (`--states`, LLM-JEPA-style per-layer per-stream cosine alignment weighted by gradient norm ratio over the first 20 lessons).
-
-```bash
-# Build datasets locally
-python3 -I reference/make_changes.py assets/sources assets/changes --seed 1
-python3 reference/pick_pages.py assets/tune/test assets/tune/unseen
-
-# Export engine streams and verify locally on tiny model
-target/release/real export --model assets/qwen4 --cases assets/changes/test --out /tmp/test.json
-python3 -I reference/check_changes.py assets/changes/test /tmp/test.json
-reference/.venv/bin/python reference/check_tune.py --model assets/tiny --samples /tmp/test.json --screens assets/changes/test
-
-# Summarize completed run
-python3 reference/learn_table.py results/learn --about assets/changes/test/about.json --order results/order
-```
-
-## Regenerating Answer Keys & Assets
-
-From `engine/reference/` with Transformers 5.27.1 and PyTorch 2.16.0 in `.venv`:
-
-```bash
-for f in make_tiny make_tokens fetch_vision make_screens check_rounding make_live; do .venv/bin/python $f.py; done
-.venv/bin/python make_cases.py ../assets/cases
-python3 make_sounds.py ../assets/cases
-```
+On a rented GPU pod: pack locally with `bash pod/pack.sh`, then on the pod run `bash pod/setup.sh` once followed by `bash pod/run.sh <tiny|match|speed|behave|play|serve|where|learn|learn-v2>`.

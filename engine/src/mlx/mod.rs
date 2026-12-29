@@ -22,11 +22,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Configures MLX's allocator cache and memory ceiling so Qwen4 MLX coexists cleanly with
-/// Kyutai streaming ASR (`moshi` on Candle Metal), Caramel-2 MLX TTS, and macOS WindowServer.
+/// Kyutai streaming ASR (`moshi` on Candle Metal), Kyutai Pocket TTS MLX, and macOS WindowServer.
 pub fn configure_memory_limits() -> Result<(usize, usize)> {
     ffi::init_runtime();
     let total_ram = physical_memory_bytes().unwrap_or(16 * 1024 * 1024 * 1024);
-    // Reserve headroom for macOS + WindowServer + moshi (~1.5 GB) + Caramel-2 (~2 GB).
+    // Reserve headroom for macOS + WindowServer + moshi (~1.5 GB) + Kyutai Pocket TTS (~0.5 GB).
     let reserve = if total_ram >= 48 * 1024 * 1024 * 1024 {
         12 * 1024 * 1024 * 1024
     } else {
