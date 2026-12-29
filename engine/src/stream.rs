@@ -406,6 +406,9 @@ struct Turn<K> {
     silent_buf: String,
     /// True once leading output has diverged from `[silent]` (zero-latency pass-through afterwards).
     silent_resolved: bool,
+    /// Normalized text of the immediately preceding assistant spoken turn on a passive frame (`!self.asked`):
+    /// if this turn repeats the same speech verbatim with no tool calls, it is suppressed and rewound as `[silent]`.
+    passive_dup_guard: Option<String>,
 }
 
 /// One structured text entry captured during the current Lower Sash episode, promoted into the Upper Sash on
@@ -507,6 +510,12 @@ pub struct Stream<M: Mind> {
     active: bool,
     /// Earliest timestamp for the next passive screen-change read after a zero-action / `[silent]` turn.
     passive_cooldown_until: f64,
+    /// Normalized text of the last kept assistant spoken reply (cleared on user input or silent tool actions)
+    /// used to suppress verbatim speech repeats on passive always-live screen frames.
+    last_passive_said: Option<String>,
+    /// Consecutive passive duplicate-speech turns whose rollback snapshot was evicted by a long `<think>`;
+    /// reaching 2 triggers a Sawtooth compaction to shatter greedy verbatim-copying attractors in KV cache.
+    passive_dup_streak: usize,
     /// Recent resolved actions since the last user input (used to catch both single-action repeats and 2..=5-step cycles).
     recent_actions: VecDeque<Action>,
     /// Active repeated cycle (1..=5 actions) after the first nudge; emitting any action in it stops the loop immediately.
@@ -614,6 +623,8 @@ impl<M: Mind> Stream<M> {
             asked: false,
             active: false,
             passive_cooldown_until: f64::NEG_INFINITY,
+            last_passive_said: None,
+            passive_dup_streak: 0,
             recent_actions: VecDeque::new(),
             repeat_cycle: vec![],
             loop_compact_pending: false,
@@ -951,6 +962,8 @@ impl<M: Mind> Stream<M> {
                 self.recent_actions.clear();
                 self.repeat_cycle.clear();
                 self.loop_compact_pending = false;
+                self.last_passive_said = None;
+                self.passive_dup_streak = 0;
                 self.stuck_handoff = None;
                 self.stuck_handoff_sent = false;
                 self.pending_wait = None;
@@ -1046,7 +1059,7 @@ impl<M: Mind> Stream<M> {
             let settle_ready = self.settle.is_none() || self.slot.as_ref().is_some_and(|f| f.at >= self.acted_at);
             if self.loop_compact_pending && (self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0) && settle_ready {
                 self.loop_compact_pending = false;
-                self.compact(true, now)?;
+                self.compact(self.active, now)?;
                 return Ok(true);
             }
             if !self.active && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens && self.settle.is_none() {
@@ -1196,6 +1209,7 @@ impl<M: Mind> Stream<M> {
         self.looked = false;
         self.crops_since_full = 0;
         self.force_full_frame = false;
+        self.passive_dup_streak = 0;
         self.cancels = 0;
         self.settle = None;
         self.acted_at = f64::NEG_INFINITY;
@@ -1427,6 +1441,8 @@ impl<M: Mind> Stream<M> {
         self.recent_actions.clear();
         self.repeat_cycle.clear();
         self.loop_compact_pending = false;
+        self.last_passive_said = None;
+        self.passive_dup_streak = 0;
         self.stuck_handoff = None;
         self.stuck_handoff_sent = false;
         self.pending_wait = None;
@@ -1645,6 +1661,11 @@ impl<M: Mind> Stream<M> {
         let ids = self.tok.scaffold(&format!("{close}{START}assistant\n{opener}"));
         self.read(&[Part::Text(ids)])?;
         self.stood = Stood { input: false, text: false, owed: "" };
+        let passive_dup_guard = if !self.asked && self.set.silent_sentinel {
+            self.last_passive_said.clone()
+        } else {
+            None
+        };
         self.turn = Some(Turn {
             opened,
             before,
@@ -1658,7 +1679,8 @@ impl<M: Mind> Stream<M> {
             peek: false,
             interjected: false,
             silent_buf: String::new(),
-            silent_resolved: !self.set.silent_sentinel,
+            silent_resolved: !self.set.silent_sentinel && passive_dup_guard.is_none(),
+            passive_dup_guard,
         });
         (self.news, self.asked) = (false, false);
         self.partial.clear();
@@ -1688,6 +1710,7 @@ impl<M: Mind> Stream<M> {
             interjected: false,
             silent_buf: String::new(),
             silent_resolved: !self.set.silent_sentinel,
+            passive_dup_guard: None,
         });
         self.partial.clear();
         self.turn_said.clear();
@@ -1759,14 +1782,19 @@ impl<M: Mind> Stream<M> {
                             self.partial.clear();
                         }
                         let trimmed = turn.silent_buf.trim();
-                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[silent]") {
+                        let is_dup = turn.passive_dup_guard.as_deref().is_some_and(|prev| is_dup_final(trimmed, prev));
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[silent]") || is_dup {
                             turn.silent_buf.clear();
                             if turn.note.said == 0 && turn.note.calls == 0 {
                                 turn.note.kept = false;
                             }
+                            if !is_dup {
+                                turn.passive_dup_guard = None;
+                            }
                         } else {
                             let text = std::mem::take(&mut turn.silent_buf);
                             turn.silent_resolved = true;
+                            turn.passive_dup_guard = None;
                             turn.note.kept = true;
                             turn.note.said += 1;
                             turn.note.first.get_or_insert(now);
@@ -1785,7 +1813,9 @@ impl<M: Mind> Stream<M> {
                         let text = std::mem::take(&mut turn.silent_buf);
                         turn.silent_resolved = true;
                         let trimmed = text.trim();
-                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("[silent]") {
+                        let is_dup = turn.passive_dup_guard.as_deref().is_some_and(|prev| is_dup_final(trimmed, prev));
+                        turn.passive_dup_guard = None;
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("[silent]") && !is_dup {
                             turn.note.kept = true;
                             turn.note.said += 1;
                             turn.note.first.get_or_insert(now);
@@ -1817,10 +1847,13 @@ impl<M: Mind> Stream<M> {
                         turn.silent_buf.push_str(&chunk);
                     }
                     let trimmed = turn.silent_buf.trim_start();
-                    let still_prefix = trimmed.is_empty() || "[silent]".starts_with(&trimmed.to_ascii_lowercase());
-                    if !still_prefix {
+                    let silent_prefix = self.set.silent_sentinel
+                        && (trimmed.is_empty() || "[silent]".starts_with(&trimmed.to_ascii_lowercase()));
+                    let dup_prefix = turn.passive_dup_guard.as_deref().is_some_and(|prev| is_dup_prefix(trimmed, prev));
+                    if !silent_prefix && !dup_prefix {
                         let text = std::mem::take(&mut turn.silent_buf);
                         turn.silent_resolved = true;
+                        turn.passive_dup_guard = None;
                         turn.note.kept = true;
                         turn.note.said += 1;
                         turn.note.first.get_or_insert(now);
@@ -2085,6 +2118,14 @@ impl<M: Mind> Stream<M> {
             if !said.trim().is_empty() {
                 self.ep_dialogue.push(EpisodeEntry::Assistant(clip(said.trim(), 600)));
                 self.push_conversation(format!("Assistant: {}", clip(said.trim(), 360)));
+                let norm = normalize_spoken_for_dup(&said);
+                if !norm.is_empty() {
+                    self.last_passive_said = Some(norm);
+                }
+                self.passive_dup_streak = 0;
+            } else if turn.note.calls > 0 {
+                self.last_passive_said = None;
+                self.passive_dup_streak = 0;
             }
             for act in turn.actions.drain(..) {
                 self.ep_actions.push(act.clone());
@@ -2094,12 +2135,22 @@ impl<M: Mind> Stream<M> {
         } else {
             self.partial.clear();
             self.turn_said.clear();
-            if self.back(turn.opened).is_ok() {
+            let rewound = self.back(turn.opened).is_ok();
+            if rewound {
                 self.stood = turn.before;
+                self.passive_dup_streak = 0;
             } else {
                 // `turn.opened` was evicted from Session's snapshot ring buffer (e.g. a long `<think>` followed
-                // by `[silent]`). Keep the already-closed silent turn cleanly instead of terminating the session.
+                // by `[silent]` or suppressed duplicate passive speech). Keep the already-closed turn cleanly.
                 self.stood = Stood { input: false, text: false, owed };
+                if turn.passive_dup_guard.is_some()
+                    && (self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0)
+                {
+                    self.passive_dup_streak += 1;
+                    if self.passive_dup_streak >= 2 {
+                        self.loop_compact_pending = true;
+                    }
+                }
             }
             // Cut short before it had written anything, it did not choose to keep quiet.
             if !turn.note.cut {
@@ -2384,6 +2435,23 @@ fn same_action_for_repeat(a: &Action, b: &Action) -> bool {
 fn is_canvas_call(buf: &[u8]) -> bool {
     let trimmed = buf.iter().position(|&b| !b.is_ascii_whitespace()).map_or(&[][..], |i| &buf[i..]);
     trimmed.starts_with(b"<function=canvas")
+}
+
+/// Normalizes spoken text for passive duplicate-speech detection (lowercased, single-spaced, trimmed).
+fn normalize_spoken_for_dup(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// True while buffered leading speech on a passive frame is still a prefix of the immediately preceding spoken turn.
+fn is_dup_prefix(buf: &str, prev_norm: &str) -> bool {
+    let cur = normalize_spoken_for_dup(buf);
+    cur.is_empty() || prev_norm.starts_with(&cur)
+}
+
+/// True when a completed passive-frame spoken turn repeats the immediately preceding spoken turn.
+fn is_dup_final(buf: &str, prev_norm: &str) -> bool {
+    let cur = normalize_spoken_for_dup(buf);
+    !cur.is_empty() && (cur == prev_norm || (cur.len() >= 12 && prev_norm.starts_with(&cur)))
 }
 
 /// Collapses newlines and truncates to at most `max_chars` Unicode scalar values for compact history summaries.

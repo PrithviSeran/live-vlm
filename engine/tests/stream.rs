@@ -2693,3 +2693,222 @@ fn sliding_window_pointer_repeat_catches_interleaved_click_and_nudges_zoom() {
     assert!(t.contains("call zoom around the target"), "pointer repeat warning should nudge zoom:\n{t}");
     check_format(&t);
 }
+
+#[test]
+fn always_live_suppresses_duplicate_passive_speech_and_allows_user_replies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let c = Clock::default();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_c = turns.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let n = turns_c.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Turn 0 (user asked): says reply once.
+            0 => format!("{pre}The canvas is cleared. Would you like me to apply an effect in Photo Booth?<|im_end|>"),
+            // Turns 1 & 2 (passive webcam frames): stubborn greedy model repeats the exact same spoken sentence!
+            1 | 2 => format!("{pre}The canvas is cleared. Would you like me to apply an effect in Photo Booth?<|im_end|>"),
+            // Turn 3 (passive frame, genuinely new info): must stream immediately!
+            3 => format!("{pre}The Frog effect is active now.<|im_end|>"),
+            // Turn 4 (user asks again): user input clears dup guard so even identical text is allowed!
+            _ => format!("{pre}The Frog effect is active now.<|im_end|>"),
+        }
+    });
+
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.passive_min_squares = 4;
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    let f0 = screen(&[]);
+    let f1 = screen(&[(200, 200, 220), (300, 200, 220)]);
+    let f2 = screen(&[(400, 200, 220), (500, 200, 220)]);
+    let f3 = screen(&[(600, 200, 220), (700, 200, 220)]);
+
+    s.deliver(Event::Frame(Frame { at: 0.0, image: f0 }), 0.0).unwrap();
+    s.deliver(Event::Typed("Clear the canvas.".into()), 0.2).unwrap();
+
+    let mut now = 0.2;
+    let mut spoken_turns: Vec<String> = vec![];
+    let mut cur_say = String::new();
+    let mut quiet_outs = 0usize;
+    let mut sent_f1 = false;
+    let mut sent_f2 = false;
+    let mut sent_f3 = false;
+    let mut sent_user2 = false;
+
+    for _ in 0..9000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            match o {
+                Out::Say(txt) => cur_say.push_str(&txt),
+                Out::End => {
+                    if !cur_say.trim().is_empty() {
+                        spoken_turns.push(std::mem::take(&mut cur_say).trim().to_string());
+                    }
+                }
+                Out::Quiet => quiet_outs += 1,
+                _ => {}
+            }
+        }
+        let n = turns.load(Ordering::SeqCst);
+        if n >= 1 && !sent_f1 && now > 1.5 {
+            sent_f1 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f1.clone() }), now).unwrap();
+        }
+        if n >= 2 && !sent_f2 && now > 3.0 {
+            sent_f2 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f2.clone() }), now).unwrap();
+        }
+        if n >= 3 && !sent_f3 && now > 4.5 {
+            sent_f3 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f3.clone() }), now).unwrap();
+        }
+        if n >= 4 && !sent_user2 && now > 6.0 {
+            sent_user2 = true;
+            s.deliver(Event::Typed("What effect is on?".into()), now).unwrap();
+        }
+        if sent_user2 && n >= 5 && !worked && now > 8.0 {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(
+        spoken_turns,
+        vec![
+            "The canvas is cleared. Would you like me to apply an effect in Photo Booth?",
+            "The Frog effect is active now.",
+            "The Frog effect is active now.",
+        ],
+        "duplicate passive replies (turns 1 & 2) must be suppressed while genuinely new speech (turn 3) and user-asked replies (turn 4) speak cleanly"
+    );
+    assert_eq!(quiet_outs, 2, "turns 1 & 2 must rewind as Out::Quiet");
+    let t = s.mind.transcript();
+    assert_eq!(
+        t.matches("The canvas is cleared.").count(),
+        1,
+        "suppressed duplicate turns must be rewound out of KV transcript:\n{t}"
+    );
+    check_format(&t);
+}
+
+#[test]
+fn evicted_snapshot_duplicate_passive_speech_triggers_sawtooth_break() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Mind wrapper whose `back()` fails after >4 marks (simulating Session's 8-slot snapshot ring buffer
+    // eviction during a long `<think>`).
+    struct EvictingMind {
+        inner: Scripted,
+        marks: Vec<(usize, usize)>,
+        keep: usize,
+    }
+    impl engine::stream::Mind for EvictingMind {
+        type Mark = (usize, usize);
+        type Picture = usize;
+        fn encode(&mut self, image: &engine::vision::Image, squares: &[usize]) -> anyhow::Result<Self::Picture> {
+            self.inner.encode(image, squares)
+        }
+        fn read(&mut self, parts: &[engine::stream::Part<Self::Picture>]) -> anyhow::Result<()> {
+            self.inner.read(parts)
+        }
+        fn write(&mut self) -> anyhow::Result<u32> {
+            self.inner.write()
+        }
+        fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+            self.inner.chance(token)
+        }
+        fn mark(&mut self) -> Self::Mark {
+            let m = self.inner.mark();
+            self.marks.push(m);
+            if self.marks.len() > self.keep {
+                self.marks.remove(0);
+            }
+            m
+        }
+        fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
+            if !self.marks.contains(&to) {
+                anyhow::bail!("this snapshot is gone");
+            }
+            if let Some(pos) = self.marks.iter().rposition(|&m| m == to) {
+                self.marks.truncate(pos + 1);
+            }
+            self.inner.back(to)
+        }
+        fn context_tokens(&self) -> usize {
+            self.inner.context_tokens()
+        }
+        fn set_base(&mut self) -> anyhow::Result<()> {
+            self.marks.clear();
+            self.inner.set_base()
+        }
+        fn restart(&mut self) -> anyhow::Result<()> {
+            self.marks.clear();
+            self.inner.restart()
+        }
+        fn set_episode(&mut self) -> anyhow::Result<()> {
+            self.marks.clear();
+            self.inner.set_episode()
+        }
+        fn restart_episode(&mut self) -> anyhow::Result<()> {
+            self.marks.clear();
+            self.inner.restart_episode()
+        }
+    }
+
+    let c = Clock::default();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_c = turns.clone();
+    let inner = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") {
+            ""
+        } else {
+            "This is a long enough thought to evict the opening snapshot from the ring buffer.</think>"
+        };
+        turns_c.fetch_add(1, Ordering::SeqCst);
+        format!("{pre}The canvas is cleared. Would you like an effect?<|im_end|>")
+    });
+    let mind = EvictingMind { inner, marks: vec![], keep: 4 };
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.passive_min_squares = 4;
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    let f0 = screen(&[]);
+    let f1 = screen(&[(200, 200, 220), (300, 200, 220)]);
+    let f2 = screen(&[(400, 200, 220), (500, 200, 220)]);
+
+    s.deliver(Event::Frame(Frame { at: 0.0, image: f0 }), 0.0).unwrap();
+    s.deliver(Event::Typed("Clear the canvas.".into()), 0.2).unwrap();
+
+    let mut now = 0.2;
+    let mut said_turns = 0usize;
+    let mut cur_say = String::new();
+    let mut sent_f1 = false;
+    let mut sent_f2 = false;
+    for _ in 0..8000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            match o {
+                Out::Say(txt) => cur_say.push_str(&txt),
+                Out::End => {
+                    if !cur_say.trim().is_empty() {
+                        said_turns += 1;
+                    }
+                    cur_say.clear();
+                }
+                _ => {}
+            }
+        }
+        let n = turns.load(Ordering::SeqCst);
+        if n >= 1 && !sent_f1 && now > 1.5 {
+            sent_f1 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f1.clone() }), now).unwrap();
+        }
+        if n >= 2 && !sent_f2 && now > 3.5 {
+            sent_f2 = true;
+            s.deliver(Event::Frame(Frame { at: now, image: f2.clone() }), now).unwrap();
+        }
+        if sent_f2 && s.compactions >= 1 && !worked && now > 6.0 {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(said_turns, 1, "duplicate passive replies after long thoughts must never play duplicate speech");
+    assert_eq!(s.compactions, 1, "2 evicted duplicate passive turns must trigger a silent Sawtooth compaction to shatter KV attractor");
+}
