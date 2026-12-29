@@ -30,7 +30,7 @@ use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Vision};
 use engine::weights::{Weights, place};
 use engine::hear::Ears;
-use engine::wire::{Arrived, Receiver, send};
+use engine::wire::{Arrived, Receiver, ToEngine, receive, send};
 use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -42,7 +42,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
-    let (mut ears, mut answers, mut once, mut live, mut quiet_idle, mut regions) = (None, None, false, false, false, false);
+    let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions) =
+        (None, None::<usize>, None, false, false, false, false);
     let (mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (false, false, false, false);
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
@@ -90,6 +91,7 @@ fn main() -> Result<()> {
             "--model" => model = Some(PathBuf::from(value()?)),
             "--adapter" => adapter = Some(PathBuf::from(value()?)),
             "--ears" => ears = Some(PathBuf::from(value()?)),
+            "--stt-pause-frames" => stt_pause_frames = Some(value()?.parse()?),
             "--answers" => answers = Some(PathBuf::from(value()?)),
             "--device" => device = value()?,
             "--dtype" => dtype = value()?,
@@ -144,9 +146,11 @@ fn main() -> Result<()> {
 
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     // Candle-backed Kyutai STT uses Metal when LLM is on MLX.
+    // Spawn STT loading immediately so it overlaps with Qwen4 weight loading; join before accepting clients.
     let audio_device = if device == "mlx" { "metal" } else { device.as_str() };
-    let ears = ears.map(|folder| listen(&folder, audio_device)).transpose()?;
+    let pending_ears = ears.map(|folder| spawn_ears(&folder, audio_device, stt_pause_frames));
     let Some(dir) = model else {
+        let ears = pending_ears.map(PendingEars::wait).transpose()?;
         // With `--answers`, each client in turn is taken to play the next case in that folder, and the stand-in gets
         // it right. That tries everything round the model, end to end, with nothing left to chance.
         let cases = answers.as_deref().map(engine::behave::load).transpose()?;
@@ -180,6 +184,7 @@ fn main() -> Result<()> {
             let mlx_dtype = engine::mlx::ffi::DType::parse(&dtype)?;
             let (config, mlx_model, mlx_vision) = engine::mlx::MlxMind::load_shared(&dir, mlx_dtype)?;
             println!("{} loaded in {:.1} s, {mlx_dtype:?} on MLX", dir.display(), loading.elapsed().as_secs_f64());
+            let ears = pending_ears.map(PendingEars::wait).transpose()?;
             for visit in 1.. {
                 println!("\nwaiting on port {port}");
         let _ = std::io::stdout().flush();
@@ -214,6 +219,7 @@ fn main() -> Result<()> {
     weights.verify_adapter_applied()?;
     let atag = adapter.as_ref().map(|p| format!(" + adapter {}", p.display())).unwrap_or_default();
     println!("{}{atag} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
+    let ears = pending_ears.map(PendingEars::wait).transpose()?;
     // The model stays loaded. Each client that connects gets a conversation of its own, from the start.
     for visit in 1.. {
         println!("\nwaiting on port {port}");
@@ -389,10 +395,22 @@ enum Sound {
     Heard(Vec<f32>),
 }
 
-/// Loads the speech model and starts it listening, by itself: it never waits for Qwen, and Qwen never waits for it.
-/// A word is sent back to the client as soon as it is made out, so the user can see they were heard even while Qwen
-/// is in the middle of a long piece of work.
-fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
+/// Background STT loader handle so `Ears::load` runs concurrently with `Model::load`.
+struct PendingEars {
+    tx: mpsc::Sender<Sound>,
+    loaded: mpsc::Receiver<Result<()>>,
+}
+
+impl PendingEars {
+    fn wait(self) -> Result<mpsc::Sender<Sound>> {
+        self.loaded.recv().context("the ears stopped while loading")??;
+        Ok(self.tx)
+    }
+}
+
+/// Spawns the speech model loader and listener thread immediately without blocking the caller:
+/// it never waits for Qwen, and Qwen never waits for it during startup or inference.
+fn spawn_ears(folder: &Path, device: &str, pause_frames: Option<usize>) -> PendingEars {
     let (to_ears, sounds) = mpsc::channel::<Sound>();
     let (ready, loaded) = mpsc::channel();
     let (folder, device) = (folder.to_path_buf(), device.to_string());
@@ -405,8 +423,17 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
                 return;
             }
         };
+        if let Some(n) = pause_frames {
+            ears.set_pause_frames(n);
+        }
         let _ = ready.send(Ok(()));
-        println!("ears from {} loaded in {:.0} s on {device}; words come out {:.1} s after they are said", folder.display(), start.elapsed().as_secs_f64(), ears.delay);
+        println!(
+            "ears from {} loaded in {:.0} s on {device}; words come out {:.1} s after they are said (pause={} ms)",
+            folder.display(),
+            start.elapsed().as_secs_f64(),
+            ears.delay,
+            ears.pause_frames() * 80
+        );
         let mut client = None;
         // Sound taken in and seconds of work, to say how the ears kept up.
         let (mut heard, mut worked) = (0usize, 0.0);
@@ -484,8 +511,7 @@ fn listen(folder: &Path, device: &str) -> Result<mpsc::Sender<Sound>> {
             }
         }
     });
-    loaded.recv().context("the ears stopped while loading")??;
-    Ok(to_ears)
+    PendingEars { tx: to_ears, loaded }
 }
 
 /// Structured JSONL trace writer for live sessions (`--trace-dir`), flushed after every event so failure patterns
@@ -730,19 +756,25 @@ fn serve<M: Mind>(
     }
     let ears = ears.cloned();
     // The ears hold on to the way into this conversation, so the client leaving has to be said outright.
-    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let left = gone.clone();
-    let lv = local_voice.clone();
+    // Split TCP reading from PNG decoding so `ToEngine::Sound` goes straight to `ears` without waiting
+    // behind full-screen or Retina zoom `decode_png` work, while preserving exact FIFO ordering across
+    // all non-sound events (`Frame`, `Performed`, `Refused`, `Typed`, `ZoomImage`, etc.).
+    let gone = Arc::new(AtomicBool::new(false));
+    let (raw_tx, raw_rx) = mpsc::channel::<(ToEngine, Vec<u8>, f64)>();
+
+    let left_decode = gone.clone();
+    let lv_decode = local_voice.clone();
+    let ears_first = ears.clone();
     std::thread::spawn(move || {
         let mut told = false;
-        let dispatch = |arrived: Arrived, ahead: &mut f64, told: &mut bool| -> bool {
-            match (arrived, &ears) {
+        let dispatch = |arrived: Arrived, ahead: &mut f64, recv_at: f64, told: &mut bool| -> bool {
+            match (arrived, &ears_first) {
                 (Arrived::Clock(at), _) => {
-                    *ahead = start.elapsed().as_secs_f64() - at;
+                    *ahead = recv_at - at;
                     true
                 }
                 (Arrived::VoiceMode(enabled), _) => {
-                    lv.store(enabled, Ordering::Release);
+                    lv_decode.store(enabled, Ordering::Release);
                     true
                 }
                 (Arrived::CanvasMode(enabled), _) => {
@@ -778,17 +810,52 @@ fn serve<M: Mind>(
             }
         };
         if let Some(first) = first_arrived
-            && !dispatch(first, &mut ahead, &mut told)
+            && !dispatch(first, &mut ahead, start.elapsed().as_secs_f64(), &mut told)
         {
-            left.store(true, std::sync::atomic::Ordering::Relaxed);
+            left_decode.store(true, Ordering::Release);
             return;
         }
-        while let Ok(arrived) = receiver.arrived(&mut from_client) {
-            if !dispatch(arrived, &mut ahead, &mut told) {
+        while let Ok((message, picture, recv_at)) = raw_rx.recv() {
+            let Ok(arrived) = receiver.decode(message, picture) else {
+                break;
+            };
+            if !dispatch(arrived, &mut ahead, recv_at, &mut told) {
                 break;
             }
         }
-        left.store(true, std::sync::atomic::Ordering::Relaxed);
+        left_decode.store(true, Ordering::Release);
+    });
+
+    let left_reader = gone.clone();
+    let lv_reader = local_voice.clone();
+    std::thread::spawn(move || {
+        let mut told = false;
+        while !left_reader.load(Ordering::Acquire) {
+            let Ok((message, picture)) = receive::<ToEngine>(&mut from_client) else {
+                break;
+            };
+            match message {
+                ToEngine::Sound => {
+                    if let Some(ears) = &ears {
+                        if ears.send(Sound::Heard(engine::hear::from_bytes(&picture))).is_err() {
+                            break;
+                        }
+                    } else if !std::mem::replace(&mut told, true) {
+                        println!("the client is sending sound, and this engine was started without --ears, so nobody is listening");
+                    }
+                }
+                ToEngine::VoiceMode { enabled } => {
+                    lv_reader.store(enabled, Ordering::Release);
+                }
+                other => {
+                    let recv_at = start.elapsed().as_secs_f64();
+                    if raw_tx.send((other, picture, recv_at)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping `raw_tx` lets the decode worker drain any buffered non-sound frames and then mark `gone = true`.
     });
 
     let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
@@ -824,7 +891,7 @@ fn serve<M: Mind>(
     let now = || start.elapsed().as_secs_f64();
     let mut next = None;
     let mut broken = false;
-    while !gone.load(std::sync::atomic::Ordering::Relaxed) && !broken {
+    while !gone.load(Ordering::Acquire) && !broken {
         // Take in everything that has arrived, then do one piece of work.
         let waiting = match next.take() {
             Some(t) => match rx.recv_timeout(t) {

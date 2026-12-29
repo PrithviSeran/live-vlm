@@ -25,6 +25,8 @@ use std::path::Path;
 pub const RATE: usize = 24_000;
 /// The speech model takes 80 ms at a time.
 pub const CHUNK: usize = 1920;
+/// Default consecutive 80 ms frames with `talking && finished` before emitting `Event::Pause` (3 frames = 240 ms).
+pub const DEFAULT_PAUSE_FRAMES: usize = 3;
 /// Of the model's guesses that nobody will speak for a while, the one its makers use for "they have finished".
 const FINISHED: usize = 2;
 /// Its memory runs out after about twenty minutes of sound. After ten, it starts afresh at the next pause.
@@ -70,8 +72,11 @@ pub struct Ears {
     /// Consecutive 80 ms steps with no active speech and VAD reporting silence.
     quiet_steps: usize,
     /// Consecutive 80 ms steps with `talking && finished` (debounces brief mid-sentence pauses
-    /// before emitting `Event::Pause`; 3 frames = 240 ms).
+    /// before emitting `Event::Pause`).
     pause_steps: usize,
+    /// Threshold of consecutive `talking && finished` 80 ms frames before emitting `Event::Pause`
+    /// (default: [`DEFAULT_PAUSE_FRAMES`] = 3 frames = 240 ms).
+    pause_frames: usize,
     /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`prs[FINISHED] < 0.30`)
     /// and audible mic energy, used to trigger ~160 ms barge-in ahead of `Event::Word`.
     speech_onset_steps: usize,
@@ -89,7 +94,7 @@ impl Ears {
         let device = match device {
             "cpu" => Device::Cpu,
             "metal" => Device::new_metal(0)?,
-            "cuda" => Device::new_cuda(0)?,
+            "cuda" => Device::new_cuda_with_stream(0)?,
             other => bail!("unknown device {other}"),
         };
         let file = folder.join("config.json");
@@ -148,6 +153,7 @@ impl Ears {
             steps: 0,
             quiet_steps: 0,
             pause_steps: 0,
+            pause_frames: DEFAULT_PAUSE_FRAMES,
             speech_onset_steps: 0,
             speech_barge_armed: true,
             delay,
@@ -157,6 +163,16 @@ impl Ears {
         ears.step(&[0.0; CHUNK])?;
         ears.fresh()?;
         Ok(ears)
+    }
+
+    /// Sets how many consecutive 80 ms VAD-finished frames trigger `Event::Pause` (clamped to `>= 1`).
+    pub fn set_pause_frames(&mut self, frames: usize) {
+        self.pause_frames = frames.max(1);
+    }
+
+    /// Returns the configured consecutive 80 ms VAD-finished frame threshold for `Event::Pause`.
+    pub fn pause_frames(&self) -> usize {
+        self.pause_frames
     }
 
     /// Forgets everything heard so far. For a new conversation.
@@ -186,7 +202,7 @@ impl Ears {
             let chunk_rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
             let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
-            let (words, finished_prob) = self.step_tensor(chunk)?;
+            let (words, finished_prob) = self.step_tensor(chunk, 1)?;
             let finished = finished_prob > 0.5;
             if finished_prob < 0.15 && chunk_rms > 0.060 {
                 self.speech_onset_steps += 1;
@@ -201,14 +217,13 @@ impl Ears {
             out.extend(words.into_iter().map(Event::Word));
             if finished && self.talking {
                 self.pause_steps += 1;
-                if self.pause_steps >= 6 {
-                    // `pause_steps` chunks (480 ms) of real silence have already flowed through Kyutai's
-                    // `audio_delay_seconds` lookahead; only flush the small remaining tail so we don't
-                    // inject 560 ms of synthetic zeros into the recurrent state right before the next utterance.
+                if self.pause_steps >= self.pause_frames {
+                    // `pause_steps` chunks of real silence have already flowed through Kyutai's
+                    // `audio_delay_seconds` lookahead; batch the remaining silence flush into a
+                    // single `step_pcm` call to avoid `flush_chunks` redundant encoder launches.
                     let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
-                    for _ in 0..flush_chunks {
-                        out.extend(self.step(&[0.0; CHUNK])?.0.into_iter().map(Event::Word));
-                    }
+                    let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), candle_old::DType::F32, &self.device)?;
+                    out.extend(self.step_tensor(silence, flush_chunks)?.0.into_iter().map(Event::Word));
                     self.talking = false;
                     self.quiet_steps = 0;
                     self.pause_steps = 0;
@@ -254,11 +269,11 @@ impl Ears {
 
     /// One piece of sound through the model: the words that came out, and the VAD "speaker finished" probability.
     fn step(&mut self, chunk: &[f32]) -> Result<(Vec<String>, f32)> {
-        self.step_tensor(Tensor::from_slice(chunk, (1, 1, CHUNK), &self.device)?)
+        self.step_tensor(Tensor::from_slice(chunk, (1, 1, CHUNK), &self.device)?, 1)
     }
 
-    fn step_tensor(&mut self, chunk: Tensor) -> Result<(Vec<String>, f32)> {
-        self.steps += 1;
+    fn step_tensor(&mut self, chunk: Tensor, n_chunks: usize) -> Result<(Vec<String>, f32)> {
+        self.steps += n_chunks;
         let (mut words, mut finished_prob) = (vec![], 1.0f32);
         for message in self.state.step_pcm(chunk, None, &().into(), |_, _, _| ())? {
             match message {

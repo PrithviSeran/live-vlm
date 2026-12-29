@@ -128,7 +128,16 @@ impl Sender {
         self.send_frame(w, at, image, true, None)
     }
 
-    fn send_frame(&mut self, w: &mut impl Write, at: f64, image: &Image, passive: bool, active_app: Option<String>) -> Result<Option<(Update, usize)>> {
+    /// Computes the screen diff and encodes changed squares as PNG without holding any socket lock.
+    /// Pair with [`send`] so microphone audio on a shared `Mutex<TcpStream>` never stalls behind
+    /// motion search or PNG compression.
+    pub fn prepare_frame(
+        &mut self,
+        at: f64,
+        image: &Image,
+        passive: bool,
+        active_app: Option<String>,
+    ) -> Result<Option<(ToEngine, Vec<u8>, Update)>> {
         let update = self.has.frame(image);
         if update.is_empty() {
             return Ok(None);
@@ -142,6 +151,13 @@ impl Sender {
             squares: update.squares.clone(),
             passive,
             active_app,
+        };
+        Ok(Some((message, pixels, update)))
+    }
+
+    fn send_frame(&mut self, w: &mut impl Write, at: f64, image: &Image, passive: bool, active_app: Option<String>) -> Result<Option<(Update, usize)>> {
+        let Some((message, pixels, update)) = self.prepare_frame(at, image, passive, active_app)? else {
+            return Ok(None);
         };
         send(w, &message, &pixels)?;
         Ok(Some((update, pixels.len())))
@@ -180,6 +196,13 @@ pub struct Receiver {
 impl Receiver {
     pub fn arrived(&mut self, r: &mut impl Read) -> Result<Arrived> {
         let (message, picture) = receive::<ToEngine>(r)?;
+        self.decode(message, picture)
+    }
+
+    /// Applies an already-framed `(ToEngine, payload)` packet (including PNG decoding for frames and
+    /// zoom crops). Callers can read raw packets on the TCP thread, route `ToEngine::Sound` directly
+    /// to STT without waiting, and decode PNG-bearing packets on a worker thread in FIFO order.
+    pub fn decode(&mut self, message: ToEngine, picture: Vec<u8>) -> Result<Arrived> {
         Ok(Arrived::Event(match message {
             ToEngine::Sound => return Ok(Arrived::Sound(crate::hear::from_bytes(&picture))),
             ToEngine::Clock { at } => return Ok(Arrived::Clock(at)),
@@ -400,5 +423,30 @@ mod tests {
         assert_eq!(rect.box_1000, [100, 200, 400, 500]);
         assert!(rect.zoomed);
         assert!(*image == crop);
+    }
+
+    #[test]
+    fn prepare_frame_and_decoupled_decode_preserve_exact_screen() {
+        let (mut s, mut r, mut b) = (Sender::default(), Receiver::default(), vec![]);
+        let f0 = screen(40, 50, 60);
+        let f1 = screen(64, 62, 60);
+        let (m0, p0, u0) = s.prepare_frame(0.5, &f0, false, Some("Safari".into())).unwrap().unwrap();
+        assert_eq!(u0.squares.len(), 64);
+        send(&mut b, &m0, &p0).unwrap();
+        assert!(s.prepare_frame(0.6, &f0, false, Some("Safari".into())).unwrap().is_none());
+        let (m1, p1, _) = s.prepare_frame(1.0, &f1, true, None).unwrap().unwrap();
+        send(&mut b, &m1, &p1).unwrap();
+
+        let mut from = &b[..];
+        let (raw0, pix0) = receive::<ToEngine>(&mut from).unwrap();
+        let Arrived::FrameWithApp { frame: got0, active_app } = r.decode(raw0, pix0).unwrap() else {
+            panic!("expected FrameWithApp");
+        };
+        assert!(got0.at == 0.5 && *got0.image == f0 && active_app.as_deref() == Some("Safari"));
+        let (raw1, pix1) = receive::<ToEngine>(&mut from).unwrap();
+        let Arrived::PassiveFrame(got1) = r.decode(raw1, pix1).unwrap() else {
+            panic!("expected PassiveFrame");
+        };
+        assert!(got1.at == 1.0 && *got1.image == f1);
     }
 }

@@ -312,9 +312,11 @@ fn main() -> Result<()> {
             let _ = cv.update_dims((image.width, image.height), cap, (width, height));
         }
         let t = Instant::now();
-        // Nothing is sent for a picture the engine already has.
+        // Diff + PNG encode runs unlocked so 80 ms mic packets never stall on the TCP mutex.
         let app = if kind == "screen" { act::active_app() } else { None };
-        let Some((update, size)) = sender.frame_with_app(&mut *line.stream.lock().unwrap(), at, &image, app)? else { continue };
+        let Some((message, pixels, update)) = sender.prepare_frame(at, &image, false, app)? else { continue };
+        let size = pixels.len();
+        send(&mut *line.stream.lock().unwrap(), &message, &pixels)?;
         next = start.elapsed().as_secs_f64() + 1.0 / fps;
         // The first frame is the whole screen, and is reported by itself.
         if first.is_none() {

@@ -11,7 +11,8 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut ears, mut file, mut device, mut repeat_after) = (PathBuf::from("assets/stt"), None, "cpu".to_string(), 0usize);
+    let (mut ears, mut file, mut device, mut repeat_after, mut pause_frames) =
+        (PathBuf::from("assets/stt"), None, "cpu".to_string(), 0usize, None::<usize>);
     while let Some(a) = args.next() {
         let value = args.next().with_context(|| format!("{a} needs a value"))?;
         match a.as_str() {
@@ -19,6 +20,7 @@ fn main() -> Result<()> {
             "--wav" => file = Some(value),
             "--device" => device = value,
             "--repeat-after" => repeat_after = value.parse()?,
+            "--pause-frames" => pause_frames = Some(value.parse()?),
             _ => bail!("unknown option {a}"),
         }
     }
@@ -34,7 +36,16 @@ fn main() -> Result<()> {
     sound.resize(sound.len() + 3 * RATE, 0.0);
     let start = Instant::now();
     let mut ears = Ears::load(&ears, &device)?;
-    println!("loaded in {:.1} s on {device}; words come out {:.1} s after they are said", start.elapsed().as_secs_f64(), ears.delay);
+    if let Some(n) = pause_frames {
+        ears.set_pause_frames(n);
+    }
+    println!(
+        "loaded in {:.1} s on {device}; words come out {:.1} s after they are said (pause_frames={} = {} ms)",
+        start.elapsed().as_secs_f64(),
+        ears.delay,
+        ears.pause_frames(),
+        ears.pause_frames() * 80
+    );
     let (mut worst, mut total) = (0.0f64, 0.0);
     for (n, chunk) in sound.chunks(CHUNK).enumerate() {
         let before = Instant::now();
