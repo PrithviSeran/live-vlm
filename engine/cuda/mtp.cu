@@ -572,6 +572,7 @@ __global__ void verify_attn_prep_v_kernel(
     }
 }
 
+// Coalesced 1-warp-per-group multi-query indexer scorer: reads each `index_slab[g]` ONCE across all V queries.
 __global__ void verify_attn_indexer_score_v_kernel(
     const MtpVerifyParams* __restrict__ params,
     const float* __restrict__ sq,
@@ -584,26 +585,65 @@ __global__ void verify_attn_indexer_score_v_kernel(
     int score_stride,
     int v_tokens
 ) {
-    const int t = blockIdx.y;
-    if (t >= v_tokens) return;
-    const int complete = (params->past_len + t + 1) / group;
-    if (complete <= max_groups) return;
+    const int past_len = params->past_len;
+    const int complete_max = (past_len + v_tokens) / group;
+    if (complete_max <= max_groups) return;
 
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    float* s_sq = reinterpret_cast<float*>(smem_raw);
+    const int total_sq = v_tokens * search_heads * search_dim;
+    const int tid = threadIdx.x;
+    if ((total_sq & 3) == 0 && qwen4::is_aligned16(sq)) {
+        const int n4 = total_sq >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(sq);
+        float4* dst4 = reinterpret_cast<float4*>(s_sq);
+        for (int i = tid; i < n4; i += blockDim.x) dst4[i] = src4[i];
+    } else {
+        for (int i = tid; i < total_sq; i += blockDim.x) s_sq[i] = sq[i];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int global_warp = blockIdx.x * 8 + warp;
+    const int total_warps = gridDim.x * 8;
     const float scale = rsqrtf(static_cast<float>(search_dim));
-    const float* sq_t = sq + static_cast<size_t>(t) * search_heads * search_dim;
-    float* sc_t = scores_out + static_cast<size_t>(t) * score_stride;
+    const bool vec4 = ((search_dim & 3) == 0) && qwen4::is_aligned16(index_slab);
+    const int n4 = search_dim >> 2;
 
-    const int stride = gridDim.x * blockDim.x;
-    for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < complete; g += stride) {
+    for (int g = global_warp; g < complete_max; g += total_warps) {
         const float* key = index_slab + static_cast<size_t>(g) * search_dim;
-        float total = 0.0f;
-        for (int h = 0; h < search_heads; ++h) {
-            const float* qh = sq_t + static_cast<size_t>(h) * search_dim;
-            float dot = 0.0f;
-            for (int d = 0; d < search_dim; ++d) dot = fmaf(qh[d], key[d], dot);
-            if (dot > 0.0f) total += dot;
+
+        if (vec4 && n4 <= 32) {
+            const float4 kv = (lane < n4) ? reinterpret_cast<const float4*>(key)[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int t = 0; t < v_tokens; ++t) {
+                const int complete_t = (past_len + t + 1) / group;
+                if (complete_t <= max_groups || g >= complete_t) continue;
+                float total = 0.0f;
+                for (int sh = 0; sh < search_heads; ++sh) {
+                    const float4* q4 = reinterpret_cast<const float4*>(
+                        s_sq + (static_cast<size_t>(t) * search_heads + sh) * search_dim
+                    );
+                    float dot = 0.0f;
+                    if (lane < n4) {
+                        const float4 qv = q4[lane];
+                        dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+                    }
+                    dot = qwen4::warp_reduce_sum(dot);
+                    if (lane == 0 && dot > 0.0f) total += dot;
+                }
+                if (lane == 0) scores_out[static_cast<size_t>(t) * score_stride + g] = total * scale;
+            }
+        } else {
+            for (int t = 0; t < v_tokens; ++t) {
+                const int complete_t = (past_len + t + 1) / group;
+                if (complete_t <= max_groups || g >= complete_t) continue;
+                const float total = qwen4::attn_indexer_score_group(
+                    s_sq + static_cast<size_t>(t) * search_heads * search_dim, key, search_heads, search_dim, lane
+                );
+                if (lane == 0) scores_out[static_cast<size_t>(t) * score_stride + g] = total * scale;
+            }
         }
-        sc_t[g] = total * scale;
     }
 }
 
@@ -644,21 +684,155 @@ __global__ void verify_attn_sparse_splitk_v_kernel(
     int max_groups,
     int v_tokens
 ) {
+    constexpr int TILE_KV = qwen4::attn_tile_kv<T>();
     const int split = blockIdx.x;
     const int kvh = blockIdx.y;
-    const int t = blockIdx.z;
-    if (t >= v_tokens) return;
+    const int tz = blockIdx.z;
+    if (tz >= v_tokens) return;
 
-    const int kv_len = params->past_len + t + 1;
-    const int complete = kv_len / group;
-    const int tail_len = kv_len % group;
-    const bool is_sparse = complete > max_groups;
-    const int attended = is_sparse ? (max_groups * group + tail_len) : kv_len;
+    const int past_len = params->past_len;
+    const int kv_len_max = past_len + v_tokens;
+    const int complete_max = kv_len_max / group;
+    const bool dense_shared = (complete_max <= max_groups) && (v_tokens <= 4);
 
     const int share = heads / kv_heads;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int qh = kvh * share + warp;
+    const float scale = rsqrtf(static_cast<float>(dim));
+    const bool use_vec8 = (sizeof(T) == 2) && ((dim & 7) == 0)
+        && qwen4::is_aligned16(k_slab) && qwen4::is_aligned16(v_slab);
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    T* s_k = reinterpret_cast<T*>(smem_raw);
+    T* s_v = s_k + static_cast<size_t>(TILE_KV) * dim;
+
+    if (dense_shared) {
+        // Shared-KV dense path: blockIdx.z == 0 handles all V <= 4 queries in a single K/V pass!
+        if (tz != 0) return;
+
+        const int per_split = (kv_len_max + qwen4::ATTN_NUM_SPLITS - 1) / qwen4::ATTN_NUM_SPLITS;
+        const int start_i = split * per_split;
+        const int end_i = (start_i + per_split < kv_len_max) ? (start_i + per_split) : kv_len_max;
+
+        if (start_i >= end_i) {
+            for (int t = 0; t < v_tokens; ++t) {
+                const size_t sb = (static_cast<size_t>(t) * qwen4::ATTN_NUM_SPLITS + split) * heads + qh;
+                if (lane == 0) partial_lse[sb] = -INFINITY;
+                for (int d = lane; d < dim; d += 32) partial_out[sb * dim + d] = 0.0f;
+            }
+            return;
+        }
+
+        float q_reg[4][8];
+        float acc[4][8];
+        float m_val[4];
+        float l_val[4];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            m_val[t] = -INFINITY;
+            l_val[t] = 0.0f;
+            const T* qp = (t < v_tokens) ? (q + (static_cast<size_t>(t) * heads + qh) * dim) : nullptr;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int d = lane + m * 32;
+                q_reg[t][m] = (t < v_tokens && d < dim) ? qwen4::to_f32(qp[d]) : 0.0f;
+                acc[t][m] = 0.0f;
+            }
+        }
+
+        for (int tile_start = start_i; tile_start < end_i; tile_start += TILE_KV) {
+            const int tile_cnt = (tile_start + TILE_KV <= end_i) ? TILE_KV : (end_i - tile_start);
+            if constexpr (sizeof(T) == 2) {
+                if (use_vec8) {
+                    const int n8 = dim >> 3;
+                    const int total_vec = tile_cnt * n8;
+                    for (int elem = threadIdx.x; elem < total_vec; elem += blockDim.x) {
+                        const int r = elem / n8;
+                        const int d8 = elem - r * n8;
+                        const int tok = tile_start + r;
+                        const size_t kv_base = (static_cast<size_t>(tok) * kv_heads + kvh) * dim;
+                        reinterpret_cast<uint4*>(s_k + static_cast<size_t>(r) * dim)[d8] =
+                            reinterpret_cast<const uint4*>(k_slab + kv_base)[d8];
+                        reinterpret_cast<uint4*>(s_v + static_cast<size_t>(r) * dim)[d8] =
+                            reinterpret_cast<const uint4*>(v_slab + kv_base)[d8];
+                    }
+                } else {
+                    for (int idx = threadIdx.x; idx < tile_cnt * dim; idx += blockDim.x) {
+                        const int r = idx / dim;
+                        const int d = idx - r * dim;
+                        const int tok = tile_start + r;
+                        const size_t kv_off = (static_cast<size_t>(tok) * kv_heads + kvh) * dim + d;
+                        s_k[idx] = k_slab[kv_off];
+                        s_v[idx] = v_slab[kv_off];
+                    }
+                }
+            } else {
+                for (int idx = threadIdx.x; idx < tile_cnt * dim; idx += blockDim.x) {
+                    const int r = idx / dim;
+                    const int d = idx - r * dim;
+                    const int tok = tile_start + r;
+                    const size_t kv_off = (static_cast<size_t>(tok) * kv_heads + kvh) * dim + d;
+                    s_k[idx] = k_slab[kv_off];
+                    s_v[idx] = v_slab[kv_off];
+                }
+            }
+            __syncthreads();
+
+            for (int r = 0; r < tile_cnt; ++r) {
+                const int tok = tile_start + r;
+                const T* kr = s_k + static_cast<size_t>(r) * dim;
+                const T* vr = s_v + static_cast<size_t>(r) * dim;
+                float k_reg[8];
+                float v_reg[8];
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int d = lane + m * 32;
+                    k_reg[m] = (d < dim) ? qwen4::to_f32(kr[d]) : 0.0f;
+                    v_reg[m] = (d < dim) ? qwen4::to_f32(vr[d]) : 0.0f;
+                }
+                for (int t = 0; t < v_tokens; ++t) {
+                    if (tok > past_len + t) continue;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        dot = fmaf(q_reg[t][m], k_reg[m], dot);
+                    }
+                    const float score = qwen4::warp_reduce_sum(dot) * scale;
+                    const float m_new = fmaxf(m_val[t], score);
+                    const float alpha = (m_val[t] == -INFINITY) ? 0.0f : expf(m_val[t] - m_new);
+                    const float p = expf(score - m_new);
+                    l_val[t] = fmaf(l_val[t], alpha, p);
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        acc[t][m] = fmaf(acc[t][m], alpha, p * v_reg[m]);
+                    }
+                    m_val[t] = m_new;
+                }
+            }
+            __syncthreads();
+        }
+
+        for (int t = 0; t < v_tokens; ++t) {
+            const size_t sb = (static_cast<size_t>(t) * qwen4::ATTN_NUM_SPLITS + split) * heads + qh;
+            if (lane == 0) partial_lse[sb] = (l_val[t] > 0.0f) ? (m_val[t] + logf(l_val[t])) : -INFINITY;
+            const float inv_l = (l_val[t] > 0.0f) ? (1.0f / l_val[t]) : 0.0f;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int d = lane + m * 32;
+                if (d < dim) partial_out[sb * dim + d] = acc[t][m] * inv_l;
+            }
+        }
+        return;
+    }
+
+    // Sparse path (or v_tokens > 4): per-token vectorized uint4 + TILE_KV loop.
+    const int t = tz;
+    const int kv_len = past_len + t + 1;
+    const int complete = kv_len / group;
+    const int tail_len = kv_len % group;
+    const bool is_sparse = complete > max_groups;
+    const int attended = is_sparse ? (max_groups * group + tail_len) : kv_len;
 
     const int per_split = (attended + qwen4::ATTN_NUM_SPLITS - 1) / qwen4::ATTN_NUM_SPLITS;
     const int start_i = split * per_split;
@@ -680,11 +854,6 @@ __global__ void verify_attn_sparse_splitk_v_kernel(
         q_reg[m] = (d < dim) ? qwen4::to_f32(q_ptr[d]) : 0.0f;
     }
 
-    extern __shared__ float smem[];
-    float* s_k = smem;
-    float* s_v = smem + qwen4::ATTN_TILE_KV * dim;
-
-    const float scale = rsqrtf(static_cast<float>(dim));
     const int tail_start = complete * group;
     const int sparse_sel_tokens = max_groups * group;
 
@@ -692,30 +861,64 @@ __global__ void verify_attn_sparse_splitk_v_kernel(
     float l_val = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int tile_start = start_i; tile_start < end_i; tile_start += qwen4::ATTN_TILE_KV) {
-        const int tile_cnt = (tile_start + qwen4::ATTN_TILE_KV <= end_i) ? qwen4::ATTN_TILE_KV : (end_i - tile_start);
-        for (int idx = threadIdx.x; idx < tile_cnt * dim; idx += blockDim.x) {
-            const int r = idx / dim;
-            const int d = idx % dim;
-            const int a_pos = tile_start + r;
-            const int tok = !is_sparse
-                ? a_pos
-                : ((a_pos < sparse_sel_tokens) ? (sel_t[a_pos / group] * group + (a_pos % group))
-                                               : (tail_start + (a_pos - sparse_sel_tokens)));
-            const size_t kv_off = (static_cast<size_t>(tok) * kv_heads + kvh) * dim + d;
-            s_k[idx] = qwen4::to_f32(k_slab[kv_off]);
-            s_v[idx] = qwen4::to_f32(v_slab[kv_off]);
+    for (int tile_start = start_i; tile_start < end_i; tile_start += TILE_KV) {
+        const int tile_cnt = (tile_start + TILE_KV <= end_i) ? TILE_KV : (end_i - tile_start);
+        if constexpr (sizeof(T) == 2) {
+            if (use_vec8) {
+                const int n8 = dim >> 3;
+                const int total_vec = tile_cnt * n8;
+                for (int elem = threadIdx.x; elem < total_vec; elem += blockDim.x) {
+                    const int r = elem / n8;
+                    const int d8 = elem - r * n8;
+                    const int a_pos = tile_start + r;
+                    const int tok = !is_sparse
+                        ? a_pos
+                        : ((a_pos < sparse_sel_tokens) ? (sel_t[a_pos / group] * group + (a_pos % group))
+                                                       : (tail_start + (a_pos - sparse_sel_tokens)));
+                    const size_t kv_base = (static_cast<size_t>(tok) * kv_heads + kvh) * dim;
+                    reinterpret_cast<uint4*>(s_k + static_cast<size_t>(r) * dim)[d8] =
+                        reinterpret_cast<const uint4*>(k_slab + kv_base)[d8];
+                    reinterpret_cast<uint4*>(s_v + static_cast<size_t>(r) * dim)[d8] =
+                        reinterpret_cast<const uint4*>(v_slab + kv_base)[d8];
+                }
+            } else {
+                for (int idx = threadIdx.x; idx < tile_cnt * dim; idx += blockDim.x) {
+                    const int r = idx / dim;
+                    const int d = idx - r * dim;
+                    const int a_pos = tile_start + r;
+                    const int tok = !is_sparse
+                        ? a_pos
+                        : ((a_pos < sparse_sel_tokens) ? (sel_t[a_pos / group] * group + (a_pos % group))
+                                                       : (tail_start + (a_pos - sparse_sel_tokens)));
+                    const size_t kv_off = (static_cast<size_t>(tok) * kv_heads + kvh) * dim + d;
+                    s_k[idx] = k_slab[kv_off];
+                    s_v[idx] = v_slab[kv_off];
+                }
+            }
+        } else {
+            for (int idx = threadIdx.x; idx < tile_cnt * dim; idx += blockDim.x) {
+                const int r = idx / dim;
+                const int d = idx - r * dim;
+                const int a_pos = tile_start + r;
+                const int tok = !is_sparse
+                    ? a_pos
+                    : ((a_pos < sparse_sel_tokens) ? (sel_t[a_pos / group] * group + (a_pos % group))
+                                                   : (tail_start + (a_pos - sparse_sel_tokens)));
+                const size_t kv_off = (static_cast<size_t>(tok) * kv_heads + kvh) * dim + d;
+                s_k[idx] = k_slab[kv_off];
+                s_v[idx] = v_slab[kv_off];
+            }
         }
         __syncthreads();
 
         for (int r = 0; r < tile_cnt; ++r) {
-            const float* kr = s_k + r * dim;
-            const float* vr = s_v + r * dim;
+            const T* kr = s_k + static_cast<size_t>(r) * dim;
+            const T* vr = s_v + static_cast<size_t>(r) * dim;
             float dot = 0.0f;
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 const int d = lane + m * 32;
-                if (d < dim) dot = fmaf(q_reg[m], kr[d], dot);
+                if (d < dim) dot = fmaf(q_reg[m], qwen4::to_f32(kr[d]), dot);
             }
             const float score = qwen4::warp_reduce_sum(dot) * scale;
             const float m_new = fmaxf(m_val, score);
@@ -725,7 +928,7 @@ __global__ void verify_attn_sparse_splitk_v_kernel(
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
                 const int d = lane + m * 32;
-                if (d < dim) acc[m] = fmaf(acc[m], alpha, p * vr[d]);
+                if (d < dim) acc[m] = fmaf(acc[m], alpha, p * qwen4::to_f32(vr[d]));
             }
             m_val = m_new;
         }
@@ -754,32 +957,45 @@ __global__ void verify_attn_combine_gate_v_kernel(
 ) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
-    const int d = threadIdx.x;
-    if (t >= v_tokens || d >= dim) return;
+    if (t >= v_tokens) return;
 
     const size_t t_base = static_cast<size_t>(t) * qwen4::ATTN_NUM_SPLITS * heads;
+    __shared__ float s_lse[qwen4::ATTN_NUM_SPLITS];
+    __shared__ float s_w[qwen4::ATTN_NUM_SPLITS];
 
-    float m_max = -INFINITY;
-    for (int s = 0; s < qwen4::ATTN_NUM_SPLITS; ++s) {
-        const float lse = partial_lse[t_base + static_cast<size_t>(s) * heads + h];
-        if (lse > m_max) m_max = lse;
+    float lmax = -INFINITY;
+    for (int s = threadIdx.x; s < qwen4::ATTN_NUM_SPLITS; s += blockDim.x) {
+        const float v = partial_lse[t_base + static_cast<size_t>(s) * heads + h];
+        s_lse[s] = v;
+        lmax = fmaxf(lmax, v);
     }
+    const float max_l = qwen4::block_reduce_max(lmax);
 
-    float denom = 0.0f;
-    float acc = 0.0f;
-    if (m_max > -INFINITY) {
-        for (int s = 0; s < qwen4::ATTN_NUM_SPLITS; ++s) {
-            const size_t idx = t_base + static_cast<size_t>(s) * heads + h;
-            const float lse = partial_lse[idx];
-            if (lse > -INFINITY) {
-                const float w = expf(lse - m_max);
-                denom += w;
-                acc = fmaf(w, partial_out[idx * dim + d], acc);
-            }
+    float lsum = 0.0f;
+    for (int s = threadIdx.x; s < qwen4::ATTN_NUM_SPLITS; s += blockDim.x) {
+        const float v = s_lse[s];
+        const float w = (v > -INFINITY && isfinite(max_l)) ? expf(v - max_l) : 0.0f;
+        s_w[s] = w;
+        lsum += w;
+    }
+    const float sum_w = qwen4::block_reduce_sum(lsum);
+    const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+    for (int s = threadIdx.x; s < qwen4::ATTN_NUM_SPLITS; s += blockDim.x) {
+        s_w[s] *= inv;
+    }
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    if (d >= dim) return;
+
+    float attn_val = 0.0f;
+    for (int s = 0; s < qwen4::ATTN_NUM_SPLITS; ++s) {
+        const float w = s_w[s];
+        if (w > 0.0f) {
+            attn_val = fmaf(w, partial_out[(t_base + static_cast<size_t>(s) * heads + h) * dim + d], attn_val);
         }
     }
 
-    const float attn_val = (denom > 0.0f) ? (acc / denom) : 0.0f;
     const T* p_row = proj + static_cast<size_t>(t) * proj_cols;
     const float gate = qwen4::sigmoid_f32(qwen4::to_f32(p_row[static_cast<size_t>(h) * 2 * dim + dim + d]));
     out[(static_cast<size_t>(t) * heads + h) * dim + d] = qwen4::from_f32<T>(attn_val * gate);
@@ -1986,7 +2202,8 @@ int launch_verify_attn_v(
     );
     QWEN4_CUDA_CHECK_LAST();
 
-    verify_attn_indexer_score_v_kernel<<<dim3(MTP_SCORE_BLOCKS, v_tokens), 256, 0, stream>>>(
+    const size_t score_smem = static_cast<size_t>(v_tokens) * search_heads * search_dim * sizeof(float);
+    verify_attn_indexer_score_v_kernel<<<MTP_SCORE_BLOCKS, 256, score_smem, stream>>>(
         params, scratch_sq, index_slab, scratch_scores,
         search_heads, search_dim, group, max_groups, score_stride, v_tokens
     );
@@ -1998,7 +2215,7 @@ int launch_verify_attn_v(
     QWEN4_CUDA_CHECK_LAST();
 
     const int split_threads = (heads / kv_heads) * 32;
-    const size_t smem_bytes = static_cast<size_t>(2 * qwen4::ATTN_TILE_KV * dim) * sizeof(float);
+    const size_t smem_bytes = static_cast<size_t>(2 * qwen4::attn_tile_kv<T>() * dim) * sizeof(T);
     verify_attn_sparse_splitk_v_kernel<T><<<dim3(qwen4::ATTN_NUM_SPLITS, kv_heads, v_tokens), split_threads, smem_bytes, stream>>>(
         params, scratch_q, k_slab, v_slab, scratch_sel, scratch_lse, scratch_part_out,
         heads, kv_heads, dim, group, max_groups, v_tokens
