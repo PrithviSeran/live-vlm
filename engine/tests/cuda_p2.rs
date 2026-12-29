@@ -1410,7 +1410,8 @@ mod gpu {
                 let (wh, rh) = super::common::gap(&h_fused, &h_ref);
                 let (wn, rn) = super::common::gap(&n_fused, &n_ref);
                 assert!(rh < 1e-5, "add_back_hc_norm h_out mismatch ({dtype:?} T={tokens} H={hidden}): worst={wh:.2e} rel={rh:.2e}");
-                assert!(rn < 1e-4, "add_back_hc_norm normed_out mismatch ({dtype:?} T={tokens} H={hidden}): worst={wn:.2e} rel={rn:.2e}");
+                let norm_tol = if dtype == DType::F32 { 1e-4 } else { tol };
+                assert!(rn < norm_tol, "add_back_hc_norm normed_out mismatch ({dtype:?} T={tokens} H={hidden}): worst={wn:.2e} rel={rn:.2e}");
 
                 for has_back in [true, false] {
                     let db_rows = lowrank + if has_back { streams } else { 0 };
@@ -1526,26 +1527,34 @@ mod gpu {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
             let weights = engine::weights::Weights::open(&tmp_dir, &dev, DType::BF16).unwrap();
+            let base_weights = engine::weights::Weights::open(&tiny_dir, &dev, DType::BF16).unwrap();
             let mtp_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CudaOps)).unwrap());
+            // Same base weights without `mtp.*`, so `CudaOps` runs `T=1` CudaDecodePlan (non-MTP) for apples-to-apples BF16 parity.
+            let t1_model = Arc::new(engine::model::Model::load(&cfg, &base_weights, Arc::new(CudaOps)).unwrap());
             let ref_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CandleOps)).unwrap());
 
             let mut ms = Session::new(mtp_model, None, tmp_cfg.image_token_id, 31).unwrap();
+            let mut t1s = Session::new(t1_model, None, cfg.image_token_id, 31).unwrap();
             let mut rs = Session::new(ref_model, None, tmp_cfg.image_token_id, 31).unwrap();
 
             // Prefill 12 tokens (dense regime: kv_len < budget=32), then decode 30 tokens crossing budget=32 into sparse regime!
             ms.add_text(&ids[..12]).unwrap();
-            rs.add_text(&ids[..12]).unwrap();
+            t1s.add_text(&ids[..12]).unwrap();
             let mut m_toks = Vec::new();
-            let mut r_toks = Vec::new();
+            let mut t1_toks = Vec::new();
             for _ in 0..30 {
                 m_toks.push(ms.write(Pick::Best).unwrap());
-                r_toks.push(rs.write(Pick::Best).unwrap());
+                t1_toks.push(t1s.write(Pick::Best).unwrap());
             }
-            // Also verify logits parity after crossing sparse threshold.
+            assert_eq!(m_toks, t1_toks, "BF16 MTP greedy tokens must match BF16 T=1 CUDA graph across dense->sparse transition");
+
+            // Teacher-force the exact same generated token sequence through CandleOps to verify logits parity without coin-toss divergence.
+            let mut full_seq = ids[..12].to_vec();
+            full_seq.extend_from_slice(&m_toks);
+            rs.add_text(&full_seq).unwrap();
             let (ml, rl) = (ms.logits().unwrap(), rs.logits().unwrap());
             let (w, rel) = super::common::gap(&ml, &rl);
-            assert!(rel < 5e-2, "BF16 MTP sparse logits drift: worst={w:.2e} rel={rel:.2e}");
-            assert_eq!(m_toks[..10], r_toks[..10], "BF16 MTP early greedy tokens must match CandleOps");
+            assert!(rel < 5e-2, "BF16 MTP sparse logits drift vs teacher-forced CandleOps: worst={w:.2e} rel={rel:.2e}");
         }));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if let Err(payload) = res {

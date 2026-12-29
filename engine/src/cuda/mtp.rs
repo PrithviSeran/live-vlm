@@ -246,6 +246,10 @@ impl CudaMtpPlan {
             v_tokens * hidden.max(max_moe_inner) * dtype_bytes <= 48 * 1024,
             "verify MoE SMEM exceeds 48 KB for v_tokens={v_tokens} hidden={hidden} inner={max_moe_inner} dtype={dtype:?}"
         );
+        ensure!(
+            v_tokens * max_attn_sq * 4 <= 48 * 1024,
+            "verify attn indexer SMEM exceeds 48 KB for v_tokens={v_tokens} max_attn_sq={max_attn_sq}"
+        );
 
         let mut arena = ScratchArena::default();
         let (p_inv_axis, p_inv_freq) = arena.upload_inv_freq(&dev, &spec.inv_freq)?;

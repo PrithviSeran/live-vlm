@@ -135,11 +135,11 @@ __global__ void stream_mix_hc_norm_kernel(
 // Computes h_new = streams_in + out_in * back_in (written to h_out), and normed_out = rmsnorm(h_new) * norm_scale.
 template <typename T>
 __global__ void add_back_hc_norm_kernel(
-    const T* __restrict__ streams_in,
+    const T* streams_in,
     const T* __restrict__ out_in,
     const T* __restrict__ back_in,
     const float* __restrict__ norm_scale,
-    T* __restrict__ h_out,
+    T* h_out,
     T* __restrict__ normed_out,
     int hidden,
     int streams,
@@ -838,10 +838,10 @@ __global__ void stream_mix_sigmoid_mean_kernel(
 
 template <typename T>
 __global__ void add_back_kernel(
-    const T* __restrict__ streams_in,
+    const T* streams_in,
     const T* __restrict__ out_in,
     const T* __restrict__ back_in,
-    T* __restrict__ dst,
+    T* dst,
     int hidden,
     int streams
 ) {
@@ -978,6 +978,7 @@ int launch_stream_mix_verify_v(
     QWEN4_CUDA_CHECK_LAST();
 
     const size_t up_smem = static_cast<size_t>(tokens) * static_cast<size_t>(lowrank) * sizeof(T);
+    if (up_smem > 48u * 1024u) return static_cast<int>(cudaErrorInvalidValue);
     const bool fast4x8 = (sizeof(T) == 2) && (streams == 4) && ((lowrank & 63) == 0)
         && ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u);
     if (fast4x8) {

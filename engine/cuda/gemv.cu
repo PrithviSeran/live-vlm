@@ -109,6 +109,12 @@ __global__ void gemv_bf16_nk_kernel(
                     const uint4 w1r = __ldg(w1 + i);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                     const __nv_bfloat162* w1_2 = reinterpret_cast<const __nv_bfloat162*>(&w1r);
+                    float2 w0f[4], w1f[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        w0f[c] = __bfloat1622float2(w0_2[c]);
+                        w1f[c] = __bfloat1622float2(w1_2[c]);
+                    }
                     for (int t = 0; t < mt; ++t) {
                         const uint4 xr = sx8[static_cast<size_t>(t) * K8 + i];
                         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
@@ -117,10 +123,8 @@ __global__ void gemv_bf16_nk_kernel(
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
                             const float2 xf = __bfloat1622float2(x2[c]);
-                            const float2 w0f = __bfloat1622float2(w0_2[c]);
-                            const float2 w1f = __bfloat1622float2(w1_2[c]);
-                            a0 = fmaf(xf.x, w0f.x, a0); a0 = fmaf(xf.y, w0f.y, a0);
-                            a1 = fmaf(xf.x, w1f.x, a1); a1 = fmaf(xf.y, w1f.y, a1);
+                            a0 = fmaf(xf.x, w0f[c].x, a0); a0 = fmaf(xf.y, w0f[c].y, a0);
+                            a1 = fmaf(xf.x, w1f[c].x, a1); a1 = fmaf(xf.y, w1f[c].y, a1);
                         }
                         acc0[t] = a0;
                         acc1[t] = a1;
@@ -131,6 +135,9 @@ __global__ void gemv_bf16_nk_kernel(
                 for (int i = lane; i < n8; i += 32) {
                     const uint4 w0r = __ldg(w0 + i);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
+                    float2 w0f[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) w0f[c] = __bfloat1622float2(w0_2[c]);
                     for (int t = 0; t < mt; ++t) {
                         const uint4 xr = sx8[static_cast<size_t>(t) * K8 + i];
                         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
@@ -138,8 +145,7 @@ __global__ void gemv_bf16_nk_kernel(
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
                             const float2 xf = __bfloat1622float2(x2[c]);
-                            const float2 w0f = __bfloat1622float2(w0_2[c]);
-                            a0 = fmaf(xf.x, w0f.x, a0); a0 = fmaf(xf.y, w0f.y, a0);
+                            a0 = fmaf(xf.x, w0f[c].x, a0); a0 = fmaf(xf.y, w0f[c].y, a0);
                         }
                         acc0[t] = a0;
                     }

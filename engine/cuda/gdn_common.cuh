@@ -257,6 +257,7 @@ __device__ __forceinline__ void gdn_rank1_step_16x32(
                 if (has_v1) y_dst[v0 + 1] = sy;
             }
         }
+        __syncthreads();
     }
 }
 

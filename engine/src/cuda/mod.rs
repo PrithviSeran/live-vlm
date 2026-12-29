@@ -1209,6 +1209,7 @@ pub fn stream_mix_verify_v(
     ensure!((1..=8).contains(&tokens) && wide == streams * hidden, "stream_mix_verify_v shape mismatch");
     let db_rows = lowrank + if has_back { streams } else { 0 };
     ensure!(down_and_back.dims() == [db_rows, wide] && up.dims() == [wide, lowrank], "stream_mix_verify_v weight shape mismatch");
+    ensure!(norm_scale.dims() == [streams, hidden] || norm_scale.dims() == [wide], "stream_mix_verify_v scale shape mismatch");
 
     let ((xs, xl), (ns, nl), (dbs, dbl), (us, ul)) = (
         x.storage_and_layout(), norm_scale.storage_and_layout(),
