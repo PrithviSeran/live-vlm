@@ -301,6 +301,9 @@ impl Mind for Folded {
     fn mark(&mut self) -> Self::Mark {
         self.0.mark()
     }
+    fn unmark(&mut self, mark: Self::Mark) {
+        self.0.unmark(mark)
+    }
     fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
         self.0.back(to)
     }
@@ -394,6 +397,9 @@ impl Mind for Watched {
     }
     fn mark(&mut self) -> Self::Mark {
         self.0.mark()
+    }
+    fn unmark(&mut self, mark: Self::Mark) {
+        self.0.unmark(mark)
     }
     fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
         self.0.back(to)

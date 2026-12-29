@@ -832,7 +832,14 @@ impl CudaDecodePlan {
                         let keep = (n.kernel_size - 1) * n.dilation;
                         let past_off = state.layout.ngram_conv_offset.expect("ngram_conv slot");
                         let past_ptr = if keep > 0 { (act_base + past_off as u64) as *mut c_void } else { std::ptr::null_mut() };
-                        let past_out_ptr = if keep > 0 { p_ngram_past_tmp as *mut c_void } else { std::ptr::null_mut() };
+                        let in_place = keep > 0 && keep <= 16;
+                        let past_out_ptr = if keep == 0 {
+                            std::ptr::null_mut()
+                        } else if in_place {
+                            past_ptr
+                        } else {
+                            p_ngram_past_tmp as *mut c_void
+                        };
                         let rc = unsafe {
                             super::qwen4_ngram(
                                 dtype, cur_h as *const c_void, p_ngram_k as *const c_void, p_ngram_v as *const c_void,
@@ -844,7 +851,7 @@ impl CudaDecodePlan {
                             )
                         };
                         check_cuda(rc, "graph_ngram")?;
-                        if keep > 0 {
+                        if keep > 0 && !in_place {
                             memcpy_d2d_async(past_ptr, past_out_ptr as *const c_void, state.layout.ngram_conv_bytes, raw_stream)?;
                         }
                         let rc_add = unsafe {

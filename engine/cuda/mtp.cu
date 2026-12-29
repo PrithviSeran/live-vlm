@@ -10,6 +10,7 @@ namespace {
 
 constexpr int MTP_MAX_V = 8;
 constexpr int MTP_SCORE_BLOCKS = 256;
+constexpr int MTP_ARGMAX_BLOCKS = 64;
 
 struct MtpDraftParams {
     uint32_t base_pos[3];
@@ -41,6 +42,26 @@ __device__ __forceinline__ void mtp_warp_reduce_argmax(float& val, int& idx) {
         const float ov = __shfl_down_sync(0xffffffffu, val, offset);
         const int oi = __shfl_down_sync(0xffffffffu, idx, offset);
         if (mtp_better_score(ov, oi, val, idx)) {
+            val = ov;
+            idx = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ bool mtp_better_u32(float val, uint32_t idx, float best_v, uint32_t best_i) {
+    if (idx == UINT_MAX) return false;
+    if (best_i == UINT_MAX) return true;
+    const float v = isnan(val) ? -INFINITY : val;
+    const float b = isnan(best_v) ? -INFINITY : best_v;
+    return (v > b) || (v == b && idx < best_i);
+}
+
+__device__ __forceinline__ void mtp_warp_reduce_argmax_u32(float& val, uint32_t& idx) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, val, offset);
+        const uint32_t oi = __shfl_down_sync(0xffffffffu, idx, offset);
+        if (mtp_better_u32(ov, oi, val, idx)) {
             val = ov;
             idx = oi;
         }
@@ -180,6 +201,78 @@ __global__ void mtp_fuse_add_kernel(
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < wide) {
         out[idx] = qwen4::from_f32<T>(qwen4::to_f32(e_proj[idx % hidden]) + qwen4::to_f32(h_proj[idx]));
+    }
+}
+
+// KV/index/tail-only 1-token MTP catch-up kernel (`proj` is packed `[K, V, SK]` with `2*kv_heads*dim + search_dim` cols).
+// Bit-exact match with the K/V/index/tail portion of `graph_attn_prep_1tok_kernel`, skipping Q, SQ, Attention, and MoE.
+template <typename T>
+__global__ void graph_attn_kv_only_1tok_kernel(
+    const qwen4::DecodeStepParams* __restrict__ params,
+    const T* __restrict__ proj,
+    const T* __restrict__ cos_in,
+    const T* __restrict__ sin_in,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ sk_scale,
+    T* __restrict__ k_slab,
+    T* __restrict__ v_slab,
+    float* __restrict__ index_slab,
+    T* __restrict__ tail,
+    int kv_heads,
+    int dim,
+    int search_dim,
+    int rotary,
+    int group,
+    float eps
+) {
+    const int b = blockIdx.x;
+    const int past_len = params->past_len;
+    const int kv_dim = kv_heads * dim;
+
+    __shared__ float s_vec[256];
+
+    if (b < kv_heads) {
+        const size_t kv_idx = (static_cast<size_t>(past_len) * kv_heads + b) * dim;
+        qwen4::rmsnorm_partial_rope_from_src<T, T>(
+            s_vec, proj + static_cast<size_t>(b) * dim, k_scale, cos_in, sin_in,
+            k_slab + kv_idx, dim, rotary, eps
+        );
+        const T* v_src = proj + kv_dim + static_cast<size_t>(b) * dim;
+        T* v_dst = v_slab + kv_idx;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            v_dst[d] = v_src[d];
+        }
+    } else if (b == kv_heads) {
+        const int tail_len = past_len % group;
+        const int tail_stride = search_dim + 2 * rotary;
+        const T* sk_src = proj + 2 * kv_dim;
+
+        if (tail_len + 1 < group) {
+            T* dst = tail + static_cast<size_t>(tail_len) * tail_stride;
+            for (int c = threadIdx.x; c < tail_stride; c += blockDim.x) {
+                if (c < search_dim) dst[c] = sk_src[c];
+                else if (c < search_dim + rotary) dst[c] = cos_in[c - search_dim];
+                else dst[c] = sin_in[c - search_dim - rotary];
+            }
+        } else {
+            const float inv_g = 1.0f / static_cast<float>(group);
+            float sq = 0.0f;
+            for (int d = threadIdx.x; d < search_dim; d += blockDim.x) {
+                float sum = qwen4::to_f32(sk_src[d]);
+                for (int m = 0; m < tail_len; ++m) {
+                    sum += qwen4::to_f32(tail[static_cast<size_t>(m) * tail_stride + d]);
+                }
+                const float mean_v = sum * inv_g;
+                s_vec[d] = mean_v;
+                sq = fmaf(mean_v, mean_v, sq);
+            }
+            const T* cos0 = (tail_len > 0) ? (tail + search_dim) : cos_in;
+            const T* sin0 = (tail_len > 0) ? (tail + search_dim + rotary) : sin_in;
+            qwen4::rmsnorm_partial_rope_smem<float, T>(
+                s_vec, sq, sk_scale, cos0, sin0,
+                index_slab + static_cast<size_t>(past_len / group) * search_dim, search_dim, rotary, eps
+            );
+        }
     }
 }
 
@@ -1188,34 +1281,128 @@ __global__ void verify_moe_reduce_v_kernel(
     out[static_cast<size_t>(t) * hidden + d] = qwen4::from_f32<T>(sum);
 }
 
-// ---------------------------------------------------------------- 6. Verify Argmax (V rows)
+// ---------------------------------------------------------------- 6. Verify Argmax (V rows, 2-stage multi-block)
 
 template <typename T>
-__global__ void verify_argmax_v_kernel(const T* __restrict__ logits, uint32_t* __restrict__ out_ids, int vocab, int v_tokens) {
-    const int t = blockIdx.x;
+__global__ void verify_argmax_v_stage1_kernel(
+    const T* __restrict__ logits,
+    float* __restrict__ block_vals,
+    uint32_t* __restrict__ block_idxs,
+    int vocab,
+    int v_tokens
+) {
+    const int b = blockIdx.x;
+    const int t = blockIdx.y;
     if (t >= v_tokens) return;
     const T* row = logits + static_cast<size_t>(t) * vocab;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    const int global_tid = b * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
 
     float best_v = -INFINITY;
-    int best_i = INT_MAX;
-    for (int i = tid; i < vocab; i += blockDim.x) {
-        const float v = qwen4::to_f32(row[i]);
-        if (mtp_better_score(v, i, best_v, best_i)) { best_v = v; best_i = i; }
+    uint32_t best_i = UINT_MAX;
+
+    bool vec = false;
+    if constexpr (sizeof(T) == 2) {
+        if (qwen4::is_aligned16(row)) {
+            const int n8 = vocab >> 3;
+            const uint4* rv = reinterpret_cast<const uint4*>(row);
+            for (int g = global_tid; g < n8; g += stride) {
+                const uint4 raw = rv[g];
+                const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                const uint32_t base_i = static_cast<uint32_t>(g << 3);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 f = __bfloat1622float2(p2[c]);
+                    const uint32_t i0 = base_i + static_cast<uint32_t>(2 * c);
+                    if (mtp_better_u32(f.x, i0, best_v, best_i)) { best_v = f.x; best_i = i0; }
+                    if (mtp_better_u32(f.y, i0 + 1u, best_v, best_i)) { best_v = f.y; best_i = i0 + 1u; }
+                }
+            }
+            if (b == 0) {
+                const int tail_start = n8 << 3;
+                for (int i = tail_start + tid; i < vocab; i += blockDim.x) {
+                    const float v = qwen4::to_f32(row[i]);
+                    const uint32_t ui = static_cast<uint32_t>(i);
+                    if (mtp_better_u32(v, ui, best_v, best_i)) { best_v = v; best_i = ui; }
+                }
+            }
+            vec = true;
+        }
     }
-    mtp_warp_reduce_argmax(best_v, best_i);
+    if (!vec) {
+        for (int i = global_tid; i < vocab; i += stride) {
+            const float v = qwen4::to_f32(row[i]);
+            const uint32_t ui = static_cast<uint32_t>(i);
+            if (mtp_better_u32(v, ui, best_v, best_i)) { best_v = v; best_i = ui; }
+        }
+    }
+
+    mtp_warp_reduce_argmax_u32(best_v, best_i);
     __shared__ float smem_v[8];
-    __shared__ int smem_i[8];
+    __shared__ uint32_t smem_i[8];
     if (lane == 0) { smem_v[warp] = best_v; smem_i[warp] = best_i; }
     __syncthreads();
     if (warp == 0) {
         float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
-        int wi = (lane < 8) ? smem_i[lane] : INT_MAX;
-        mtp_warp_reduce_argmax(wv, wi);
-        if (lane == 0) out_ids[t] = (wi >= 0 && wi < vocab) ? static_cast<uint32_t>(wi) : 0u;
+        uint32_t wi = (lane < 8) ? smem_i[lane] : UINT_MAX;
+        mtp_warp_reduce_argmax_u32(wv, wi);
+        if (lane == 0) {
+            const size_t out_slot = static_cast<size_t>(t) * gridDim.x + b;
+            block_vals[out_slot] = wv;
+            block_idxs[out_slot] = wi;
+        }
     }
+}
+
+__global__ void verify_argmax_v_stage2_kernel(
+    const float* __restrict__ block_vals,
+    const uint32_t* __restrict__ block_idxs,
+    uint32_t* __restrict__ out_ids,
+    int num_blocks,
+    int v_tokens
+) {
+    const int t = blockIdx.x;
+    if (t >= v_tokens) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t base = static_cast<size_t>(t) * num_blocks;
+
+    float best_v = (tid < num_blocks) ? block_vals[base + tid] : -INFINITY;
+    uint32_t best_i = (tid < num_blocks) ? block_idxs[base + tid] : UINT_MAX;
+    mtp_warp_reduce_argmax_u32(best_v, best_i);
+
+    __shared__ float smem_v[2];
+    __shared__ uint32_t smem_i[2];
+    if (lane == 0) { smem_v[warp] = best_v; smem_i[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < 2) ? smem_v[lane] : -INFINITY;
+        uint32_t wi = (lane < 2) ? smem_i[lane] : UINT_MAX;
+        mtp_warp_reduce_argmax_u32(wv, wi);
+        if (lane == 0) out_ids[t] = (wi == UINT_MAX) ? 0u : wi;
+    }
+}
+
+template <typename T>
+int launch_verify_argmax_v(
+    const T* logits, float* block_vals, uint32_t* block_idxs, uint32_t* out_ids,
+    int vocab, int v_tokens, cudaStream_t stream
+) {
+    if (v_tokens <= 0 || vocab <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int needed = (vocab + 255) / 256;
+    const int num_blocks = (needed < MTP_ARGMAX_BLOCKS) ? needed : MTP_ARGMAX_BLOCKS;
+    verify_argmax_v_stage1_kernel<T><<<dim3(num_blocks, v_tokens), 256, 0, stream>>>(
+        logits, block_vals, block_idxs, vocab, v_tokens
+    );
+    QWEN4_CUDA_CHECK_LAST();
+    verify_argmax_v_stage2_kernel<<<v_tokens, 64, 0, stream>>>(
+        block_vals, block_idxs, out_ids, num_blocks, v_tokens
+    );
+    return static_cast<int>(cudaGetLastError());
 }
 
 // ---------------------------------------------------------------- 7. Zero-Weight-Read Prefix Commit Rollback
@@ -1588,6 +1775,36 @@ int qwen4_mtp_fuse_add_bf16(const __nv_bfloat16* e_proj, const __nv_bfloat16* h_
     return static_cast<int>(cudaGetLastError());
 }
 
+int qwen4_graph_attn_kv_only_1tok_f32(
+    const void* params, const float* proj, const float* cos_in, const float* sin_in,
+    const float* k_scale, const float* sk_scale,
+    float* k_slab, float* v_slab, float* index_slab, float* tail,
+    int kv_heads, int dim, int search_dim, int rotary, int group, float eps, cudaStream_t stream
+) {
+    const int max_d = (dim > search_dim) ? dim : search_dim;
+    graph_attn_kv_only_1tok_kernel<float><<<kv_heads + 1, qwen4::next_pow2_clamped(max_d), 0, stream>>>(
+        reinterpret_cast<const qwen4::DecodeStepParams*>(params), proj, cos_in, sin_in,
+        k_scale, sk_scale, k_slab, v_slab, index_slab, tail,
+        kv_heads, dim, search_dim, rotary, group, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qwen4_graph_attn_kv_only_1tok_bf16(
+    const void* params, const __nv_bfloat16* proj, const __nv_bfloat16* cos_in, const __nv_bfloat16* sin_in,
+    const float* k_scale, const float* sk_scale,
+    __nv_bfloat16* k_slab, __nv_bfloat16* v_slab, float* index_slab, __nv_bfloat16* tail,
+    int kv_heads, int dim, int search_dim, int rotary, int group, float eps, cudaStream_t stream
+) {
+    const int max_d = (dim > search_dim) ? dim : search_dim;
+    graph_attn_kv_only_1tok_kernel<__nv_bfloat16><<<kv_heads + 1, qwen4::next_pow2_clamped(max_d), 0, stream>>>(
+        reinterpret_cast<const qwen4::DecodeStepParams*>(params), proj, cos_in, sin_in,
+        k_scale, sk_scale, k_slab, v_slab, index_slab, tail,
+        kv_heads, dim, search_dim, rotary, group, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 int qwen4_verify_embed_rope_v_f32(
     const void* params, const float* embed_table, const int32_t* inv_axis, const float* inv_freq,
     float* h_out, float* cos_out, float* sin_out,
@@ -1716,14 +1933,18 @@ int qwen4_verify_moe_v_bf16(
     );
 }
 
-int qwen4_verify_argmax_v_f32(const float* logits, uint32_t* out_ids, int vocab, int v_tokens, cudaStream_t stream) {
-    verify_argmax_v_kernel<float><<<v_tokens, 256, 0, stream>>>(logits, out_ids, vocab, v_tokens);
-    return static_cast<int>(cudaGetLastError());
+int qwen4_verify_argmax_v_f32(
+    const float* logits, float* block_vals, uint32_t* block_idxs, uint32_t* out_ids,
+    int vocab, int v_tokens, cudaStream_t stream
+) {
+    return launch_verify_argmax_v<float>(logits, block_vals, block_idxs, out_ids, vocab, v_tokens, stream);
 }
 
-int qwen4_verify_argmax_v_bf16(const __nv_bfloat16* logits, uint32_t* out_ids, int vocab, int v_tokens, cudaStream_t stream) {
-    verify_argmax_v_kernel<__nv_bfloat16><<<v_tokens, 256, 0, stream>>>(logits, out_ids, vocab, v_tokens);
-    return static_cast<int>(cudaGetLastError());
+int qwen4_verify_argmax_v_bf16(
+    const __nv_bfloat16* logits, float* block_vals, uint32_t* block_idxs, uint32_t* out_ids,
+    int vocab, int v_tokens, cudaStream_t stream
+) {
+    return launch_verify_argmax_v<__nv_bfloat16>(logits, block_vals, block_idxs, out_ids, vocab, v_tokens, stream);
 }
 
 int qwen4_commit_range_f32(

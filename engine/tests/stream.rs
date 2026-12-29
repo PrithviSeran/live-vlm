@@ -1031,6 +1031,9 @@ impl Mind for Both {
     fn mark(&mut self) -> Self::Mark {
         (self.script.mark(), self.session.snapshot())
     }
+    fn unmark(&mut self, (_, b): Self::Mark) {
+        self.session.release_snapshot(b);
+    }
     fn back(&mut self, (a, b): Self::Mark) -> Result<()> {
         self.script.back(a)?;
         self.session.rollback(b)
@@ -2911,4 +2914,174 @@ fn evicted_snapshot_duplicate_passive_speech_triggers_sawtooth_break() {
     }
     assert_eq!(said_turns, 1, "duplicate passive replies after long thoughts must never play duplicate speech");
     assert_eq!(s.compactions, 1, "2 evicted duplicate passive turns must trigger a silent Sawtooth compaction to shatter KV attractor");
+}
+
+/// Verifies `Mind::unmark` releases per-token snapshots LIFO so `turn.opened` survives a 25+ token `<think>`
+/// block inside a small 4-slot snapshot ring and `[silent]` rewinds cleanly with zero trace in the transcript.
+#[test]
+fn unmark_preserves_turn_opened_across_long_thought_and_silent_rewind() {
+    struct LifoRingMind {
+        inner: Scripted,
+        snaps: std::collections::VecDeque<<Scripted as Mind>::Mark>,
+        keep: usize,
+        max_live: usize,
+        unmarks: usize,
+    }
+    impl Mind for LifoRingMind {
+        type Mark = <Scripted as Mind>::Mark;
+        type Picture = <Scripted as Mind>::Picture;
+        fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
+            self.inner.encode(image, squares)
+        }
+        fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()> {
+            self.inner.read(parts)
+        }
+        fn write(&mut self) -> Result<u32> {
+            self.inner.write()
+        }
+        fn chance(&mut self, token: u32) -> Result<f32> {
+            self.inner.chance(token)
+        }
+        fn mark(&mut self) -> Self::Mark {
+            let m = self.inner.mark();
+            self.snaps.push_back(m);
+            while self.snaps.len() > self.keep {
+                self.snaps.pop_front();
+            }
+            self.max_live = self.max_live.max(self.snaps.len());
+            m
+        }
+        fn unmark(&mut self, mark: Self::Mark) {
+            if self.snaps.back() == Some(&mark) {
+                self.snaps.pop_back();
+                self.unmarks += 1;
+            }
+        }
+        fn back(&mut self, to: Self::Mark) -> Result<()> {
+            let pos = self
+                .snaps
+                .iter()
+                .position(|&m| m == to)
+                .ok_or_else(|| anyhow::anyhow!("this snapshot is gone"))?;
+            self.snaps.truncate(pos + 1);
+            self.inner.back(to)
+        }
+    }
+
+    let c = Clock::default();
+    let long_thought = "Let me carefully examine every detail of this background notification before deciding whether anything needs to be said to the user right now.";
+    let inner = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("hello") {
+            "</think>Hi there!<|im_end|>".into()
+        } else {
+            format!("{long_thought}</think>[silent]<|im_end|>")
+        }
+    });
+    let mind = LifoRingMind { inner, snaps: std::collections::VecDeque::new(), keep: 4, max_live: 0, unmarks: 0 };
+    let set = Settings { silent_sentinel: true, ..Settings::default() };
+    let mut stream = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    stream.deliver(frame(0.0, &[]).1, 0.0).unwrap();
+
+    let mut outs = vec![];
+    for step in 0..300 {
+        let (worked, out) = stream.step(0.01 * step as f64).unwrap();
+        outs.extend(out);
+        if !worked {
+            break;
+        }
+    }
+    assert!(outs.contains(&Out::Quiet), "long thought + [silent] must rewind as Out::Quiet: {outs:?}");
+    assert!(stream.mind.unmarks >= 20, "expected >=20 unmark calls across thought + [silent], got {}", stream.mind.unmarks);
+    assert!(stream.mind.max_live <= 2, "unmark must keep live snapshots <= 2, saw {}", stream.mind.max_live);
+    let transcript = stream.mind.inner.transcript();
+    assert!(!transcript.contains("background notification"), "rewound thought must leave zero trace in transcript: {transcript}");
+    assert!(!transcript.contains("[silent]"), "rewound [silent] must leave zero trace in transcript: {transcript}");
+
+    // Follow-up user turn still succeeds cleanly after rewind.
+    stream.deliver(typed(4.0, "hello").1, 4.0).unwrap();
+    let mut outs2 = vec![];
+    for step in 0..200 {
+        let (worked, out) = stream.step(4.0 + 0.01 * step as f64).unwrap();
+        outs2.extend(out);
+        if !worked {
+            break;
+        }
+    }
+    let said: String = outs2.iter().filter_map(|o| match o { Out::Say(s) => Some(s.as_str()), _ => None }).collect();
+    assert_eq!(said, "Hi there!");
+}
+
+/// Verifies `Settings::measure_quiet` defaults (`true` on `default()`, `false` on `with_live()`) and proves
+/// `measure_quiet = false` skips `Mind::chance()` while producing identical outputs and transcripts.
+#[test]
+fn measure_quiet_false_skips_chance_with_identical_output() {
+    assert!(Settings::default().measure_quiet);
+    assert!(!Settings::default().with_live().measure_quiet);
+
+    struct CountingChance {
+        inner: Scripted,
+        chances: usize,
+    }
+    impl Mind for CountingChance {
+        type Mark = <Scripted as Mind>::Mark;
+        type Picture = <Scripted as Mind>::Picture;
+        fn encode(&mut self, image: &Image, squares: &[usize]) -> Result<Self::Picture> {
+            self.inner.encode(image, squares)
+        }
+        fn read(&mut self, parts: &[Part<Self::Picture>]) -> Result<()> {
+            self.inner.read(parts)
+        }
+        fn write(&mut self) -> Result<u32> {
+            self.inner.write()
+        }
+        fn chance(&mut self, token: u32) -> Result<f32> {
+            self.chances += 1;
+            self.inner.chance(token)
+        }
+        fn mark(&mut self) -> Self::Mark {
+            self.inner.mark()
+        }
+        fn unmark(&mut self, mark: Self::Mark) {
+            self.inner.unmark(mark)
+        }
+        fn back(&mut self, to: Self::Mark) -> Result<()> {
+            self.inner.back(to)
+        }
+    }
+
+    let run_once = |measure_quiet: bool| {
+        let c = Clock::default();
+        let inner = scripted(&c, Speeds::TARGET, |ctx| {
+            let body = after_system(ctx);
+            if body.contains("Ping") {
+                "Thinking briefly.</think>Pong!<|im_end|>".into()
+            } else {
+                "</think><|im_end|>".into()
+            }
+        });
+        let mind = CountingChance { inner, chances: 0 };
+        let set = Settings { measure_quiet, ..Settings::default() };
+        let mut stream = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+        stream.deliver(frame(0.0, &[]).1, 0.0).unwrap();
+        stream.deliver(typed(0.2, "Ping").1, 0.2).unwrap();
+        let mut outs = vec![];
+        for step in 0..300 {
+            let (worked, out) = stream.step(0.2 + 0.01 * step as f64).unwrap();
+            outs.extend(out);
+            if !worked {
+                break;
+            }
+        }
+        (outs, stream.mind.inner.transcript(), stream.mind.chances, stream.openings.clone())
+    };
+
+    let (outs_on, tr_on, ch_on, op_on) = run_once(true);
+    let (outs_off, tr_off, ch_off, op_off) = run_once(false);
+    assert_eq!(outs_on, outs_off);
+    assert_eq!(tr_on, tr_off);
+    assert!(ch_on > 0, "measure_quiet=true must call chance()");
+    assert_eq!(ch_off, 0, "measure_quiet=false must never call chance()");
+    assert!(op_on.iter().any(|o| o.quiet.is_some()));
+    assert!(op_off.iter().all(|o| o.quiet.is_none()));
 }

@@ -229,6 +229,10 @@ impl Mind for Real {
         self.session.snapshot()
     }
 
+    fn unmark(&mut self, mark: SnapshotId) {
+        self.session.release_snapshot(mark);
+    }
+
     fn back(&mut self, to: SnapshotId) -> Result<()> {
         self.session.rollback(to)
     }

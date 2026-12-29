@@ -55,6 +55,7 @@ pub struct MtpPlanSpec {
     pub fc_hidden_w: Tensor,
     pub mix_in: StreamMixSpec,
     pub attn: AttentionSpec,
+    pub kv_sk_proj: Tensor,
     pub moe_in: StreamMixSpec,
     pub moe: MoeSpec,
     pub last_mix: StreamMixSpec,
@@ -141,6 +142,7 @@ pub struct CudaMtpPlan {
     d_commit_pending_h: CudaSlice<u8>,
 
     // Kept alive for the lifetime of the captured graphs
+    ngram_buf: Vec<u8>,
     _arena: ScratchArena,
     _keep_alive: Vec<Tensor>,
 }
@@ -214,6 +216,7 @@ impl CudaMtpPlan {
         let mtp_fc_hid_p = pin(&mtp.fc_hidden_w, dtype)?;
         let mtp_mix_in = pin_sm(&mtp.mix_in, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_attn = pin_attn(&mtp.attn, 0, dtype, &dev, &mut pinned.keep_alive)?;
+        let mtp_kv_sk_p = pin(&mtp.kv_sk_proj, dtype)?;
         let mtp_moe_in = pin_sm(&mtp.moe_in, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_moe = pin_moe(&mtp.moe, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_last_sm = pin_sm(&mtp.last_mix, dtype, &dev, &mut pinned.keep_alive)?;
@@ -292,7 +295,6 @@ impl CudaMtpPlan {
         let p_ng_v = arena.alloc_u8(&dev, v_tokens * hidden * dtype_bytes)?;
         let p_ng_gated = arena.alloc_u8(&dev, v_tokens * wide * dtype_bytes)?;
         let p_ng_out = arena.alloc_u8(&dev, v_tokens * wide * dtype_bytes)?;
-        let p_ng_past_tmp = arena.alloc_u8(&dev, cs.layout.ngram_conv_bytes)?;
 
         let p_gdn_proj = arena.alloc_u8(&dev, v_tokens * m.gdn_proj * dtype_bytes)?;
         let p_gdn_mixed = arena.alloc_f32(&dev, v_tokens * m.gdn_qkv)?;
@@ -323,8 +325,9 @@ impl CudaMtpPlan {
         let p_moe_shared_out = arena.alloc_u8(&dev, v_tokens * hidden * dtype_bytes)?;
 
         let p_logits = arena.alloc_u8(&dev, v_tokens * vocab * dtype_bytes)?;
-        let p_am_vals = arena.alloc_f32(&dev, 1024)?;
-        let p_am_idxs = arena.alloc_u32(&dev, 1024)?;
+        let am_blocks = (v_tokens * 64).max(1024);
+        let p_am_vals = arena.alloc_f32(&dev, am_blocks)?;
+        let p_am_idxs = arena.alloc_u32(&dev, am_blocks)?;
 
         // Pinned host staging buffers (RAII-freed on any error)
         let host_draft = PinnedHostBuf::new(std::mem::size_of::<MtpDraftParams>() + 16, "malloc_host(draft)")?;
@@ -401,6 +404,17 @@ impl CudaMtpPlan {
             check_cuda(rc3, "mtp_sm_mean")
         };
 
+        let run_sm_1tok = |sm: &SmPtrs, h_ptr: u64, out_ptr: *mut c_void, back_ptr: *mut c_void| -> Result<()> {
+            let rc = unsafe {
+                super::qwen4_stream_mix_decode(
+                    dtype, h_ptr as *const c_void, sm.scale as *const c_void, sm.db as *const c_void, sm.up as *const c_void,
+                    p_sm_normed as *mut c_void, p_sm_low as *mut c_void, out_ptr, back_ptr,
+                    hidden as c_int, sm.lowrank as c_int, sm.streams as c_int, sm.eps, raw_stream,
+                )
+            };
+            check_cuda(rc, "mtp_sm_decode_1tok")
+        };
+
         let run_add_back = |h_in: u64, h_out: u64, tokens: usize| -> Result<()> {
             let rc = unsafe {
                 super::qwen4_add_back(
@@ -412,10 +426,11 @@ impl CudaMtpPlan {
         };
 
         let mtp_attn_proj_cols = mtp_attn.proj_cols();
+        let mtp_kv_sk_cols = 2 * mtp_attn.kv_heads * mtp_attn.dim + mtp_attn.search_dim;
         let mtp_tail_ptr = (act_base + mtp_tail_offset) as *mut c_void;
 
-        // 1-token MTP layer body shared by `draft_exec` and `catchup_exec`.
-        let emit_mtp_1tok_layer = |step_params_addr: u64, save_tail_0: bool, do_head_step: Option<usize>| -> Result<()> {
+        // 1-token MTP draft layer body (fused 3-kernel StreamMix + full Attention + MoE + LM head + argmax).
+        let emit_mtp_draft_step = |step_params_addr: u64, save_tail_0: bool, step_idx: usize| -> Result<()> {
             gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
             gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
             let rc_fuse = unsafe {
@@ -423,7 +438,7 @@ impl CudaMtpPlan {
             };
             check_cuda(rc_fuse, "mtp_fuse_add")?;
 
-            run_sm(&mtp_mix_in, p_h_a, p_layer_in, p_sm_back as *mut c_void, 1)?;
+            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, p_sm_back as *mut c_void)?;
             gemm(1, p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
             let rc_a = unsafe {
                 super::qwen4_graph_attn_1tok(
@@ -446,7 +461,7 @@ impl CudaMtpPlan {
             gemm(0, p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
             run_add_back(p_h_a, p_h_b, 1)?;
 
-            run_sm(&mtp_moe_in, p_h_b, p_layer_in, p_sm_back as *mut c_void, 1)?;
+            run_sm_1tok(&mtp_moe_in, p_h_b, p_layer_in as *mut c_void, p_sm_back as *mut c_void)?;
             gemm(0, p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
             let rc_moe = unsafe {
                 super::qwen4_moe_decode_fused(
@@ -462,30 +477,22 @@ impl CudaMtpPlan {
             check_cuda(rc_moe, "mtp_moe_1tok")?;
             run_add_back(p_h_b, p_h_a, 1)?;
 
-            if let Some(step_idx) = do_head_step {
-                run_sm(&mtp_last_sm, p_h_a, p_mtp_last, std::ptr::null_mut(), 1)?;
-                gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
-                let dst_tok_ptr = (p_draft_toks + ((step_idx + 1) * std::mem::size_of::<u32>()) as u64) as *mut u32;
-                let rc_am = unsafe {
-                    super::qwen4_argmax(dtype, p_logits as *const c_void, p_am_vals as *mut f32, p_am_idxs as *mut u32, dst_tok_ptr, vocab, raw_stream)
-                };
-                check_cuda(rc_am, "mtp_draft_argmax")?;
-            }
-            Ok(())
+            run_sm_1tok(&mtp_last_sm, p_h_a, p_mtp_last as *mut c_void, std::ptr::null_mut())?;
+            gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
+            let dst_tok_ptr = (p_draft_toks + ((step_idx + 1) * std::mem::size_of::<u32>()) as u64) as *mut u32;
+            let rc_am = unsafe {
+                super::qwen4_argmax(dtype, p_logits as *const c_void, p_am_vals as *mut f32, p_am_idxs as *mut u32, dst_tok_ptr, vocab, raw_stream)
+            };
+            check_cuda(rc_am, "mtp_draft_argmax")
         };
 
         // 1. Warm up every distinct cuBLAS GEMM shape on cap_stream before graph capture.
         gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
         gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
-        gemm(1, p_sm_normed, mtp_mix_in.db, p_sm_db, 1, mtp_mix_in.lowrank + hc_count, wide)?;
-        gemm(1, p_sm_low, mtp_mix_in.up, p_sm_up, 1, wide, mtp_mix_in.lowrank)?;
-        gemm(1, p_sm_normed, mtp_moe_in.db, p_sm_db, 1, mtp_moe_in.lowrank + hc_count, wide)?;
-        gemm(1, p_sm_low, mtp_moe_in.up, p_sm_up, 1, wide, mtp_moe_in.lowrank)?;
         gemm(1, p_layer_in, mtp_attn.qkv_search_proj, p_attn_proj, 1, mtp_attn_proj_cols, hidden)?;
+        gemm(1, p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
         gemm(0, p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
         gemm(0, p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
-        gemm(1, p_sm_normed, mtp_last_sm.db, p_sm_db, 1, mtp_last_sm.lowrank, wide)?;
-        gemm(1, p_sm_low, mtp_last_sm.up, p_sm_up, 1, wide, mtp_last_sm.lowrank)?;
         gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
         let (mut w_rec, mut w_attn, mut w_moe) = (false, false, false);
         for l in &pinned.layers {
@@ -543,12 +550,12 @@ impl CudaMtpPlan {
                     )
                 };
                 check_cuda(rc_prep, "mtp_draft_prep")?;
-                emit_mtp_1tok_layer(step_p_addr, step == 0, Some(step))?;
+                emit_mtp_draft_step(step_p_addr, step == 0, step)?;
             }
             Ok(())
         })?;
 
-        // 3. Capture `catchup_exec` (1-token MTP KV catch-up, no lm_head).
+        // 3. Capture `catchup_exec` (KV/index/tail-only 1-token MTP catch-up: skips Q/SQ/Attention/MoE/LM head).
         let catchup_exec = CudaGraphExec::capture(raw_stream, "catchup", || {
             let step_p_addr = p_step_params + (k_draft * std::mem::size_of::<DecodeStepParams>()) as u64;
             let rc_prep = unsafe {
@@ -562,7 +569,26 @@ impl CudaMtpPlan {
                 )
             };
             check_cuda(rc_prep, "mtp_catchup_prep")?;
-            emit_mtp_1tok_layer(step_p_addr, false, None)
+            gemm(0, p_e_norm, mtp_fc_emb_p, p_e_proj, 1, hidden, hidden)?;
+            gemm(0, p_h_norm, mtp_fc_hid_p, p_h_proj, hc_count, hidden, hidden)?;
+            let rc_fuse = unsafe {
+                super::qwen4_mtp_fuse_add(dtype, p_e_proj as *const c_void, p_h_proj as *const c_void, p_h_a as *mut c_void, hidden as c_int, wide as c_int, raw_stream)
+            };
+            check_cuda(rc_fuse, "mtp_catchup_fuse_add")?;
+            run_sm_1tok(&mtp_mix_in, p_h_a, p_layer_in as *mut c_void, std::ptr::null_mut())?;
+            gemm(1, p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
+            let rc_kv = unsafe {
+                super::qwen4_graph_attn_kv_only_1tok(
+                    dtype, step_p_addr as *const c_void, p_attn_proj as *const c_void,
+                    p_cos as *const c_void, p_sin as *const c_void,
+                    mtp_attn.k_scale as *const c_void, mtp_attn.sk_scale as *const c_void,
+                    mtp_k_base as *mut c_void, mtp_v_base as *mut c_void, mtp_idx_base as *mut f32,
+                    mtp_tail_ptr, mtp_attn.kv_heads as c_int, mtp_attn.dim as c_int,
+                    mtp_attn.search_dim as c_int, rotary as c_int, mtp_attn.group as c_int,
+                    mtp_attn.eps, raw_stream,
+                )
+            };
+            check_cuda(rc_kv, "mtp_catchup_kv_only")
         })?;
 
         // 4. Capture `verify_exec` (full 40-layer T = V pass + last_mix + lm_head + argmax_v).
@@ -591,21 +617,18 @@ impl CudaMtpPlan {
                     } else {
                         std::ptr::null_mut()
                     };
-                    let ng_past_out_ptr = if ngram_keep > 0 { p_ng_past_tmp as *mut c_void } else { std::ptr::null_mut() };
+                    // `ngram_keep <= 16` is guaranteed by `build()`, so `qwen4_ngram` updates `ng_past_ptr` in place.
                     let rc_ng = unsafe {
                         super::qwen4_ngram(
                             dtype, cur_h as *const c_void, p_ng_k as *const c_void, p_ng_v as *const c_void,
                             n.key_scale as *const c_void, n.query_scale as *const c_void, n.conv_scale as *const c_void,
                             ng_past_ptr as *const c_void, n.conv_w as *const c_void,
                             p_ng_gated as *mut c_void, p_commit_ngram_cin as *mut c_void,
-                            p_ng_out as *mut c_void, ng_past_out_ptr,
+                            p_ng_out as *mut c_void, ng_past_ptr,
                             v_tokens as c_int, hidden as c_int, n.streams as c_int, n.kernel_size as c_int, n.dilation as c_int, n.eps, raw_stream,
                         )
                     };
                     check_cuda(rc_ng, "verify_ngram")?;
-                    if ngram_keep > 0 {
-                        memcpy_d2d_async(ng_past_ptr, p_ng_past_tmp as *const c_void, cs.layout.ngram_conv_bytes, raw_stream)?;
-                    }
                     let rc_add = unsafe {
                         super::qwen4_graph_add_inplace(dtype, cur_h as *mut c_void, p_ng_out as *const c_void, (v_tokens * wide) as c_int, raw_stream)
                     };
@@ -707,7 +730,10 @@ impl CudaMtpPlan {
 
             gemm(0, p_commit_last_hidden, pinned.lm_head_p, p_logits, v_tokens, vocab, hidden)?;
             let rc_am = unsafe {
-                super::qwen4_verify_argmax_v(dtype, p_logits as *const c_void, p_target_toks as *mut u32, vocab as c_int, v_tokens as c_int, raw_stream)
+                super::qwen4_verify_argmax_v(
+                    dtype, p_logits as *const c_void, p_am_vals as *mut f32, p_am_idxs as *mut u32,
+                    p_target_toks as *mut u32, vocab as c_int, v_tokens as c_int, raw_stream,
+                )
             };
             check_cuda(rc_am, "verify_argmax_v")
         })?;
@@ -774,6 +800,7 @@ impl CudaMtpPlan {
             d_commit_attn_sk_cs,
             d_commit_last_hidden,
             d_commit_pending_h,
+            ngram_buf: Vec::with_capacity(if has_ngram { v_tokens * ngram_in * dtype_bytes } else { 0 }),
             _arena: arena,
             _keep_alive: pinned.keep_alive,
         })
@@ -861,12 +888,12 @@ impl CudaMtpPlan {
         }
         self.draft_exec.launch(raw_stream, "launch(draft_exec)")?;
 
-        // 3. Read back K drafted tokens [d_1..d_K].
-        let mut draft_tokens = vec![0u32; self.k_draft];
+        // 3. Read back K drafted tokens [d_1..d_K] into stack buffer.
+        let mut draft_arr = [0u32; MTP_MAX_V];
         {
             let (dt_dev, _g) = self.d_draft_toks.device_ptr(&stream);
             memcpy_d2h_sync(
-                draft_tokens.as_mut_ptr() as *mut c_void,
+                draft_arr.as_mut_ptr() as *mut c_void,
                 (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
                 self.k_draft * std::mem::size_of::<u32>(),
                 raw_stream,
@@ -875,45 +902,43 @@ impl CudaMtpPlan {
         }
         let t_draft = profile.then(std::time::Instant::now);
 
-        // 4. Prepare V = K + 1 verify tokens [cur_tok, d_1, ..., d_K] + gather Ngram rows on CPU.
+        // 4. Prepare V = K + 1 verify tokens [cur_tok, d_1, ..., d_K] + gather Ngram rows on CPU (reusing `self.ngram_buf`).
         let mut vp = MtpVerifyParams { tokens: [0u32; MTP_MAX_V], base_pos: [pos0, pos0, pos0], past_len: base_kv_len as i32 };
         vp.tokens[0] = cur_tok;
-        for (i, &dt) in draft_tokens.iter().enumerate() {
-            vp.tokens[i + 1] = dt;
-        }
-        let mut ngram_buf = Vec::new();
+        vp.tokens[1..=self.k_draft].copy_from_slice(&draft_arr[..self.k_draft]);
+        self.ngram_buf.clear();
         if self.has_ngram {
-            ngram_gather(&vp.tokens[..self.v_tokens], last2, &mut ngram_buf)?;
+            ngram_gather(&vp.tokens[..self.v_tokens], last2, &mut self.ngram_buf)?;
             let expected = self.v_tokens * self.ngram_in * self.dtype.size_in_bytes();
             ensure!(
-                ngram_buf.len() == expected && HOST_NGRAM_OFFSET + ngram_buf.len() <= self.host_verify_bytes,
-                "verify ngram buffer mismatch: got {} expected {expected}", ngram_buf.len()
+                self.ngram_buf.len() == expected && HOST_NGRAM_OFFSET + self.ngram_buf.len() <= self.host_verify_bytes,
+                "verify ngram buffer mismatch: got {} expected {expected}", self.ngram_buf.len()
             );
         }
         let verify_ptr = self.host_verify.as_ptr();
         unsafe {
             std::ptr::write(verify_ptr as *mut MtpVerifyParams, vp);
-            if !ngram_buf.is_empty() {
-                std::ptr::copy_nonoverlapping(ngram_buf.as_ptr(), verify_ptr.add(HOST_NGRAM_OFFSET), ngram_buf.len());
+            if !self.ngram_buf.is_empty() {
+                std::ptr::copy_nonoverlapping(self.ngram_buf.as_ptr(), verify_ptr.add(HOST_NGRAM_OFFSET), self.ngram_buf.len());
             }
         }
         {
             let (vp_dev, _g0) = self.d_verify_params.device_ptr_mut(&stream);
             let (ng_dev, _g1) = self.d_verify_ngram_rows.device_ptr_mut(&stream);
             memcpy_h2d_async(vp_dev as *mut c_void, verify_ptr as *const c_void, std::mem::size_of::<MtpVerifyParams>(), raw_stream, "h2d(verify_params)")?;
-            if !ngram_buf.is_empty() {
+            if !self.ngram_buf.is_empty() {
                 let ng_src = unsafe { verify_ptr.add(HOST_NGRAM_OFFSET) };
-                memcpy_h2d_async(ng_dev as *mut c_void, ng_src as *const c_void, ngram_buf.len(), raw_stream, "h2d(verify_ngram)")?;
+                memcpy_h2d_async(ng_dev as *mut c_void, ng_src as *const c_void, self.ngram_buf.len(), raw_stream, "h2d(verify_ngram)")?;
             }
         }
 
-        // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens.
+        // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens into stack buffer.
         self.verify_exec.launch(raw_stream, "launch(verify_exec)")?;
-        let mut target_tokens = vec![0u32; self.v_tokens];
+        let mut target_arr = [0u32; MTP_MAX_V];
         {
             let (tt_dev, _g) = self.d_target_toks.device_ptr(&stream);
             memcpy_d2h_sync(
-                target_tokens.as_mut_ptr() as *mut c_void,
+                target_arr.as_mut_ptr() as *mut c_void,
                 tt_dev as *const c_void,
                 self.v_tokens * std::mem::size_of::<u32>(),
                 raw_stream,
@@ -924,7 +949,7 @@ impl CudaMtpPlan {
 
         // 6. Compute exact greedy acceptance count (optionally clamped by `force_accept` in tests).
         let mut accepted = 0usize;
-        while accepted < self.k_draft && target_tokens[accepted] == draft_tokens[accepted] {
+        while accepted < self.k_draft && target_arr[accepted] == draft_arr[accepted] {
             accepted += 1;
         }
         if let Some(cap_acc) = force_accept {
@@ -940,13 +965,13 @@ impl CudaMtpPlan {
         }
         cs.kv_len = base_kv_len + accepted + 1;
 
-        // 8. Exact MTP KV catch-up.
+        // 8. Exact KV-only MTP catch-up.
         {
             let (act, _ga) = cs.active_buf.device_ptr_mut(&stream);
             let (mtps, _gm) = self.d_mtp_tail_per_step.device_ptr(&stream);
             memcpy_d2d_async((act + self.mtp_tail_offset) as *mut c_void, mtps as *const c_void, self.attn_tail_bytes, raw_stream)?;
         }
-        for (i, &tok_i) in draft_tokens.iter().take(accepted).enumerate() {
+        for (i, &tok_i) in draft_arr[..accepted].iter().enumerate() {
             let pos_i = pos0 + 1 + i as u32;
             let cp = MtpCatchupParams { token_id: tok_i, pos: [pos_i, pos_i, pos_i], past_len: (base_kv_len + 1 + i) as i32, h_src_row: i as i32 };
             let slot_ptr = unsafe { self.host_catchup.as_ptr().add(i * self.host_catchup_slot_bytes) };
@@ -980,8 +1005,13 @@ impl CudaMtpPlan {
             );
         }
 
-        target_tokens.truncate(accepted + 1);
-        Ok(SpecBatchResult { tokens: target_tokens, draft_tokens, accepted, base_kv_len, base_pos: pos0 })
+        Ok(SpecBatchResult {
+            tokens: target_arr[..accepted + 1].to_vec(),
+            draft_tokens: draft_arr[..self.k_draft].to_vec(),
+            accepted,
+            base_kv_len,
+            base_pos: pos0,
+        })
     }
 
     /// Rewinds `cs.active_buf` (including `mtp_tail`, `last_hidden`, `pending_h`) to exact `base_kv_len + prefix_steps`.

@@ -242,3 +242,30 @@ fn episode_checkpoint_advances_bit_exactly_across_reallocation_and_full_restart(
     a.restart_episode().unwrap();
     identical(&a, &ref_base);
 }
+
+#[test]
+fn release_snapshot_lifo_frees_top_and_preserves_older() {
+    let s = setup();
+    let (mut a, mut b) = (s.session(), s.session());
+    a.add_text(&s.ids[..30]).unwrap();
+    b.add_text(&s.ids[..30]).unwrap();
+
+    // Strict LIFO behavior: releasing a non-top snapshot is a no-op; releasing the top snapshot pops it.
+    let s1 = a.snapshot();
+    a.add_text(&s.ids[30..35]).unwrap();
+    let s2 = a.snapshot();
+    a.release_snapshot(s1); // non-top: must NOT remove s1 or s2
+    a.release_snapshot(s2); // top: pops s2
+    assert!(a.rollback(s2).is_err(), "released top snapshot must no longer exist");
+    a.rollback(s1).unwrap();
+    identical(&a, &b);
+
+    // Releasing per-token temporary marks keeps `s1` alive across >8 tokens (default ring keep = 8).
+    for _ in 0..24 {
+        let tmp = a.snapshot();
+        let _ = a.write(Pick::Best).unwrap();
+        a.release_snapshot(tmp);
+    }
+    a.rollback(s1).unwrap();
+    identical(&a, &b);
+}

@@ -204,6 +204,8 @@ pub struct CudaState {
     pub decode_plan: Option<Box<super::graph::CudaDecodePlan>>,
     /// Lazily captured MTP speculative decode & verify plan bound to this `CudaState`.
     pub mtp_plan: Option<Box<super::mtp::CudaMtpPlan>>,
+    /// Reusable host staging buffer for Layer-1 Ngram row gathers (avoids per-step `Vec` allocations).
+    pub ngram_buf: Vec<u8>,
 }
 
 impl CudaState {
@@ -238,6 +240,7 @@ impl CudaState {
             mtp_kv_len: 0,
             decode_plan: None,
             mtp_plan: None,
+            ngram_buf: Vec::new(),
         })
     }
 
@@ -319,7 +322,31 @@ impl CudaState {
             mtp_kv_len: self.mtp_kv_len,
             decode_plan: None,
             mtp_plan: None,
+            ngram_buf: Vec::new(),
         })
+    }
+
+    /// Extracts MTP's dedicated 1-layer `[mtp_k, mtp_v, mtp_index, mtp_tail]` tensors for parity testing.
+    pub fn mtp_values(&self) -> Result<Vec<Tensor>> {
+        ensure!(self.layout.has_mtp, "CudaState has no MTP slabs");
+        set_device(&self.dev)?;
+        let stream = self.dev.cuda_stream();
+        let l = &self.layout;
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let (act_base, _ga) = self.active_buf.device_ptr(&stream);
+        let k_addr = slabs.mtp_k_slab.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp_k_slab"))?.device_ptr(&stream).0;
+        let v_addr = slabs.mtp_v_slab.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp_v_slab"))?.device_ptr(&stream).0;
+        let idx_addr = slabs.mtp_index_slab.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp_index_slab"))?.device_ptr(&stream).0;
+        let tail_off = l.mtp_tail_offset.ok_or_else(|| anyhow::anyhow!("missing mtp_tail_offset"))?;
+        let complete = self.mtp_kv_len / l.attn_group;
+        let tail_len = self.mtp_kv_len % l.attn_group;
+        let kv_width = l.attn_kv_heads * l.attn_dim;
+        Ok(vec![
+            self.copy_out_tensor(k_addr, l.dtype, (self.mtp_kv_len, kv_width))?,
+            self.copy_out_tensor(v_addr, l.dtype, (self.mtp_kv_len, kv_width))?,
+            self.copy_out_tensor(idx_addr, DType::F32, (complete, l.attn_search_dim))?,
+            self.copy_out_tensor(act_base + tail_off as u64, l.dtype, (tail_len, l.attn_tail_stride))?,
+        ])
     }
 
     /// Copies a byte range from a raw device address into a fresh Candle `Tensor` for `State::values()` parity tests.

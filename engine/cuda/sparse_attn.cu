@@ -71,6 +71,45 @@ __global__ void attn_qk_norm_rope_kv_write_kernel(
     }
 }
 
+// KV-only slab write for MTP prefill/catchup (`proj` is packed `[K, V, SK]` with `2*kv_heads*dim + search_dim` cols).
+template <typename T>
+__global__ void attn_kv_write_only_kernel(
+    const T* __restrict__ proj,
+    const T* __restrict__ cos_in,
+    const T* __restrict__ sin_in,
+    const float* __restrict__ k_scale,
+    T* __restrict__ k_slab,
+    T* __restrict__ v_slab,
+    int tokens,
+    int past_len,
+    int kv_heads,
+    int dim,
+    int rotary,
+    int proj_cols,
+    float eps
+) {
+    const int t = blockIdx.x;
+    const int kh = blockIdx.y;
+    if (t >= tokens || kh >= kv_heads) return;
+
+    const int v_off = kv_heads * dim;
+    const T* p_row = proj + static_cast<size_t>(t) * proj_cols;
+    const T* cos_row = cos_in + static_cast<size_t>(t) * rotary;
+    const T* sin_row = sin_in + static_cast<size_t>(t) * rotary;
+    const size_t kv_idx = (static_cast<size_t>(past_len + t) * kv_heads + kh) * dim;
+
+    __shared__ float s_vec[256];
+    qwen4::rmsnorm_partial_rope_from_src<T, T>(
+        s_vec, p_row + static_cast<size_t>(kh) * dim, k_scale, cos_row, sin_row,
+        k_slab + kv_idx, dim, rotary, eps
+    );
+    const T* v_src = p_row + v_off + static_cast<size_t>(kh) * dim;
+    T* v_dst = v_slab + kv_idx;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        v_dst[d] = v_src[d];
+    }
+}
+
 // ---------------------------------------------------------------- Kernel 1b: Group index compression + tail update
 
 template <typename T>
@@ -382,6 +421,47 @@ int launch_attn_prep_and_slab_update(
 }
 
 template <typename T>
+int launch_attn_prep_kv_only(
+    const T* proj, const T* cos_in, const T* sin_in,
+    const float* k_scale, const float* sk_scale,
+    T* k_slab, T* v_slab, float* index_slab, T* tail,
+    int tokens, int past_len, int kv_heads, int dim,
+    int search_dim, int rotary, int group, float eps, cudaStream_t stream
+) {
+    if (tokens <= 0) return static_cast<int>(cudaSuccess);
+    const int sk_off = 2 * kv_heads * dim;
+    const int proj_cols = sk_off + search_dim;
+
+    const int max_d = (dim > search_dim) ? dim : search_dim;
+    attn_kv_write_only_kernel<T><<<dim3(tokens, kv_heads), qwen4::next_pow2_clamped(max_d), 0, stream>>>(
+        proj, cos_in, sin_in, k_scale, k_slab, v_slab,
+        tokens, past_len, kv_heads, dim, rotary, proj_cols, eps
+    );
+    QWEN4_CUDA_CHECK_LAST();
+
+    const int tail_len = past_len % group;
+    const int have = tail_len + tokens;
+    const int new_groups = have / group;
+    const int rem = have - new_groups * group;
+
+    if (new_groups > 0) {
+        attn_compress_groups_kernel<T><<<new_groups, qwen4::next_pow2_clamped(search_dim), 0, stream>>>(
+            proj, cos_in, sin_in, tail, sk_scale, index_slab,
+            past_len, group, search_dim, rotary, proj_cols, sk_off, eps
+        );
+        QWEN4_CUDA_CHECK_LAST();
+    }
+
+    if (rem > 0) {
+        attn_write_tail_kernel<T><<<1, 256, 0, stream>>>(
+            proj, cos_in, sin_in, tail, tokens, past_len, group, search_dim, rotary, proj_cols, sk_off
+        );
+        QWEN4_CUDA_CHECK_LAST();
+    }
+    return static_cast<int>(cudaSuccess);
+}
+
+template <typename T>
 int launch_attn_sparse_forward(
     const T* q, const T* k_slab, const T* v_slab,
     const float* sq, const float* index_slab, const T* proj,
@@ -466,6 +546,32 @@ int qwen4_attn_prep_and_slab_update_bf16(
         proj, cos_in, sin_in, q_scale, k_scale, sq_scale, sk_scale,
         q_out, sq_out, k_slab, v_slab, index_slab, tail,
         tokens, past_len, heads, kv_heads, dim, search_heads, search_dim, rotary, group, eps, stream
+    );
+}
+
+int qwen4_attn_prep_kv_only_f32(
+    const float* proj, const float* cos_in, const float* sin_in,
+    const float* k_scale, const float* sk_scale,
+    float* k_slab, float* v_slab, float* index_slab, float* tail,
+    int tokens, int past_len, int kv_heads, int dim,
+    int search_dim, int rotary, int group, float eps, cudaStream_t stream
+) {
+    return launch_attn_prep_kv_only<float>(
+        proj, cos_in, sin_in, k_scale, sk_scale, k_slab, v_slab, index_slab, tail,
+        tokens, past_len, kv_heads, dim, search_dim, rotary, group, eps, stream
+    );
+}
+
+int qwen4_attn_prep_kv_only_bf16(
+    const __nv_bfloat16* proj, const __nv_bfloat16* cos_in, const __nv_bfloat16* sin_in,
+    const float* k_scale, const float* sk_scale,
+    __nv_bfloat16* k_slab, __nv_bfloat16* v_slab, float* index_slab, __nv_bfloat16* tail,
+    int tokens, int past_len, int kv_heads, int dim,
+    int search_dim, int rotary, int group, float eps, cudaStream_t stream
+) {
+    return launch_attn_prep_kv_only<__nv_bfloat16>(
+        proj, cos_in, sin_in, k_scale, sk_scale, k_slab, v_slab, index_slab, tail,
+        tokens, past_len, kv_heads, dim, search_dim, rotary, group, eps, stream
     );
 }
 

@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
-    let (mut ears, mut answers, mut once, mut live, mut quiet_idle, mut regions) = (None, None, false, false, false, false);
+    let (mut ears, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut measure_quiet) = (None, None, false, false, false, false, false);
     let (mut voice_dir, mut voice_device, mut voice_dtype, mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (None, None, None, false, false, false, false);
     let mut voice_cfg = VoiceConfig::default();
@@ -60,6 +60,10 @@ fn main() -> Result<()> {
         }
         if a == "--live" {
             live = true;
+            continue;
+        }
+        if a == "--measure-quiet" {
+            measure_quiet = true;
             continue;
         }
         if a == "--quiet-idle" {
@@ -118,6 +122,9 @@ fn main() -> Result<()> {
         }
     }
     let mut set = if live { Settings::default().with_live() } else { Settings::default() };
+    if measure_quiet {
+        set.measure_quiet = true;
+    }
     if quiet_idle {
         set.quiet_when_idle = true;
     }
@@ -338,6 +345,10 @@ impl<M: Mind> Mind for Shown<M> {
 
     fn mark(&mut self) -> Self::Mark {
         self.inner.mark()
+    }
+
+    fn unmark(&mut self, mark: Self::Mark) {
+        self.inner.unmark(mark);
     }
 
     fn back(&mut self, to: Self::Mark) -> Result<()> {

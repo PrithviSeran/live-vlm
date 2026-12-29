@@ -158,6 +158,14 @@ extern_typed! {
         search_heads: c_int, search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_attn_prep_kv_only(qwen4_attn_prep_kv_only_f32, qwen4_attn_prep_kv_only_bf16)(
+        proj: *const c_void, cos_in: *const c_void, sin_in: *const c_void,
+        k_scale: *const c_void, sk_scale: *const c_void,
+        k_slab: *mut c_void, v_slab: *mut c_void, index_slab: *mut f32, tail: *mut c_void,
+        tokens: c_int, past_len: c_int, kv_heads: c_int, dim: c_int,
+        search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_attn_sparse_forward(qwen4_attn_sparse_forward_f32, qwen4_attn_sparse_forward_bf16)(
         q: *const c_void, k_slab: *const c_void, v_slab: *const c_void,
         sq: *const f32, index_slab: *const f32, proj: *const c_void,
@@ -210,6 +218,13 @@ extern_typed! {
         hidden: c_int, wide: c_int, stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_graph_attn_kv_only_1tok(qwen4_graph_attn_kv_only_1tok_f32, qwen4_graph_attn_kv_only_1tok_bf16)(
+        params: *const c_void, proj: *const c_void, cos_in: *const c_void, sin_in: *const c_void,
+        k_scale: *const c_void, sk_scale: *const c_void,
+        k_slab: *mut c_void, v_slab: *mut c_void, index_slab: *mut f32, tail: *mut c_void,
+        kv_heads: c_int, dim: c_int, search_dim: c_int, rotary: c_int, group: c_int, eps: f32, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_verify_embed_rope_v(qwen4_verify_embed_rope_v_f32, qwen4_verify_embed_rope_v_bf16)(
         params: *const c_void, embed_table: *const c_void, inv_axis: *const c_int, inv_freq: *const f32,
         h_out: *mut c_void, cos_out: *mut c_void, sin_out: *mut c_void,
@@ -251,7 +266,8 @@ extern_typed! {
     ) -> c_int;
 
     fn qwen4_verify_argmax_v(qwen4_verify_argmax_v_f32, qwen4_verify_argmax_v_bf16)(
-        logits: *const c_void, out_ids: *mut u32, vocab: c_int, v_tokens: c_int, stream: *mut c_void,
+        logits: *const c_void, block_vals: *mut f32, block_idxs: *mut u32, out_ids: *mut u32,
+        vocab: c_int, v_tokens: c_int, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_commit_range(qwen4_commit_range_f32, qwen4_commit_range_bf16)(
@@ -1813,7 +1829,8 @@ pub fn ngram_fused_state(
     let scratch_arc = get_scratch(&MIX_SCRATCH, &dev, MixScratch::new)?;
     let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
     let scratch = &mut *scratch_guard;
-    if keep > 0 {
+    let in_place = keep > 0 && keep <= 16;
+    if keep > 0 && !in_place {
         grow(&mut scratch.ngram_past_tmp_bytes, &dev, past_bytes.max(16))?;
     }
 
@@ -1821,13 +1838,19 @@ pub fn ngram_fused_state(
         let (pt_p, _g9) = scratch.ngram_past_tmp_bytes.device_ptr_mut(&stream);
         let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
         let past_ptr = if keep > 0 { (act_base + past_off as u64) as *mut c_void } else { std::ptr::null_mut() };
-        let past_out_ptr = if keep > 0 { pt_p as *mut c_void } else { std::ptr::null_mut() };
+        let past_out_ptr = if keep == 0 {
+            std::ptr::null_mut()
+        } else if in_place {
+            past_ptr
+        } else {
+            pt_p as *mut c_void
+        };
         let out_slice = ngram_launch(
             &dev, &stream, dtype, &x, &k_raw, &val, &key_scale, &query_scale, &conv_scale, &conv_w,
             past_ptr as *const c_void, past_out_ptr, tokens, hidden, streams, kernel_size, dilation, eps,
             &mut scratch.ngram_gated_bytes, &mut scratch.ngram_cin_bytes, "qwen4_ngram_state",
         )?;
-        if keep > 0 {
+        if keep > 0 && !in_place {
             memcpy_d2d_async(past_ptr, past_out_ptr as *const c_void, past_bytes, stream_ptr(&stream))?;
         }
         out_slice
@@ -1966,6 +1989,122 @@ pub fn attn_forward_mtp_state(
         proj, cos, sin, q_scale, k_scale, sq_scale, sk_scale,
         state, None, heads, kv_heads, dim, search_heads, search_dim, limit, group, eps,
     )
+}
+
+/// KV/index/tail-only MTP slab update for `T >= 1` (`proj` is packed `[K, V, SK]` with `2*kv_heads*dim + search_dim` cols).
+/// Skips Q, SQ, indexer scoring/top-K, split-K/prefill attention, and output projection.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prep_kv_only_mtp_state(
+    proj: &Tensor, cos: &Tensor, sin: &Tensor,
+    k_scale: &Tensor, sk_scale: &Tensor,
+    state: &mut state::CudaState,
+    kv_heads: usize, dim: usize, search_dim: usize,
+    group: usize, eps: f64,
+) -> Result<()> {
+    let (proj, cos, sin, k_scale, sk_scale) = (
+        contig(proj)?, contig(cos)?, contig(sin)?, contig(k_scale)?, contig(sk_scale)?,
+    );
+    let dtype = proj.dtype();
+    let (tokens, proj_cols) = proj.dims2()?;
+    let rotary = cos.dim(1)?;
+    let past_len = state.mtp_kv_len;
+    ensure!(
+        past_len.saturating_add(tokens) <= state.layout.cap,
+        "MTP KV slab capacity {} exceeded (past={past_len} + {tokens})",
+        state.layout.cap
+    );
+    let expected_proj_cols = 2 * kv_heads * dim + search_dim;
+    ensure!(
+        state.layout.has_mtp
+            && dtype == state.layout.dtype && cos.dtype() == dtype && sin.dtype() == dtype
+            && cos.dims() == [tokens, rotary] && sin.dims() == [tokens, rotary]
+            && k_scale.dtype() == DType::F32 && sk_scale.dtype() == DType::F32
+            && k_scale.elem_count() == dim && sk_scale.elem_count() == search_dim
+            && proj_cols == expected_proj_cols && tokens > 0 && tokens <= 65535
+            && kv_heads > 0 && kv_heads <= 65535 && dim > 0 && dim <= 256
+            && search_dim > 0 && search_dim <= 256 && rotary.is_multiple_of(2)
+            && rotary <= dim && rotary <= search_dim && group > 0
+            && i32::try_from(past_len.saturating_add(tokens)).is_ok(),
+        "attn_prep_kv_only_mtp_state dim/bounds check failed"
+    );
+
+    let ((ps, pl), (cs, cl), (ss, sl), (kss, ksl), (skss, sksl)) = (
+        proj.storage_and_layout(), cos.storage_and_layout(), sin.storage_and_layout(),
+        k_scale.storage_and_layout(), sk_scale.storage_and_layout(),
+    );
+    let (pc, cc, sc, ksc, sksc) = (
+        as_cuda(&ps, "attn_prep_kv_only_mtp_state")?, as_cuda(&cs, "attn_prep_kv_only_mtp_state")?,
+        as_cuda(&ss, "attn_prep_kv_only_mtp_state")?, as_cuda(&kss, "attn_prep_kv_only_mtp_state")?,
+        as_cuda(&skss, "attn_prep_kv_only_mtp_state")?,
+    );
+    let dev = state.dev.clone();
+    check_same_device(&dev, &[pc, cc, sc, ksc, sksc], "attn_prep_kv_only_mtp_state")?;
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+
+    let mut slabs_guard = state.slabs.lock().unwrap_or_else(|e| e.into_inner());
+    let slabs = &mut *slabs_guard;
+    let tail_off = state.layout.mtp_tail_offset.ok_or_else(|| anyhow::anyhow!("missing mtp_tail_offset"))? as u64;
+
+    {
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cp, _g1) = storage_const_ptr(cc, cl, &stream, dtype)?;
+        let (sp, _g2) = storage_const_ptr(sc, sl, &stream, dtype)?;
+        let (ksp, _g3) = storage_const_ptr(ksc, ksl, &stream, DType::F32)?;
+        let (sksp, _g4) = storage_const_ptr(sksc, sksl, &stream, DType::F32)?;
+
+        let k_slice = slabs.mtp_k_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_k_slab"))?;
+        let v_slice = slabs.mtp_v_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_v_slab"))?;
+        let idx_slice = slabs.mtp_index_slab.as_mut().ok_or_else(|| anyhow::anyhow!("missing mtp_index_slab"))?;
+        let (k_base, _gk) = k_slice.device_ptr_mut(&stream);
+        let (v_base, _gv) = v_slice.device_ptr_mut(&stream);
+        let (idx_base, _gi) = idx_slice.device_ptr_mut(&stream);
+        let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
+
+        let rc = unsafe {
+            qwen4_attn_prep_kv_only(
+                dtype, pp, cp, sp, ksp, sksp,
+                k_base as *mut c_void, v_base as *mut c_void, idx_base as *mut f32,
+                (act_base + tail_off) as *mut c_void,
+                tokens as c_int, past_len as c_int, kv_heads as c_int, dim as c_int,
+                search_dim as c_int, rotary as c_int, group as c_int, eps as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_attn_prep_kv_only")?;
+    }
+    drop(slabs_guard);
+    Ok(())
+}
+
+/// Direct 2-stage multi-block `verify_argmax_v` helper for unit-testing F32/BF16 parity and tie-breaking.
+pub fn verify_argmax_v(logits: &Tensor) -> Result<Vec<u32>> {
+    let logits = contig(logits)?;
+    let dtype = logits.dtype();
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "verify_argmax_v expects F32/BF16");
+    let (v_tokens, vocab) = logits.dims2()?;
+    ensure!(v_tokens > 0 && vocab > 0 && i32::try_from(vocab).is_ok() && i32::try_from(v_tokens).is_ok(), "verify_argmax_v invalid shape");
+    let (ls, ll) = logits.storage_and_layout();
+    let lc = as_cuda(&ls, "verify_argmax_v")?;
+    let dev = lc.device.clone();
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+    let mut block_vals = dev.alloc_zeros::<f32>(v_tokens * 64)?;
+    let mut block_idxs = dev.alloc_zeros::<u32>(v_tokens * 64)?;
+    let mut out_ids = dev.alloc_zeros::<u32>(v_tokens)?;
+    {
+        let (lp, _gl) = storage_const_ptr(lc, ll, &stream, dtype)?;
+        let (bvp, _gv) = block_vals.device_ptr_mut(&stream);
+        let (bip, _gi) = block_idxs.device_ptr_mut(&stream);
+        let (op, _go) = out_ids.device_ptr_mut(&stream);
+        let rc = unsafe {
+            qwen4_verify_argmax_v(
+                dtype, lp, bvp as *mut f32, bip as *mut u32, op as *mut u32,
+                vocab as c_int, v_tokens as c_int, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_verify_argmax_v")?;
+    }
+    Ok(dev.clone_dtoh(&out_ids)?)
 }
 
 #[allow(clippy::too_many_arguments)]

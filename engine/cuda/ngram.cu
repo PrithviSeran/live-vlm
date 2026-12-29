@@ -115,15 +115,16 @@ __global__ void ngram_gate_conv_norm_kernel(
 
 // Causal dilated depthwise conv1d + silu + residual add (`gated + silu(near)`) + exact `new_past` output.
 // Works for arbitrary T >= 1, kernel_size >= 1, dilation >= 1 (keep = (kernel_size - 1) * dilation).
+// Safe when `past_in == past_out` whenever `keep <= 16` (register-buffered per channel).
 // Grid = dim3(ceil(wide / 256)), Block = 256. Each thread owns one channel `c` across `tokens` and `keep`.
 template <typename T>
 __global__ void ngram_dilated_conv_silu_add_kernel(
     const T* __restrict__ conv_in,
-    const T* __restrict__ past_in,
+    const T* past_in,
     const T* __restrict__ weight,
     const T* __restrict__ gated,
     T* __restrict__ out,
-    T* __restrict__ past_out,
+    T* past_out,
     int tokens,
     int wide,
     int kernel_size,
@@ -135,10 +136,19 @@ __global__ void ngram_dilated_conv_silu_add_kernel(
     const size_t W = static_cast<size_t>(wide);
     const size_t C = static_cast<size_t>(c);
     const int keep = (kernel_size - 1) * dilation;
+    constexpr int MAX_REG_KEEP = 16;
+
+    T past_reg[MAX_REG_KEEP];
+    const bool use_reg = (keep <= MAX_REG_KEEP);
+    if (use_reg) {
+        for (int r = 0; r < keep; ++r) {
+            past_reg[r] = past_in[static_cast<size_t>(r) * W + C];
+        }
+    }
 
     auto read_joined = [&](int r) -> float {
         if (r < keep) {
-            return qwen4::to_f32(past_in[static_cast<size_t>(r) * W + C]);
+            return qwen4::to_f32(use_reg ? past_reg[r] : past_in[static_cast<size_t>(r) * W + C]);
         }
         return qwen4::to_f32(conv_in[static_cast<size_t>(r - keep) * W + C]);
     };
@@ -156,7 +166,7 @@ __global__ void ngram_dilated_conv_silu_add_kernel(
     for (int r = 0; r < keep; ++r) {
         const int src_r = tokens + r;
         const T val = (src_r < keep)
-            ? past_in[static_cast<size_t>(src_r) * W + C]
+            ? (use_reg ? past_reg[src_r] : past_in[static_cast<size_t>(src_r) * W + C])
             : conv_in[static_cast<size_t>(src_r - keep) * W + C];
         past_out[static_cast<size_t>(r) * W + C] = val;
     }

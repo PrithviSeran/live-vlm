@@ -1076,6 +1076,279 @@ mod gpu {
             std::panic::resume_unwind(payload);
         }
     }
+
+    #[test]
+    fn cuda_p27a_verify_argmax_v_matches_cpu_with_ties_and_bf16_vec() {
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let cpu_argmax = |row: &[f32]| -> u32 {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = usize::MAX;
+            for (i, &raw) in row.iter().enumerate() {
+                let v = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+                if best_i == usize::MAX || v > best_v || (v == best_v && i < best_i) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i as u32
+        };
+
+        for &(v_tokens, vocab) in &[(1usize, 7usize), (4, 255), (4, 256), (4, 1000), (3, 1003), (8, 4096), (4, 248_320)] {
+            for dtype in [DType::F32, DType::BF16] {
+                let mut data = Vec::with_capacity(v_tokens * vocab);
+                for t in 0..v_tokens {
+                    for i in 0..vocab {
+                        let v = if t == 0 && i == vocab - 1 {
+                            9.5f32 // max at very last element (tests BF16 tail!)
+                        } else if t == 1 && (i == 17 || i == vocab / 2) {
+                            7.25f32 // exact tie across blocks -> lowest index (17) must win!
+                        } else if t == 2 && i % 5 == 0 {
+                            f32::NAN
+                        } else if t == 2 {
+                            f32::NEG_INFINITY
+                        } else {
+                            ((i as f32 * 0.013 + t as f32).sin()) * 3.0
+                        };
+                        data.push(v);
+                    }
+                }
+                let t_dev = Tensor::from_vec(data, (v_tokens, vocab), &dev).unwrap().to_dtype(dtype).unwrap();
+                let roundtrip = t_dev.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu).unwrap().to_vec2::<f32>().unwrap();
+                let want: Vec<u32> = roundtrip.iter().map(|r| cpu_argmax(r)).collect();
+                let got = engine::cuda::verify_argmax_v(&t_dev).unwrap();
+                assert_eq!(got, want, "verify_argmax_v mismatch for v={v_tokens} vocab={vocab} dtype={dtype:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_p27a_ngram_inplace_conv_matches_reference() {
+        use engine::cuda::state::{CudaState, CudaStateLayout};
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let (hidden, streams, kernel_size, dilation, eps) = (64usize, 4usize, 4usize, 3usize, 1e-6f64);
+        let wide = hidden * streams;
+        let keep = (kernel_size - 1) * dilation; // 9 <= 16 -> exercises in-place register-buffered path!
+
+        for (dtype, tol) in [(DType::F32, 1e-4_f32), (DType::BF16, 2.5e-2_f32)] {
+            let layout = Arc::new(
+                CudaStateLayout::new(
+                    vec![], dtype, 64, hidden, streams, 2, 16, 16, 96, 3, 2, 32, 32, 16, 4, Some((keep, wide)), false,
+                )
+                .unwrap(),
+            );
+            let mut cs = CudaState::new(&dev, layout).unwrap();
+            let mut ref_past = Tensor::zeros((keep, wide), dtype, &dev).unwrap();
+
+            let ks = Tensor::from_vec((0..wide).map(|i| 0.8 + (i as f32 * 0.01).sin() * 0.2).collect::<Vec<_>>(), (wide,), &dev).unwrap();
+            let qs = Tensor::from_vec((0..wide).map(|i| 0.9 + (i as f32 * 0.02).cos() * 0.2).collect::<Vec<_>>(), (wide,), &dev).unwrap();
+            let csc = Tensor::from_vec((0..wide).map(|i| 1.0 + (i as f32 * 0.03).sin() * 0.1).collect::<Vec<_>>(), (wide,), &dev).unwrap();
+            let cw = Tensor::from_vec(
+                (0..kernel_size * wide).map(|i| ((i as f32) * 0.07).sin() * 0.3).collect::<Vec<_>>(),
+                (kernel_size, wide),
+                &dev,
+            )
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+
+            // Sequential chunks of varying T (including T < keep, T == 1, T > keep) to stress in-place shift!
+            for (step, &t) in [1usize, 3, 4, 17, 2].iter().enumerate() {
+                let x = Tensor::from_vec((0..t * wide).map(|i| ((i + step * 31) as f32 * 0.05).sin() * 0.5).collect::<Vec<_>>(), (t, wide), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let kr = Tensor::from_vec((0..t * wide).map(|i| ((i + step * 17) as f32 * 0.09).cos() * 0.4).collect::<Vec<_>>(), (t, wide), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let val = Tensor::from_vec((0..t * hidden).map(|i| ((i + step * 13) as f32 * 0.11).sin() * 0.6).collect::<Vec<_>>(), (t, hidden), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+
+                let got = engine::cuda::ngram_fused_state(&x, &kr, &val, &ks, &qs, &csc, &cw, &mut cs, streams, dilation, eps).unwrap();
+                let (want, new_past) = engine::cuda::ngram_fused(&x, &kr, &val, &ks, &qs, &csc, &ref_past, &cw, streams, dilation, eps).unwrap();
+                ref_past = new_past;
+
+                let (w, rel) = super::common::gap(&got, &want);
+                assert!(rel < tol, "in-place ngram out mismatch step={step} T={t} {dtype:?}: worst={w:.2e} rel={rel:.2e}");
+                let state_vals = cs.values().unwrap();
+                let (pw, prel) = super::common::gap(state_vals.last().unwrap(), &ref_past);
+                assert!(prel < tol, "in-place ngram past mismatch step={step} T={t} {dtype:?}: worst={pw:.2e} rel={prel:.2e}");
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_p27a_mtp_kv_only_and_1tok_sync_match_eager() {
+        use engine::cuda::state::{CudaState, CudaStateLayout};
+        use engine::ops::{CandleOps, CudaOps};
+        use engine::session::{Pick, Session};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+
+        // 1. Direct kernel parity: `attn_prep_kv_only_mtp_state` vs `attn_forward_mtp_state` on `mtp_values()`.
+        let (heads, kv_heads, dim, search_heads, search_dim, rotary, limit, group, eps) =
+            (4usize, 2usize, 32usize, 2usize, 32usize, 16usize, 32usize, 4usize, 1e-6f64);
+        let q_dim = heads * 2 * dim;
+        let kv_dim = kv_heads * dim;
+        let full_cols = q_dim + 2 * kv_dim + (search_heads + 1) * search_dim;
+        let sk_off = q_dim + 2 * kv_dim + search_heads * search_dim;
+        for dtype in [DType::F32, DType::BF16] {
+            let layout = Arc::new(
+                CudaStateLayout::new(
+                    vec![], dtype, 128, 64, 4, 2, 16, 16, 96, 3, kv_heads, dim, search_dim, rotary, group, None, true,
+                )
+                .unwrap(),
+            );
+            let mut cs_full = CudaState::new(&dev, layout.clone()).unwrap();
+            let mut cs_kv = CudaState::new(&dev, layout).unwrap();
+            let qs = Tensor::ones((dim,), DType::F32, &dev).unwrap();
+            let ks = Tensor::from_vec((0..dim).map(|i| 0.9 + i as f32 * 0.01).collect::<Vec<_>>(), (dim,), &dev).unwrap();
+            let sqs = Tensor::ones((search_dim,), DType::F32, &dev).unwrap();
+            let sks = Tensor::from_vec((0..search_dim).map(|i| 1.1 - i as f32 * 0.005).collect::<Vec<_>>(), (search_dim,), &dev).unwrap();
+
+            for (step, &t) in [1usize, 3, 1, 19, 2].iter().enumerate() {
+                let full_proj = Tensor::from_vec(
+                    (0..t * full_cols).map(|i| ((i + step * 53) as f32 * 0.037).sin() * 0.5).collect::<Vec<_>>(),
+                    (t, full_cols),
+                    &dev,
+                )
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+                let kv_sk_proj = Tensor::cat(
+                    &[&full_proj.narrow(1, q_dim, 2 * kv_dim).unwrap(), &full_proj.narrow(1, sk_off, search_dim).unwrap()],
+                    1,
+                )
+                .unwrap()
+                .contiguous()
+                .unwrap();
+                let cos = Tensor::from_vec((0..t * rotary).map(|i| ((i + step) as f32 * 0.1).cos()).collect::<Vec<_>>(), (t, rotary), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let sin = Tensor::from_vec((0..t * rotary).map(|i| ((i + step) as f32 * 0.1).sin()).collect::<Vec<_>>(), (t, rotary), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+
+                let _ = engine::cuda::attn_forward_mtp_state(
+                    &full_proj, &cos, &sin, &qs, &ks, &sqs, &sks, &mut cs_full,
+                    heads, kv_heads, dim, search_heads, search_dim, limit, group, eps,
+                )
+                .unwrap();
+                cs_full.mtp_kv_len += t;
+
+                engine::cuda::attn_prep_kv_only_mtp_state(
+                    &kv_sk_proj, &cos, &sin, &ks, &sks, &mut cs_kv,
+                    kv_heads, dim, search_dim, group, eps,
+                )
+                .unwrap();
+                cs_kv.mtp_kv_len += t;
+
+                let vf = cs_full.mtp_values().unwrap();
+                let vk = cs_kv.mtp_values().unwrap();
+                for (idx, (a, b)) in vk.iter().zip(&vf).enumerate() {
+                    let (w, _) = super::common::gap(a, b);
+                    assert_eq!(w, 0.0, "KV-only MTP tensor[{idx}] must be bit-identical at step={step} T={t} {dtype:?}");
+                }
+            }
+        }
+
+        // 2. Graph-backed `t = 1 && sync_mtp` parity (including kv_len == 0 start and release_snapshot pool hygiene).
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        let mut tensors: HashMap<String, Tensor> =
+            candle_core::safetensors::load(tiny_dir.join("model.safetensors"), &Device::Cpu).unwrap();
+        let hidden = cfg.text_config.hidden_size;
+        let wide = hidden * cfg.text_config.hc_count;
+        tensors.insert("mtp.pre_fc_norm_embedding.weight".into(), Tensor::zeros((hidden,), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("mtp.pre_fc_norm_hidden.weight".into(), Tensor::zeros((wide,), DType::F32, &Device::Cpu).unwrap());
+        let eye = Tensor::eye(hidden, DType::F32, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), (&eye * 0.5).unwrap());
+        tensors.insert("mtp.fc_hidden.weight".into(), (&eye * 0.5).unwrap());
+        let last_attn = cfg.text_config.layer_types.iter().rposition(|k| k != "linear_attention").unwrap();
+        let src_layer = format!("model.language_model.layers.{last_attn}.");
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.layers.0.{}", k.strip_prefix(&src_layer)?), v.clone())))
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    format!("mtp.hyper_connection_mixer.{}", k.strip_prefix("model.language_model.hyper_connection_mixer.")?),
+                    v.clone(),
+                ))
+            })
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("qwen4_p27a_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::copy(tiny_dir.join("config.json"), tmp_dir.join("config.json")).unwrap();
+        candle_core::safetensors::save(&tensors, tmp_dir.join("model.safetensors")).unwrap();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
+            let weights = engine::weights::Weights::open(&tmp_dir, &dev, DType::F32).unwrap();
+            let mtp_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CudaOps)).unwrap());
+            let ref_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CandleOps)).unwrap());
+
+            let mut ms = Session::new(mtp_model, None, tmp_cfg.image_token_id, 31).unwrap();
+            let mut rs = Session::new(ref_model, None, tmp_cfg.image_token_id, 31).unwrap();
+
+            // Start from kv_len == 0 with 1-token sync_mtp reads (exercises kv_len == 0 prev_h=zeros + graph path!),
+            // then multi-token prefill, then interleaved 1-token forced reads + MTP speculative decode!
+            for &tok in &ids[..6] {
+                ms.add_text(&[tok]).unwrap();
+                rs.add_text(&[tok]).unwrap();
+            }
+            ms.add_text(&ids[6..25]).unwrap();
+            rs.add_text(&ids[6..25]).unwrap();
+            for &tok in &ids[25..36] {
+                ms.add_text(&[tok]).unwrap();
+                rs.add_text(&[tok]).unwrap();
+            }
+            let (ml, rl) = (ms.logits().unwrap(), rs.logits().unwrap());
+            let (w, rel) = super::common::gap(&ml, &rl);
+            assert!(rel < 2e-4, "t=1 sync_mtp logits drift: worst={w:.2e} rel={rel:.2e}");
+
+            // Verify pool slot conservation via release_snapshot across 20 MTP decode tokens!
+            let opened = ms.snapshot();
+            assert_eq!(ms.cuda_pool_free_slots(), Some(7));
+            let mut m_toks = Vec::new();
+            let mut r_toks = Vec::new();
+            for _ in 0..20 {
+                let tmp = ms.snapshot();
+                m_toks.push(ms.write(Pick::Best).unwrap());
+                ms.release_snapshot(tmp);
+                assert_eq!(ms.cuda_pool_free_slots(), Some(7), "release_snapshot must return slot immediately");
+                r_toks.push(rs.write(Pick::Best).unwrap());
+            }
+            assert_eq!(m_toks, r_toks, "post-1tok-sync MTP greedy tokens must match CandleOps");
+            ms.rollback(opened).unwrap();
+            assert_eq!(ms.cuda_pool_free_slots(), Some(7), "turn.opened must survive 20+ tokens when unmark releases temp snaps");
+        }));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 #[test]

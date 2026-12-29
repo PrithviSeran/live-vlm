@@ -609,6 +609,7 @@ fn m3_mlx_mind_matches_candle_real_through_stream_and_given() {
             self.inner.chance(t)
         }
         fn mark(&mut self) -> Self::Mark { self.inner.mark() }
+        fn unmark(&mut self, mark: Self::Mark) { self.inner.unmark(mark) }
         fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> { self.inner.back(to) }
         fn context_tokens(&self) -> usize { self.inner.context_tokens() }
         fn episode_tokens(&self) -> usize { self.inner.episode_tokens() }

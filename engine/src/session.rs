@@ -568,6 +568,22 @@ impl Session {
         id
     }
 
+    /// Releases a snapshot if it is still the most recent one (strict LIFO).
+    /// Zero GPU work: returns the pool slot to the free-list and cancels any deferred MTP materialization.
+    pub fn release_snapshot(&mut self, id: SnapshotId) {
+        #[cfg(feature = "cuda")]
+        if let Some(pool) = self.cuda.pool.as_mut() {
+            if self.cuda.snaps.back().is_some_and(|s| s.id == id) {
+                let snap = self.cuda.snaps.pop_back().expect("checked non-empty");
+                pool.release_slot(snap.slot);
+            }
+            return;
+        }
+        if self.snapshots.back().is_some_and(|(i, _)| *i == id) {
+            self.snapshots.pop_back();
+        }
+    }
+
     /// Goes back to a snapshot, which stays valid. Later snapshots are dropped, because the attention cache they point
     /// to is about to be overwritten.
     pub fn rollback(&mut self, id: SnapshotId) -> Result<()> {
@@ -767,19 +783,36 @@ fn random(state: &mut u64) -> f32 {
 }
 
 /// Picks from the smallest set of likeliest tokens whose chances add up to `top_p`.
+/// Pre-filters negligible-mass logits (`< best - 15 * temperature`) before sorting to avoid sorting 248k elements on CPU.
 fn choose(scores: &[f32], temperature: f32, top_p: f32, r: f32) -> u32 {
     let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut p: Vec<(u32, f32)> = scores.iter().enumerate().map(|(i, s)| (i as u32, ((s - best) / temperature).exp())).collect();
+    let mut p: Vec<(u32, f32)> = if temperature > 0.0 && temperature.is_finite() && best.is_finite() {
+        let cutoff = best - 15.0 * temperature;
+        let mut cands = Vec::with_capacity(256);
+        for (i, &s) in scores.iter().enumerate() {
+            if s >= cutoff {
+                cands.push((i as u32, ((s - best) / temperature).exp()));
+            }
+        }
+        if cands.is_empty() {
+            scores.iter().enumerate().map(|(i, s)| (i as u32, ((s - best) / temperature).exp())).collect()
+        } else {
+            cands
+        }
+    } else {
+        scores.iter().enumerate().map(|(i, s)| (i as u32, ((s - best) / temperature).exp())).collect()
+    };
     p.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let total: f32 = p.iter().map(|x| x.1).sum();
-    let (mut kept, mut n) = (0.0, 0);
-    while n < p.len() && (n == 0 || kept < top_p * total) {
-        kept += p[n].1;
+    let total: f64 = p.iter().map(|x| x.1 as f64).sum();
+    let keep_mass = (top_p as f64) * total;
+    let (mut kept, mut n) = (0.0f64, 0usize);
+    while n < p.len() && (n == 0 || kept < keep_mass) {
+        kept += p[n].1 as f64;
         n += 1;
     }
-    let mut left = r * kept;
+    let mut left = (r as f64) * kept;
     for &(id, w) in &p[..n] {
-        left -= w;
+        left -= w as f64;
         if left < 0.0 {
             return id;
         }
@@ -801,5 +834,61 @@ mod tests {
         assert!((seen[1] as f32 / 20_000.0 - 0.6).abs() < 0.02, "{seen:?}");
         assert_eq!(seen[2], 0);
         assert_eq!(choose(&scores, 1.0, 0.5, 0.99), 1);
+    }
+
+    #[test]
+    fn choose_prefilter_matches_exact_full_sort() {
+        fn exact_full_sort(scores: &[f32], temperature: f32, top_p: f32, r: f32) -> u32 {
+            let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut p: Vec<(u32, f32)> = scores
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i as u32, ((s - best) / temperature).exp()))
+                .collect();
+            p.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let total: f64 = p.iter().map(|x| x.1 as f64).sum();
+            let keep_mass = (top_p as f64) * total;
+            let (mut kept, mut n) = (0.0f64, 0usize);
+            while n < p.len() && (n == 0 || kept < keep_mass) {
+                kept += p[n].1 as f64;
+                n += 1;
+            }
+            let mut left = (r as f64) * kept;
+            for &(id, w) in &p[..n] {
+                left -= w as f64;
+                if left < 0.0 {
+                    return id;
+                }
+            }
+            p[n - 1].0
+        }
+
+        // Distribution with realistic 4096-vocab tail (< best - 15*T), peaked modes, exact ties, and -INF.
+        let mut scores = vec![-50.0f32; 4096];
+        scores[7] = 12.0;
+        scores[42] = 11.4;
+        scores[43] = 11.4; // exact tie
+        scores[999] = 10.2;
+        scores[2048] = 8.5;
+        scores[3000] = f32::NEG_INFINITY;
+        scores[4095] = 0.0;
+
+        let mut seed = 12345u64;
+        for &temp in &[0.2f32, 0.7, 1.0, 1.8] {
+            for &top_p in &[0.5f32, 0.9, 0.95] {
+                for _ in 0..200 {
+                    let r = random(&mut seed);
+                    assert_eq!(
+                        choose(&scores, temp, top_p, r),
+                        exact_full_sort(&scores, temp, top_p, r),
+                        "prefilter mismatch for temp={temp} top_p={top_p} r={r}"
+                    );
+                }
+            }
+        }
+
+        // Edge case: all -INFINITY must not panic and must match fallback behavior.
+        let all_neg_inf = [f32::NEG_INFINITY; 8];
+        assert_eq!(choose(&all_neg_inf, 1.0, 0.9, 0.5), exact_full_sort(&all_neg_inf, 1.0, 0.9, 0.5));
     }
 }
