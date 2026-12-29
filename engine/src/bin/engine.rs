@@ -19,17 +19,19 @@
 
 use anyhow::{Context, Result, bail};
 use engine::config::Config;
+use engine::health::{BootProgress, BootStage, HealthModelInfo, HealthServer};
+use engine::hear::Ears;
+use engine::meter::Meter;
 use engine::model::{LoadOptions, Model};
 use engine::ops::default_ops;
 use engine::prompt::{self, PromptMode, PromptOptions};
 use engine::recorder::{Recorder, replay};
+use engine::session::{Pick, Session};
 use engine::standin::{Real, Script, Scripted, Speeds};
-use engine::meter::Meter;
 use engine::stream::{Event, Frame, FrameMode, Hold, Mind, Out, Part, Settings, Stream, ThinkMode, Timing};
 use engine::tokenizer::Tokenizer;
 use engine::vision::{Image, Vision};
-use engine::weights::{Weights, place};
-use engine::hear::Ears;
+use engine::weights::{Weights, install_sigbus_handler, place};
 use engine::wire::{Arrived, Receiver, ToEngine, receive, send};
 use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
@@ -39,11 +41,20 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> Result<()> {
+    install_sigbus_handler();
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut measure_quiet, mut ngram_gpu) =
         (None, None::<usize>, None, false, false, false, false, false, false);
+    let (mut ngram_gpu_async, mut ngram_prefetch, mut allow_second_adapter, mut prewarm, mut tcp_loopback) =
+        (false, false, false, false, false);
+    let (mut health_port, mut tokenizer_dir) = (None::<u16>, None::<PathBuf>);
+    let (mut max_slots, mut slot_kv_cap, mut snapshot_keep, mut prefill_chunk, mut decode_burst) =
+        (None::<usize>, 32_768usize, 4usize, 256usize, 8usize);
+    let (mut wss_bind, mut tls_cert, mut tls_key, mut jwt_pubkey, mut jwt_iss, mut heartbeat_url) =
+        (None::<String>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<String>, None::<String>);
+    let (mut reconnect_grace_s, mut drain_timeout_s) = (30u64, 60u64);
     let (mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (false, false, false, false);
     let (mut max_thought, mut diff_threshold, mut compact_idle, mut compact_hard, mut compact_upper, mut think, mut peek_words) =
@@ -67,6 +78,27 @@ fn main() -> Result<()> {
         }
         if a == "--ngram-gpu" {
             ngram_gpu = true;
+            continue;
+        }
+        if a == "--ngram-gpu-async" {
+            ngram_gpu = true;
+            ngram_gpu_async = true;
+            continue;
+        }
+        if a == "--ngram-prefetch" {
+            ngram_prefetch = true;
+            continue;
+        }
+        if a == "--allow-second-adapter" {
+            allow_second_adapter = true;
+            continue;
+        }
+        if a == "--prewarm" {
+            prewarm = true;
+            continue;
+        }
+        if a == "--tcp-loopback" {
+            tcp_loopback = true;
             continue;
         }
         if a == "--quiet-idle" {
@@ -95,6 +127,8 @@ fn main() -> Result<()> {
             "--record" => record = Some(PathBuf::from(value()?)),
             "--trace-dir" => trace_dir = Some(PathBuf::from(value()?)),
             "--port" => port = value()?.parse()?,
+            "--health-port" => health_port = Some(value()?.parse()?),
+            "--tokenizer" => tokenizer_dir = Some(PathBuf::from(value()?)),
             "replay" => again = Some(PathBuf::from(value()?)),
             "--model" => model = Some(PathBuf::from(value()?)),
             "--adapter" => adapter = Some(PathBuf::from(value()?)),
@@ -110,9 +144,48 @@ fn main() -> Result<()> {
             "--compact-upper" => compact_upper = Some(value()?.parse()?),
             "--think" => think = Some(parse_think(&value()?)?),
             "--peek-words" => peek_words = Some(value()?.parse()?),
+            "--max-slots" => max_slots = Some(value()?.parse()?),
+            "--slot-kv-cap" => slot_kv_cap = value()?.parse()?,
+            "--snapshot-keep" => snapshot_keep = value()?.parse()?,
+            "--prefill-chunk" => prefill_chunk = value()?.parse()?,
+            "--decode-burst" => decode_burst = value()?.parse()?,
+            "--wss-bind" => wss_bind = Some(value()?),
+            "--tls-cert" => tls_cert = Some(PathBuf::from(value()?)),
+            "--tls-key" => tls_key = Some(PathBuf::from(value()?)),
+            "--jwt-pubkey" => jwt_pubkey = Some(PathBuf::from(value()?)),
+            "--jwt-iss" => jwt_iss = Some(value()?),
+            "--heartbeat-url" => heartbeat_url = Some(value()?),
+            "--reconnect-grace-s" => reconnect_grace_s = value()?.parse()?,
+            "--drain-timeout-s" => drain_timeout_s = value()?.parse()?,
             _ => bail!("unknown option {a}"),
         }
     }
+    let _ = tcp_loopback;
+    if let Some(td) = &trace_dir
+        && td.starts_with("/workspace")
+    {
+        eprintln!(
+            "[warn] --trace-dir {} is under /workspace (RunPod MooseFS network volume); \
+             concurrent multi-pod writes to MooseFS can corrupt files — prefer /tmp/traces.",
+            td.display()
+        );
+    }
+
+    let eff_max_slots = max_slots.unwrap_or(if wss_bind.is_some() { 6 } else { 1 }).max(1);
+    let pod_id = std::env::var("RUNPOD_POD_ID").unwrap_or_else(|_| "local".into());
+    let progress = Arc::new(BootProgress::new(
+        pod_id.clone(),
+        option_env!("LIVE_VLM_COMMIT").unwrap_or("dev").to_string(),
+        eff_max_slots,
+    ));
+    let _health_server = if let Some(hp) = health_port {
+        let srv = HealthServer::start(&format!("0.0.0.0:{hp}"), progress.clone())?;
+        println!("health server listening on http://0.0.0.0:{hp} (/ping, /health, /metrics)");
+        Some(srv)
+    } else {
+        None
+    };
+
     let mut set = if live { Settings::default().with_live() } else { Settings::default() };
     if measure_quiet {
         set.measure_quiet = true;
@@ -144,7 +217,11 @@ fn main() -> Result<()> {
     if let Some(v) = peek_words {
         set.peek_words = v;
     }
-    let tok = Arc::new(Tokenizer::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/qwen4"))?);
+    let default_tok_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/qwen4");
+    let tok_path = tokenizer_dir
+        .or_else(|| model.as_ref().filter(|m| m.join("tiktoken.model").exists()).cloned())
+        .unwrap_or(default_tok_dir);
+    let tok = Arc::new(Tokenizer::load(&tok_path)?);
     if let Some(folder) = again {
         let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
         let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
@@ -155,15 +232,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
     // Candle-backed Kyutai STT uses Metal when LLM is on MLX.
-    // Spawn STT loading immediately so it overlaps with Qwen4 weight loading; join before accepting clients.
+    // In single-user TCP mode, overlap Ears::load with Model::load immediately.
     let audio_device = if device == "mlx" { "metal" } else { device.as_str() };
-    let pending_ears = ears.map(|folder| spawn_ears(&folder, audio_device, stt_pause_frames));
+    let pending_ears = if wss_bind.is_none() {
+        ears.as_ref().map(|folder| spawn_ears(folder, audio_device, stt_pause_frames))
+    } else {
+        None
+    };
     let Some(dir) = model else {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
         let ears = pending_ears.map(PendingEars::wait).transpose()?;
-        // With `--answers`, each client in turn is taken to play the next case in that folder, and the stand-in gets
-        // it right. That tries everything round the model, end to end, with nothing left to chance.
+        progress.set_stage(BootStage::Ready);
         let cases = answers.as_deref().map(engine::behave::load).transpose()?;
         let speeds = Speeds::TARGET.times(speed);
         println!("stand-in model at {speed} x the target speed, waiting on port {port}");
@@ -192,13 +272,15 @@ fn main() -> Result<()> {
     if device == "mlx" {
         #[cfg(feature = "mlx")]
         {
+            let listener = TcpListener::bind(("127.0.0.1", port))?;
             let mlx_dtype = engine::mlx::ffi::DType::parse(&dtype)?;
             let (config, mlx_model, mlx_vision) = engine::mlx::MlxMind::load_shared(&dir, mlx_dtype)?;
             println!("{} loaded in {:.1} s, {mlx_dtype:?} on MLX", dir.display(), loading.elapsed().as_secs_f64());
             let ears = pending_ears.map(PendingEars::wait).transpose()?;
+            progress.set_stage(BootStage::Ready);
             for visit in 1.. {
                 println!("\nwaiting on port {port}");
-        let _ = std::io::stdout().flush();
+                let _ = std::io::stdout().flush();
                 let inner = engine::mlx::MlxMind::from_loaded(
                     mlx_model.clone(),
                     mlx_vision.clone(),
@@ -220,24 +302,180 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "mlx"))]
         bail!("--device mlx requires compiling with `--features mlx`");
     }
-    let (device, dtype) = place(&device, &dtype)?;
-    let config = Config::load(&dir)?;
-    let mut weights = Weights::open(&dir, &device, dtype)?;
+    let (dev_obj, dtype_obj) = place(&device, &dtype)?;
+    progress.set_stage(BootStage::LoadingGpuWeights);
+    let verify_sha = std::env::var("ENGINE_VERIFY_SHA256").as_deref() == Ok("1");
+    let dir_str = dir.to_string_lossy();
+    let (config, mut weights) = if dir_str.starts_with("http://") {
+        let auth = std::env::var("ENGINE_MODEL_AUTH").ok();
+        let src = Arc::new(engine::lvlm::HttpRangeSource::parse(&dir_str, auth)?);
+        let cfg_bytes = src.fetch_file("config.json")?;
+        let cfg: Config = serde_json::from_slice(&cfg_bytes).context("parsing remote config.json")?;
+        let w = Weights::open_source(src, &dev_obj, dtype_obj, Some(&progress), verify_sha)?;
+        (cfg, w)
+    } else {
+        let cfg = Config::load(&dir)?;
+        let w = Weights::open_with_progress(&dir, &dev_obj, dtype_obj, Some(&progress), verify_sha)?;
+        (cfg, w)
+    };
     if let Some(ap) = adapter.as_deref() {
-        weights = weights.with_adapter(ap)?;
+        weights = weights.allow_second_adapter(allow_second_adapter).with_adapter(ap)?;
     }
     let mut load_opts = LoadOptions::from_env();
     if ngram_gpu {
         load_opts.ngram_gpu = true;
     }
+    if ngram_gpu_async {
+        load_opts.ngram_gpu_async = true;
+    }
+    if ngram_prefetch {
+        load_opts.ngram_prefetch = true;
+    }
+    // Reserve ~1.30 GiB per multi-user slot (KV + snapshots + STT state) before allowing `--ngram-gpu`.
+    if eff_max_slots > 1 {
+        load_opts.reserved_slot_vram_bytes = eff_max_slots * 1_400_000_000;
+    }
+    load_opts.progress = Some(progress.clone());
+
     let (model, vision) = (
-        Arc::new(Model::load_with_options(&config, &weights, default_ops(&device), load_opts)?),
+        Arc::new(Model::load_with_options(&config, &weights, default_ops(&dev_obj), load_opts)?),
         Arc::new(Vision::load(&config, &weights)?),
     );
     weights.verify_adapter_applied()?;
+    progress.set_gpu_weights_ready(true);
+    progress.set_ngram_mmap_ready(true);
+    let (rev, adapter_sha) = weights.packed_meta();
+    progress.set_model_info(HealthModelInfo {
+        format: if weights.is_packed() { "lvlm-v1".into() } else { "safetensors".into() },
+        revision: rev,
+        adapter_sha256: adapter_sha,
+        dtype: format!("{dtype_obj:?}").to_ascii_lowercase(),
+        mtp_k: model.mtp_k(),
+    });
     let atag = adapter.as_ref().map(|p| format!(" + adapter {}", p.display())).unwrap_or_default();
-    println!("{}{atag} loaded in {:.0} s, {dtype:?} on {device:?}", dir.display(), loading.elapsed().as_secs_f64());
+    println!("{}{atag} loaded in {:.1} s, {dtype_obj:?} on {dev_obj:?}", dir.display(), loading.elapsed().as_secs_f64());
+
+    // Multi-user TLS 1.3 WSS `/v1/stream` server mode (`--wss-bind`).
+    if let Some(bind_str) = wss_bind {
+        #[cfg(feature = "server")]
+        {
+            use engine::server::auth::JwtVerifier;
+            use engine::server::heartbeat::spawn_heartbeat_task;
+            use engine::server::scheduler::{MultiUserScheduler, SchedulerConfig};
+            use engine::server::stt_pool::{SttOutput, SttWorker};
+            use engine::server::ws::{WssServerConfig, spawn_wss_server};
+
+            let bind: std::net::SocketAddr = bind_str.parse().with_context(|| format!("invalid --wss-bind {bind_str:?}"))?;
+            let cert = tls_cert.context("--wss-bind requires --tls-cert <PATH>")?;
+            let key = tls_key.context("--wss-bind requires --tls-key <PATH>")?;
+            let pubkey = jwt_pubkey.context("--wss-bind requires --jwt-pubkey <PATH>")?;
+            let verifier = Arc::new(JwtVerifier::from_file(&pubkey, jwt_iss, Some(pod_id))?);
+
+            let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
+            let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+            let effective_zoom = zoom_mode && pmode == PromptMode::RegionsLocal;
+            let mut set = set;
+            set.allow_zoom = set.allow_zoom || effective_zoom;
+            let system = prompt::tokens_with_options(
+                &tok,
+                pmode,
+                effort,
+                PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt, zoom: effective_zoom },
+            );
+
+            let mut scfg = SchedulerConfig::with_defaults(system, config.image_token_id, set);
+            scfg.max_slots = eff_max_slots;
+            scfg.slot_kv_cap = slot_kv_cap;
+            scfg.snapshot_keep = snapshot_keep;
+            scfg.prefill_chunk = prefill_chunk;
+            scfg.decode_burst = decode_burst;
+            scfg.reconnect_grace_s = reconnect_grace_s;
+
+            let mut scheduler = MultiUserScheduler::new(model.clone(), Some(vision.clone()), tok.clone(), scfg)?;
+            let (stt_worker, stt_rx) = if let Some(ears_dir) = ears.as_deref() {
+                progress.set_stage(BootStage::WaitingStt);
+                let (stx, srx) = mpsc::channel::<SttOutput>();
+                let worker = Arc::new(SttWorker::spawn(ears_dir, audio_device, eff_max_slots, stt_pause_frames, stx)?);
+                progress.set_stt_ready(true);
+                (Some(worker), Some(srx))
+            } else {
+                progress.set_stt_ready(true);
+                (None, None)
+            };
+
+            if prewarm {
+                progress.set_stage(BootStage::WarmingGraphs);
+                scheduler.prewarm_batch_plans()?;
+                let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
+                warm.add_text(&[1, 2])?;
+                let _ = warm.write(Pick::Best)?;
+                progress.set_graphs_warmed(true);
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async move {
+                let handle = spawn_wss_server(
+                    WssServerConfig {
+                        bind,
+                        tls_cert: cert,
+                        tls_key: key,
+                        verifier,
+                        progress: progress.clone(),
+                        drain_timeout: Duration::from_secs(drain_timeout_s),
+                    },
+                    scheduler,
+                    stt_worker,
+                    stt_rx,
+                )
+                .await?;
+                progress.set_stage(BootStage::Ready);
+                println!("WSS server ready on wss://{}/v1/stream (max_slots={eff_max_slots})", handle.local_addr);
+
+                let hb_stop = Arc::new(AtomicBool::new(false));
+                let _hb = if let Some(url) = heartbeat_url {
+                    let token = std::env::var("ENGINE_HEARTBEAT_TOKEN").ok();
+                    Some(spawn_heartbeat_task(url, progress.clone(), token, Duration::from_secs(5), hb_stop.clone())?)
+                } else {
+                    None
+                };
+
+                #[cfg(unix)]
+                {
+                    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                println!("drain signal received — draining active sessions (timeout {drain_timeout_s}s)...");
+                hb_stop.store(true, Ordering::Release);
+                handle.drain_and_shutdown(Duration::from_secs(drain_timeout_s), &progress).await;
+                Ok::<(), anyhow::Error>(())
+            })?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "server"))]
+        {
+            let _ = (bind_str, tls_cert, tls_key, jwt_pubkey, jwt_iss, heartbeat_url, reconnect_grace_s, drain_timeout_s, slot_kv_cap, snapshot_keep, prefill_chunk, decode_burst);
+            bail!("--wss-bind requires compiling with `--features server`");
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
     let ears = pending_ears.map(PendingEars::wait).transpose()?;
+    progress.set_stt_ready(true);
+    if prewarm {
+        progress.set_stage(BootStage::WarmingGraphs);
+        let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
+        warm.add_text(&[1, 2])?;
+        let _ = warm.write(Pick::Best)?;
+        progress.set_graphs_warmed(true);
+    }
+    progress.set_stage(BootStage::Ready);
     // The model stays loaded. Each client that connects gets a conversation of its own, from the start.
     for visit in 1.. {
         println!("\nwaiting on port {port}");
@@ -245,7 +483,10 @@ fn main() -> Result<()> {
         let inner = engine::behave::real(&model, &vision, config.image_token_id)?;
         let mind = Shown { inner, tok: tok.clone(), vocab: config.text_config.vocab_size as u32, encode: (0, 0.0), read: (0, 0.0), wrote: (0, 0.0) };
         let recorder = record.as_deref().map(|p| Recorder::folder(&p.join(visit.to_string()))).transpose()?;
-        if let Err(e) = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode) {
+        progress.inc_used_slots();
+        let res = serve(mind, tok.clone(), set.clone(), recorder, trace_dir.as_deref(), visit, &listener, None, ears.as_ref(), voice_mode, canvas_mode, macos_prompt, zoom_mode);
+        progress.dec_used_slots();
+        if let Err(e) = res {
             println!("\nthat session ended with an error: {e:#}");
         }
         if once {

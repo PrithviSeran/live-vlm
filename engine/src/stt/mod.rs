@@ -59,26 +59,32 @@ pub struct DebugStep {
     pub finished_prob: f32,
 }
 
-/// End-to-end streaming Kyutai ASR state (encoder-only Mimi + 16-layer LM + 1-step audio delay).
-pub struct AsrState {
-    mimi: mimi::MimiEncoder,
-    lm: lm::SttLm,
-    device: Device,
+/// Shared immutable Kyutai STT weights (`MimiWeights` + `SttLmWeights`, ~2.0 GB VRAM loaded once
+/// and shared across `N` independent per-user [`AsrSessionState`] instances on one dedicated CUDA stream).
+pub struct SttWeights {
+    pub mimi: std::sync::Arc<mimi::MimiWeights>,
+    pub lm: std::sync::Arc<lm::SttLmWeights>,
+    pub cfg: SttConfig,
+    pub device: Device,
     asr_delay_in_tokens: usize,
     audio_pad_token: u32,
     text_start_token: u32,
     n_q: usize,
-    /// On-device `[n_q]` `u32` shift register holding the previous step's Mimi RVQ codes
-    /// (initialized to `[audio_pad_token; n_q]` to match `moshi::asr::ItemState::next_token`).
+}
+
+/// Per-user mutable streaming Kyutai ASR state (~102 MiB VRAM per slot: Mimi conv/KV + 16-layer LM KV).
+pub struct AsrSessionState {
+    mimi_state: mimi::MimiState,
+    lm_state: lm::SttLmState,
     prev_audio_codes: Tensor,
     step_idx: usize,
     text_token: u32,
     word_tokens: Vec<u32>,
 }
 
-impl AsrState {
-    /// Loads Mimi (encoder-only) and the 16-layer STT LM from a `kyutai/stt-1b-en_fr-candle` folder.
-    pub fn load(folder: &Path, device: &Device) -> Result<(Self, SttConfig)> {
+impl SttWeights {
+    /// Loads shared Mimi (encoder-only) and 16-layer STT LM weights once from `folder`.
+    pub fn load(folder: &Path, device: &Device) -> Result<std::sync::Arc<Self>> {
         let cfg_path = folder.join("config.json");
         let cfg: SttConfig = serde_json::from_str(
             &std::fs::read_to_string(&cfg_path).with_context(|| format!("reading {}", cfg_path.display()))?,
@@ -91,46 +97,50 @@ impl AsrState {
         let mimi_path = folder.join(&cfg.mimi_name);
         ensure!(mimi_path.exists(), "{} is missing", mimi_path.display());
 
-        let lm = lm::SttLm::load(&lm_path, &cfg, device)?;
-        let mimi = mimi::MimiEncoder::load(&mimi_path, cfg.n_q, device)?;
-
+        let lm = std::sync::Arc::new(lm::SttLmWeights::load(&lm_path, &cfg, device)?);
+        let mimi = std::sync::Arc::new(mimi::MimiWeights::load(&mimi_path, cfg.n_q, device)?);
         let audio_pad_token = cfg.card as u32;
         let text_start_token = cfg.text_card as u32;
-        let prev_audio_codes = Tensor::full(audio_pad_token, (cfg.n_q,), device)?;
         let asr_delay_in_tokens = (cfg.stt_config.audio_delay_seconds * 12.5) as usize;
 
-        Ok((
-            Self {
-                mimi,
-                lm,
-                device: device.clone(),
-                asr_delay_in_tokens,
-                audio_pad_token,
-                text_start_token,
-                n_q: cfg.n_q,
-                prev_audio_codes,
-                step_idx: 0,
-                text_token: 0,
-                word_tokens: Vec::new(),
-            },
+        Ok(std::sync::Arc::new(Self {
+            mimi,
+            lm,
+            device: device.clone(),
+            asr_delay_in_tokens,
+            audio_pad_token,
+            text_start_token,
+            n_q: cfg.n_q,
             cfg,
-        ))
+        }))
     }
 
-    /// Resets Mimi streaming buffers, LM KV caches, and ASR word assembly state.
-    pub fn reset(&mut self) -> Result<()> {
-        self.mimi.reset_state();
-        self.lm.reset_state();
-        self.prev_audio_codes = Tensor::full(self.audio_pad_token, (self.n_q,), &self.device)?;
-        self.step_idx = 0;
-        self.text_token = 0;
-        self.word_tokens.clear();
+    /// Allocates a fresh isolated per-slot [`AsrSessionState`] sharing these weights.
+    pub fn new_session(&self) -> Result<AsrSessionState> {
+        Ok(AsrSessionState {
+            mimi_state: self.mimi.new_state()?,
+            lm_state: self.lm.new_state()?,
+            prev_audio_codes: Tensor::full(self.audio_pad_token, (self.n_q,), &self.device)?,
+            step_idx: 0,
+            text_token: 0,
+            word_tokens: Vec::new(),
+        })
+    }
+
+    /// Resets a slot's Mimi streaming buffers, LM KV caches, and word state cleanly.
+    pub fn reset_session(&self, state: &mut AsrSessionState) -> Result<()> {
+        state.mimi_state.reset();
+        state.lm_state.reset();
+        state.prev_audio_codes = Tensor::full(self.audio_pad_token, (self.n_q,), &self.device)?;
+        state.step_idx = 0;
+        state.text_token = 0;
+        state.word_tokens.clear();
         Ok(())
     }
 
-    /// Runs `pcm` (`[1, 1, n_chunks * 1920]` F32) through encoder-only Mimi and the 16-layer LM.
-    pub fn step_pcm(&mut self, pcm: &Tensor) -> Result<StepOutput> {
-        let Some(codes) = self.mimi.encode_step(pcm)? else {
+    /// Runs `pcm` (`[1, 1, n_chunks * 1920]` F32) for one isolated user `state`.
+    pub fn step_pcm(&self, state: &mut AsrSessionState, pcm: &Tensor) -> Result<StepOutput> {
+        let Some(codes) = self.mimi.encode_step(pcm, &mut state.mimi_state)? else {
             return Ok(StepOutput { words: Vec::new(), finished_prob: 1.0 });
         };
         let steps = codes.dim(0)?;
@@ -138,18 +148,17 @@ impl AsrState {
         let mut finished_prob = 1.0f32;
         for s in 0..steps {
             let step_codes = codes.get(s)?;
-            let in_text = if self.step_idx == 0 { self.text_start_token } else { self.text_token };
-            let (next_tok, prob) = self.lm.step(in_text, &self.prev_audio_codes)?;
-            self.prev_audio_codes = step_codes;
+            let in_text = if state.step_idx == 0 { self.text_start_token } else { state.text_token };
+            let (next_tok, prob) = self.lm.step_with_state(in_text, &state.prev_audio_codes, &mut state.lm_state)?;
+            state.prev_audio_codes = step_codes;
             finished_prob = prob;
-            self.advance_word_state(next_tok, &mut words);
+            self.advance_word_state(state, next_tok, &mut words);
         }
         Ok(StepOutput { words, finished_prob })
     }
 
-    /// Runs `pcm` and returns full per-frame RVQ codes + text logits + finished prob for parity checks.
-    pub fn step_pcm_debug(&mut self, pcm: &Tensor) -> Result<Vec<DebugStep>> {
-        let Some(codes) = self.mimi.encode_step(pcm)? else {
+    pub fn step_pcm_debug(&self, state: &mut AsrSessionState, pcm: &Tensor) -> Result<Vec<DebugStep>> {
+        let Some(codes) = self.mimi.encode_step(pcm, &mut state.mimi_state)? else {
             return Ok(Vec::new());
         };
         let steps = codes.dim(0)?;
@@ -157,11 +166,12 @@ impl AsrState {
         let mut dummy_words = Vec::new();
         for s in 0..steps {
             let step_codes = codes.get(s)?;
-            let in_text = if self.step_idx == 0 { self.text_start_token } else { self.text_token };
-            let (next_tok, logits, finished_prob) = self.lm.step_with_logits(in_text, &self.prev_audio_codes)?;
+            let in_text = if state.step_idx == 0 { self.text_start_token } else { state.text_token };
+            let (next_tok, logits, finished_prob) =
+                self.lm.step_with_logits(in_text, &state.prev_audio_codes, &mut state.lm_state)?;
             let codes_vec = step_codes.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
-            self.prev_audio_codes = step_codes;
-            self.advance_word_state(next_tok, &mut dummy_words);
+            state.prev_audio_codes = step_codes;
+            self.advance_word_state(state, next_tok, &mut dummy_words);
             out.push(DebugStep {
                 audio_codes: codes_vec,
                 text_token: next_tok,
@@ -172,18 +182,59 @@ impl AsrState {
         Ok(out)
     }
 
-    fn advance_word_state(&mut self, text_token: u32, words: &mut Vec<Vec<u32>>) {
-        self.text_token = text_token;
-        self.step_idx += 1;
-        if self.step_idx >= self.asr_delay_in_tokens {
+    fn advance_word_state(&self, state: &mut AsrSessionState, text_token: u32, words: &mut Vec<Vec<u32>>) {
+        state.text_token = text_token;
+        state.step_idx += 1;
+        if state.step_idx >= self.asr_delay_in_tokens {
             if text_token == 3 || text_token == 0 {
-                if !self.word_tokens.is_empty() {
-                    words.push(std::mem::take(&mut self.word_tokens));
+                if !state.word_tokens.is_empty() {
+                    words.push(std::mem::take(&mut state.word_tokens));
                 }
             } else {
-                self.word_tokens.push(text_token);
+                state.word_tokens.push(text_token);
             }
         }
+    }
+}
+
+/// End-to-end streaming Kyutai ASR state (single-user wrapper over shared [`SttWeights`] + [`AsrSessionState`]).
+pub struct AsrState {
+    weights: std::sync::Arc<SttWeights>,
+    state: AsrSessionState,
+}
+
+impl AsrState {
+    /// Loads Mimi (encoder-only) and the 16-layer STT LM from a `kyutai/stt-1b-en_fr-candle` folder.
+    pub fn load(folder: &Path, device: &Device) -> Result<(Self, SttConfig)> {
+        let weights = SttWeights::load(folder, device)?;
+        let cfg = weights.cfg.clone();
+        let state = weights.new_session()?;
+        Ok((Self { weights, state }, cfg))
+    }
+
+    /// Creates a new isolated `AsrState` sharing already-loaded `weights` (~102 MiB VRAM).
+    pub fn from_shared(weights: std::sync::Arc<SttWeights>) -> Result<Self> {
+        let state = weights.new_session()?;
+        Ok(Self { weights, state })
+    }
+
+    pub fn shared_weights(&self) -> std::sync::Arc<SttWeights> {
+        self.weights.clone()
+    }
+
+    /// Resets Mimi streaming buffers, LM KV caches, and ASR word assembly state.
+    pub fn reset(&mut self) -> Result<()> {
+        self.weights.reset_session(&mut self.state)
+    }
+
+    /// Runs `pcm` (`[1, 1, n_chunks * 1920]` F32) through encoder-only Mimi and the 16-layer LM.
+    pub fn step_pcm(&mut self, pcm: &Tensor) -> Result<StepOutput> {
+        self.weights.step_pcm(&mut self.state, pcm)
+    }
+
+    /// Runs `pcm` and returns full per-frame RVQ codes + text logits + finished prob for parity checks.
+    pub fn step_pcm_debug(&mut self, pcm: &Tensor) -> Result<Vec<DebugStep>> {
+        self.weights.step_pcm_debug(&mut self.state, pcm)
     }
 }
 

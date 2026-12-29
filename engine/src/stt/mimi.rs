@@ -19,6 +19,23 @@ pub(crate) enum PadMode {
     Replicate,
 }
 
+/// Per-session streaming state for a single `StreamingConv1d` layer.
+pub(crate) struct StreamingConv1dState {
+    state_prev: Option<Tensor>,
+    left_pad_applied: bool,
+}
+
+impl StreamingConv1dState {
+    pub(crate) fn new() -> Self {
+        Self { state_prev: None, left_pad_applied: false }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state_prev = None;
+        self.left_pad_applied = false;
+    }
+}
+
 /// Causal streaming 1D convolution matching `moshi::conv::StreamableConv1d` (batch = 1).
 pub(crate) struct StreamingConv1d {
     weight: Tensor,
@@ -27,8 +44,8 @@ pub(crate) struct StreamingConv1d {
     stride: usize,
     dilation: usize,
     pad_mode: PadMode,
-    state_prev: Option<Tensor>,
-    left_pad_applied: bool,
+    #[cfg(test)]
+    state: StreamingConv1dState,
 }
 
 impl StreamingConv1d {
@@ -52,8 +69,8 @@ impl StreamingConv1d {
             stride,
             dilation,
             pad_mode,
-            state_prev: None,
-            left_pad_applied: false,
+            #[cfg(test)]
+            state: StreamingConv1dState::new(),
         })
     }
 
@@ -81,11 +98,6 @@ impl StreamingConv1d {
             None
         };
         Self::new(weight, bias, stride, dilation, pad_mode)
-    }
-
-    pub(crate) fn reset_state(&mut self) {
-        self.state_prev = None;
-        self.left_pad_applied = false;
     }
 
     fn pad_left(&self, xs: &Tensor, pad_l: usize) -> Result<Tensor> {
@@ -129,37 +141,61 @@ impl StreamingConv1d {
         self.apply_conv(&padded)
     }
 
-    /// Streaming causal conv step matching `moshi::conv::StreamableConv1d::step`.
-    pub(crate) fn step(&mut self, xs: &Tensor) -> Result<Option<Tensor>> {
+    /// Streaming causal conv step with external per-session state.
+    pub(crate) fn step_with_state(&self, xs: &Tensor, state: &mut StreamingConv1dState) -> Result<Option<Tensor>> {
         let eff_k = (self.kernel_size - 1) * self.dilation + 1;
-        // Fast path for 1x1 stride-1 conv (no padding, no state).
         if eff_k == 1 && self.stride == 1 {
             return Ok(Some(self.apply_conv(xs)?));
         }
 
-        let xs = if self.left_pad_applied {
+        let xs = if state.left_pad_applied {
             xs.clone()
         } else {
             let padded = self.pad_left(xs, eff_k - self.stride)?;
-            self.left_pad_applied = true;
+            state.left_pad_applied = true;
             padded
         };
-        let xs = match self.state_prev.take() {
+        let xs = match state.state_prev.take() {
             Some(prev) => Tensor::cat(&[&prev, &xs], D::Minus1)?,
             None => xs,
         };
         let seq_len = xs.dim(D::Minus1)?;
         let num_frames = (seq_len + self.stride).saturating_sub(eff_k) / self.stride;
         if num_frames == 0 {
-            self.state_prev = Some(xs);
+            state.state_prev = Some(xs);
             return Ok(None);
         }
         let offset = num_frames * self.stride;
         let rem = seq_len - offset;
-        self.state_prev = if rem > 0 { Some(xs.narrow(D::Minus1, offset, rem)?) } else { None };
+        state.state_prev = if rem > 0 { Some(xs.narrow(D::Minus1, offset, rem)?) } else { None };
         let in_len = (num_frames - 1) * self.stride + eff_k;
         let window = xs.narrow(D::Minus1, 0, in_len)?;
         Ok(Some(self.apply_conv(&window)?))
+    }
+
+    /// Streaming causal conv step matching `moshi::conv::StreamableConv1d::step`.
+    #[cfg(test)]
+    pub(crate) fn step(&mut self, xs: &Tensor) -> Result<Option<Tensor>> {
+        let mut st = std::mem::replace(&mut self.state, StreamingConv1dState::new());
+        let res = self.step_with_state(xs, &mut st);
+        self.state = st;
+        res
+    }
+}
+
+struct SeaNetResnetState {
+    conv1: StreamingConv1dState,
+    conv2: StreamingConv1dState,
+}
+
+impl SeaNetResnetState {
+    fn new() -> Self {
+        Self { conv1: StreamingConv1dState::new(), conv2: StreamingConv1dState::new() }
+    }
+
+    fn reset(&mut self) {
+        self.conv1.reset();
+        self.conv2.reset();
     }
 }
 
@@ -191,17 +227,47 @@ impl SeaNetResnetBlock {
         Ok(Self { conv1, conv2 })
     }
 
-    fn reset_state(&mut self) {
-        self.conv1.reset_state();
-        self.conv2.reset_state();
+    fn step_with_state(&self, xs: &Tensor, state: &mut SeaNetResnetState) -> Result<Tensor> {
+        let h = xs.elu(1.0)?;
+        let h = self.conv1.step_with_state(&h, &mut state.conv1)?.context("stride-1 resnet conv1 produced no frames")?;
+        let h = h.elu(1.0)?;
+        let h = self.conv2.step_with_state(&h, &mut state.conv2)?.context("stride-1 resnet conv2 produced no frames")?;
+        Ok((h + xs)?)
+    }
+}
+
+struct SeaNetEncoderLayerState {
+    residual: SeaNetResnetState,
+    downsample: StreamingConv1dState,
+}
+
+struct SeaNetEncoderState {
+    init_conv: StreamingConv1dState,
+    layers: Vec<SeaNetEncoderLayerState>,
+    final_conv: StreamingConv1dState,
+}
+
+impl SeaNetEncoderState {
+    fn new(num_layers: usize) -> Self {
+        Self {
+            init_conv: StreamingConv1dState::new(),
+            layers: (0..num_layers)
+                .map(|_| SeaNetEncoderLayerState {
+                    residual: SeaNetResnetState::new(),
+                    downsample: StreamingConv1dState::new(),
+                })
+                .collect(),
+            final_conv: StreamingConv1dState::new(),
+        }
     }
 
-    fn step(&mut self, xs: &Tensor) -> Result<Tensor> {
-        let h = xs.elu(1.0)?;
-        let h = self.conv1.step(&h)?.context("stride-1 resnet conv1 produced no frames")?;
-        let h = h.elu(1.0)?;
-        let h = self.conv2.step(&h)?.context("stride-1 resnet conv2 produced no frames")?;
-        Ok((h + xs)?)
+    fn reset(&mut self) {
+        self.init_conv.reset();
+        for l in &mut self.layers {
+            l.residual.reset();
+            l.downsample.reset();
+        }
+        self.final_conv.reset();
     }
 }
 
@@ -260,23 +326,18 @@ impl SeaNetEncoder {
         Ok(Self { init_conv, layers, final_conv })
     }
 
-    fn reset_state(&mut self) {
-        self.init_conv.reset_state();
-        for layer in &mut self.layers {
-            layer.residual.reset_state();
-            layer.downsample.reset_state();
-        }
-        self.final_conv.reset_state();
+    fn new_state(&self) -> SeaNetEncoderState {
+        SeaNetEncoderState::new(self.layers.len())
     }
 
-    fn step(&mut self, pcm: &Tensor) -> Result<Option<Tensor>> {
-        let Some(mut xs) = self.init_conv.step(pcm)? else { return Ok(None) };
-        for layer in &mut self.layers {
-            xs = layer.residual.step(&xs)?;
-            let Some(next) = layer.downsample.step(&xs.elu(1.0)?)? else { return Ok(None) };
+    fn step_with_state(&self, pcm: &Tensor, state: &mut SeaNetEncoderState) -> Result<Option<Tensor>> {
+        let Some(mut xs) = self.init_conv.step_with_state(pcm, &mut state.init_conv)? else { return Ok(None) };
+        for (layer, l_state) in self.layers.iter().zip(&mut state.layers) {
+            xs = layer.residual.step_with_state(&xs, &mut l_state.residual)?;
+            let Some(next) = layer.downsample.step_with_state(&xs.elu(1.0)?, &mut l_state.downsample)? else { return Ok(None) };
             xs = next;
         }
-        self.final_conv.step(&xs.elu(1.0)?)
+        self.final_conv.step_with_state(&xs.elu(1.0)?, &mut state.final_conv)
     }
 }
 
@@ -291,13 +352,12 @@ struct EncoderTransformerLayer {
     linear2: Tensor,
     layer_scale_1: Tensor,
     layer_scale_2: Tensor,
-    kv_cache: RotatingKvCache,
     num_heads: usize,
     head_dim: usize,
 }
 
 impl EncoderTransformerLayer {
-    fn load(st: &MmapedSafetensors, idx: usize, num_heads: usize, head_dim: usize, context: usize, device: &Device) -> Result<Self> {
+    fn load(st: &MmapedSafetensors, idx: usize, num_heads: usize, head_dim: usize, device: &Device) -> Result<Self> {
         let p = format!("encoder_transformer.transformer.layers.{idx}");
         let load = |suffix: &str| -> Result<Tensor> {
             Ok(st.load(&format!("{p}.{suffix}"), device)?.to_dtype(DType::F32)?)
@@ -313,22 +373,18 @@ impl EncoderTransformerLayer {
             linear2: load("linear2.weight")?,
             layer_scale_1: load("layer_scale_1.scale")?,
             layer_scale_2: load("layer_scale_2.scale")?,
-            kv_cache: RotatingKvCache::new(num_heads, context, head_dim, DType::F32, device)?,
             num_heads,
             head_dim,
         })
     }
 
-    fn reset_state(&mut self) {
-        self.kv_cache.reset();
-    }
-
-    fn forward(
-        &mut self,
+    fn forward_with_kv(
+        &self,
         xs: &Tensor,
         rope: &InterleavedRope,
         start_pos: usize,
         mask: Option<&Tensor>,
+        kv_cache: &mut RotatingKvCache,
     ) -> Result<Tensor> {
         let (t, d_model) = xs.dims2()?;
         let h = layernorm(xs, &self.norm1_w, &self.norm1_b, 1e-5)?;
@@ -339,7 +395,7 @@ impl EncoderTransformerLayer {
 
         let q = rope.apply(&q, start_pos)?;
         let k = rope.apply(&k, start_pos)?;
-        let (k, v) = self.kv_cache.append(&k, &v)?;
+        let (k, v) = kv_cache.append(&k, &v)?;
 
         let scale = (self.head_dim as f64).powf(-0.5);
         let scores = (q.matmul(&k.transpose(1, 2)?)? * scale)?;
@@ -360,6 +416,8 @@ impl EncoderTransformerLayer {
 struct EncoderTransformer {
     layers: Vec<EncoderTransformerLayer>,
     rope: InterleavedRope,
+    num_heads: usize,
+    head_dim: usize,
     context: usize,
 }
 
@@ -369,26 +427,26 @@ impl EncoderTransformer {
         let rope = InterleavedRope::new(head_dim, 10_000.0, 2048, device)?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
-            layers.push(EncoderTransformerLayer::load(st, i, num_heads, head_dim, context, device)?);
+            layers.push(EncoderTransformerLayer::load(st, i, num_heads, head_dim, device)?);
         }
-        Ok(Self { layers, rope, context })
+        Ok(Self { layers, rope, num_heads, head_dim, context })
     }
 
-    fn reset_state(&mut self) {
-        for layer in &mut self.layers {
-            layer.reset_state();
-        }
+    fn new_kv(&self, device: &Device) -> Result<Vec<RotatingKvCache>> {
+        (0..self.layers.len())
+            .map(|_| RotatingKvCache::new(self.num_heads, self.context, self.head_dim, DType::F32, device))
+            .collect()
     }
 
     /// Runs `xs` (`[1, 512, T]`) through the 8-layer causal encoder transformer, returning `[1, 512, T]`.
-    fn step(&mut self, xs: &Tensor) -> Result<Tensor> {
+    fn step_with_state(&self, xs: &Tensor, kv_caches: &mut [RotatingKvCache]) -> Result<Tensor> {
         let (b, c, t) = xs.dims3()?;
         ensure!(b == 1, "Mimi EncoderTransformer expects batch=1, got {b}");
-        let start_pos = self.layers[0].kv_cache.current_seq_len();
+        let start_pos = kv_caches[0].current_seq_len();
         let mask = if t == 1 {
             None
         } else {
-            let ks = self.layers[0].kv_cache.positions(t);
+            let ks = kv_caches[0].positions(t);
             let mut m = Vec::with_capacity(t * ks.len());
             for j in 0..t {
                 let t_pos = start_pos + j;
@@ -404,8 +462,8 @@ impl EncoderTransformer {
         };
 
         let mut h = xs.squeeze(0)?.t()?.contiguous()?;
-        for layer in &mut self.layers {
-            h = layer.forward(&h, &self.rope, start_pos, mask.as_ref())?;
+        for (layer, kv) in self.layers.iter().zip(kv_caches.iter_mut()) {
+            h = layer.forward_with_kv(&h, &self.rope, start_pos, mask.as_ref(), kv)?;
         }
         Ok(h.t()?.contiguous()?.reshape((1, c, t))?)
     }
@@ -484,17 +542,34 @@ impl SplitRvqEncoder {
     }
 }
 
-/// Complete encoder-only streaming Mimi model (`24 kHz PCM -> 12.5 Hz [steps, n_q] u32` codes).
-pub struct MimiEncoder {
+/// Per-user mutable streaming state for `MimiWeights` (~6 MiB VRAM per slot).
+pub struct MimiState {
+    encoder: SeaNetEncoderState,
+    transformer_kv: Vec<RotatingKvCache>,
+    downsample: StreamingConv1dState,
+}
+
+impl MimiState {
+    pub fn reset(&mut self) {
+        self.encoder.reset();
+        for kv in &mut self.transformer_kv {
+            kv.reset();
+        }
+        self.downsample.reset();
+    }
+}
+
+/// Immutable shared Mimi encoder weights (loaded once and shared across `N` concurrent user slots).
+pub struct MimiWeights {
     encoder: SeaNetEncoder,
     encoder_transformer: EncoderTransformer,
     downsample: StreamingConv1d,
     quantizer: SplitRvqEncoder,
+    device: Device,
 }
 
-impl MimiEncoder {
+impl MimiWeights {
     pub fn load(mimi_path: &Path, n_q: usize, device: &Device) -> Result<Self> {
-        // Safety: checkpoint is mapped read-only for the lifetime of loading and never mutated.
         let st = unsafe { MmapedSafetensors::new(mimi_path)? };
         let encoder = SeaNetEncoder::load(&st, device)?;
         let encoder_transformer = EncoderTransformer::load(&st, device)?;
@@ -508,21 +583,46 @@ impl MimiEncoder {
             device,
         )?;
         let quantizer = SplitRvqEncoder::load(&st, n_q, device)?;
-        Ok(Self { encoder, encoder_transformer, downsample, quantizer })
+        Ok(Self { encoder, encoder_transformer, downsample, quantizer, device: device.clone() })
+    }
+
+    pub fn new_state(&self) -> Result<MimiState> {
+        Ok(MimiState {
+            encoder: self.encoder.new_state(),
+            transformer_kv: self.encoder_transformer.new_kv(&self.device)?,
+            downsample: StreamingConv1dState::new(),
+        })
+    }
+
+    /// Encodes `[1, 1, samples]` F32 PCM into on-device `[steps, n_q]` `u32` codes using per-session `state`.
+    pub fn encode_step(&self, pcm: &Tensor, state: &mut MimiState) -> Result<Option<Tensor>> {
+        let Some(xs) = self.encoder.step_with_state(pcm, &mut state.encoder)? else { return Ok(None) };
+        let xs = self.encoder_transformer.step_with_state(&xs, &mut state.transformer_kv)?;
+        let Some(xs) = self.downsample.step_with_state(&xs, &mut state.downsample)? else { return Ok(None) };
+        Ok(Some(self.quantizer.encode(&xs)?))
+    }
+}
+
+/// Complete encoder-only streaming Mimi model (`24 kHz PCM -> 12.5 Hz [steps, n_q] u32` codes).
+pub struct MimiEncoder {
+    weights: std::sync::Arc<MimiWeights>,
+    state: MimiState,
+}
+
+impl MimiEncoder {
+    pub fn load(mimi_path: &Path, n_q: usize, device: &Device) -> Result<Self> {
+        let weights = std::sync::Arc::new(MimiWeights::load(mimi_path, n_q, device)?);
+        let state = weights.new_state()?;
+        Ok(Self { weights, state })
     }
 
     pub fn reset_state(&mut self) {
-        self.encoder.reset_state();
-        self.encoder_transformer.reset_state();
-        self.downsample.reset_state();
+        self.state.reset();
     }
 
     /// Encodes `[1, 1, samples]` F32 PCM into on-device `[steps, n_q]` `u32` codes (if any frames emitted).
     pub fn encode_step(&mut self, pcm: &Tensor) -> Result<Option<Tensor>> {
-        let Some(xs) = self.encoder.step(pcm)? else { return Ok(None) };
-        let xs = self.encoder_transformer.step(&xs)?;
-        let Some(xs) = self.downsample.step(&xs)? else { return Ok(None) };
-        Ok(Some(self.quantizer.encode(&xs)?))
+        self.weights.encode_step(pcm, &mut self.state)
     }
 }
 

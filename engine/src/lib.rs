@@ -2,12 +2,14 @@
 
 pub mod action;
 pub mod behave;
-pub mod hear;
-pub mod meter;
 pub mod chat;
 pub mod config;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod health;
+pub mod hear;
+pub mod lvlm;
+pub mod meter;
 #[cfg(feature = "mlx")]
 pub mod mlx;
 pub mod model;
@@ -16,6 +18,7 @@ pub mod ops;
 pub mod patches;
 pub mod prompt;
 pub mod recorder;
+pub mod server;
 pub mod session;
 pub mod standin;
 pub mod stream;

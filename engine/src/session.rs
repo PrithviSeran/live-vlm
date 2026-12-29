@@ -52,6 +52,30 @@ pub struct Laid {
     pub next: u32,
 }
 
+/// Incremental state for chunked prefill (`PREFILL_CHUNK_TOKENS = 256`), yielding between chunks
+/// so interactive P1-Decode turns never stall behind a long frame or prompt prefill.
+pub struct PendingPrefill {
+    laid: Laid,
+    offset: usize,
+    last_hidden: Option<Tensor>,
+}
+
+impl PendingPrefill {
+    pub fn total_tokens(&self) -> usize {
+        self.laid.ids.len()
+    }
+
+    pub fn remaining_tokens(&self) -> usize {
+        self.laid.ids.len().saturating_sub(self.offset)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.offset >= self.laid.ids.len()
+    }
+}
+
+pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 256;
+
 /// A piece of input.
 pub enum Piece<'a> {
     Text(&'a [u32]),
@@ -137,18 +161,32 @@ pub struct Session {
 impl Session {
     pub fn new(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64) -> Result<Self> {
         let state = model.start()?;
-        Self::from_state(model, vision, image_token, seed, state)
+        Self::from_state(model, vision, image_token, seed, state, 8)
     }
 
     /// Creates a `Session` with a custom KV slab capacity (e.g., `8_192` for short-context `real rollout` batches,
     /// avoiding repeated 3.2 GB allocations while keeping full `CudaDecodePlan` graph reuse).
     pub fn new_with_cap(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64, cap: usize) -> Result<Self> {
         let state = model.start_with_cap(cap)?;
-        Self::from_state(model, vision, image_token, seed, state)
+        Self::from_state(model, vision, image_token, seed, state, 8)
     }
 
-    fn from_state(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64, state: State) -> Result<Self> {
-        let keep = 8usize;
+    /// Creates a `Session` with custom KV slab capacity AND snapshot pool depth (e.g., `--slot-kv-cap 32768 --snapshot-keep 4`
+    /// for multi-user H200 slot pools at 1.252 GiB/slot).
+    pub fn new_with_cap_and_keep(
+        model: Arc<Model>,
+        vision: Option<Arc<Vision>>,
+        image_token: u32,
+        seed: u64,
+        cap: usize,
+        keep: usize,
+    ) -> Result<Self> {
+        let keep = keep.max(1);
+        let state = model.start_with_cap(cap)?;
+        Self::from_state(model, vision, image_token, seed, state, keep)
+    }
+
+    fn from_state(model: Arc<Model>, vision: Option<Arc<Vision>>, image_token: u32, seed: u64, state: State, keep: usize) -> Result<Self> {
         #[cfg(feature = "cuda")]
         let cuda_pool = state
             .cuda
@@ -169,6 +207,54 @@ impl Session {
             next_id: 0,
             keep,
         })
+    }
+
+    /// Cryptographic-grade tenant reset: zeroizes all GPU state/KV/snapshot buffers in-place (~0.33 ms on H200)
+    /// without freeing or reallocating device addresses, or reinitializes CPU/Metal state cleanly.
+    pub fn zeroize_and_reset(&mut self, seed: u64) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(cs) = self.live.state.cuda.as_mut() {
+            cs.zeroize_async()?;
+            if let Some(pool) = self.cuda.pool.as_mut() {
+                pool.zeroize_async()?;
+            }
+            self.cuda.snaps.clear();
+            self.cuda.base = None;
+            self.cuda.episode = None;
+            self.cuda.has_last = false;
+            self.cuda.mtp_window = None;
+            self.live.state.last = [self.model.config.eos_token_id; 2];
+            self.live.state.tokens = 0;
+            self.live.position = 0;
+            self.live.last = None;
+            self.live.unread = None;
+            self.live.random = seed;
+            self.snapshots.clear();
+            self.base = None;
+            self.episode = None;
+            self.next_id = 0;
+            return Ok(());
+        }
+        let state = self.model.start()?;
+        self.live = Live { state, position: 0, last: None, unread: None, random: seed };
+        self.snapshots.clear();
+        self.base = None;
+        self.episode = None;
+        self.next_id = 0;
+        Ok(())
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.live.unread.is_some()
+    }
+
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn cuda_layout(&self) -> Option<Arc<crate::cuda::state::CudaStateLayout>> {
+        self.live.state.cuda.as_ref().map(|c| c.layout.clone())
     }
 
     /// Returns `(spec_cycles, drafted_tokens, accepted_tokens)` for MTP telemetry.
@@ -225,6 +311,11 @@ impl Session {
         if let Some(cs) = self.live.state.cuda.as_mut() {
             cs.kv_len = meta.kv_len;
             cs.mtp_kv_len = meta.mtp_kv_len;
+            if cs.kv_len >= cs.mtp_kv_len && cs.kv_len - cs.mtp_kv_len <= cs.mtp_catchup_meta.len() {
+                cs.mtp_catchup_meta.truncate(cs.kv_len - cs.mtp_kv_len);
+            } else {
+                cs.mtp_catchup_meta.clear();
+            }
         }
         self.live.state.last = meta.state_last;
         self.live.state.tokens = meta.tokens;
@@ -370,13 +461,59 @@ impl Session {
     /// `add`, keeping in `trace` what every part of every layer made of these pieces.
     pub fn add_traced(&mut self, pieces: &[Piece], trace: Option<&mut Trace>) -> Result<()> {
         #[cfg(feature = "cuda")]
-        self.flush_mtp_to_logical()?;
+        {
+            self.flush_mtp_to_logical()?;
+            self.model.flush_mtp_catchup_ring(&mut self.live.state)?;
+        }
         let Some(laid) = self.laid(pieces)? else { return Ok(()) };
         let h = self.model.read_for_session(&laid.x, &laid.ids, &laid.pos, &mut self.live.state, trace)?;
         self.store_last_hidden(&h.narrow(0, laid.ids.len() - 1, 1)?)?;
         self.live.position = laid.next;
         self.live.unread = None;
         Ok(())
+    }
+
+    /// Prepares a chunked prefill job (`step_chunked_add`) producing bit-identical state to `add()`.
+    /// Flushes any active MTP speculative window and catch-up ring upfront.
+    pub fn begin_chunked_add(&mut self, pieces: &[Piece]) -> Result<Option<PendingPrefill>> {
+        #[cfg(feature = "cuda")]
+        {
+            self.flush_mtp_to_logical()?;
+            self.model.flush_mtp_catchup_ring(&mut self.live.state)?;
+        }
+        let Some(laid) = self.laid(pieces)? else { return Ok(None) };
+        Ok(Some(PendingPrefill { laid, offset: 0, last_hidden: None }))
+    }
+
+    /// Advances `pending` by at most `chunk_tokens` tokens (typically 256).
+    /// Returns `Ok(true)` once all tokens have been processed and `last_hidden`/`position`/`unread` committed.
+    pub fn step_chunked_add(&mut self, pending: &mut PendingPrefill, chunk_tokens: usize) -> Result<bool> {
+        let total = pending.laid.ids.len();
+        if pending.offset >= total {
+            return Ok(true);
+        }
+        let take = chunk_tokens.max(1).min(total - pending.offset);
+        let start = pending.offset;
+        let end = start + take;
+        let x_chunk = pending.laid.x.narrow(0, start, take)?;
+        let ids_chunk = &pending.laid.ids[start..end];
+        let pos_chunk: Positions = [
+            pending.laid.pos[0][start..end].to_vec(),
+            pending.laid.pos[1][start..end].to_vec(),
+            pending.laid.pos[2][start..end].to_vec(),
+        ];
+        let h = self.model.read_for_session(&x_chunk, ids_chunk, &pos_chunk, &mut self.live.state, None)?;
+        pending.offset = end;
+        if pending.offset >= total {
+            let last_h = h.narrow(0, take - 1, 1)?;
+            self.store_last_hidden(&last_h)?;
+            pending.last_hidden = None;
+            self.live.position = pending.laid.next;
+            self.live.unread = None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn add_text(&mut self, ids: &[u32]) -> Result<()> {
@@ -422,6 +559,7 @@ impl Session {
                     && let Some(tok) = self.live.unread
                 {
                     self.flush_mtp_to_logical()?;
+                    self.model.flush_mtp_catchup_ring(&mut self.live.state)?;
                     let can_spec = self.live.state.cuda.as_ref().is_some_and(|cs| {
                         cs.kv_len == cs.mtp_kv_len && cs.kv_len.saturating_add(self.model.mtp_k() + 1) <= cs.layout.cap
                     });
@@ -538,6 +676,99 @@ impl Session {
         let logprob = scores[token as usize] - lse;
         self.live.unread = Some(token);
         Ok((token, logprob))
+    }
+
+    /// Writes one token in parallel across `1..=8` independent `Session`s.
+    ///
+    /// On CUDA when `sessions.len() >= 2` and a `CudaBatchDecodePlan` is supplied, launches ONE
+    /// multi-slot CUDA Graph step for all lanes whose `unread` token is ready, updating per-slot
+    /// KV/GDN/Ngram/MTP-catchup state with zero cross-tenant interference and supporting mixed
+    /// `Pick::Best` / `Pick::Random` per lane.
+    /// Falls back cleanly to per-session `write()` when `sessions.len() == 1`, on CPU/Metal, or
+    /// if any lane needs an unbatched first-token step.
+    #[cfg(feature = "cuda")]
+    pub fn write_batch_cuda(
+        plan: &mut crate::cuda::batch::CudaBatchDecodePlan,
+        sessions: &mut [&mut Session],
+        picks: &[Pick],
+    ) -> Result<Vec<u32>> {
+        ensure!(sessions.len() == picks.len(), "sessions/picks length mismatch");
+        ensure!(!sessions.is_empty() && sessions.len() <= plan.batch_b(), "batch size {} out of bounds", sessions.len());
+        // Check every lane is eligible for the static batch graph (has unread token + CudaState).
+        for s in sessions.iter_mut() {
+            s.flush_mtp_to_logical()?;
+        }
+        let all_ready = sessions
+            .iter()
+            .all(|s| s.live.unread.is_some() && s.live.state.cuda.is_some() && s.model.can_use_cuda_graph());
+        if !all_ready {
+            let mut out = Vec::with_capacity(sessions.len());
+            for (s, &p) in sessions.iter_mut().zip(picks) {
+                out.push(s.write(p)?);
+            }
+            return Ok(out);
+        }
+
+        let need_cpu_ngram = !plan.has_ngram_gpu();
+        let mut cpu_ng_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(sessions.len());
+        let mut meta: Vec<(u32, u32, [u32; 2])> = Vec::with_capacity(sessions.len());
+        for s in sessions.iter() {
+            let tok = s.live.unread.expect("checked");
+            let pos = s.live.position;
+            let last2 = s.live.state.last;
+            meta.push((tok, pos, last2));
+            if need_cpu_ngram {
+                let mut buf = Vec::new();
+                let gathered = s.model.gather_cpu_ngram_for_host_plan(tok, last2, &mut buf)?;
+                cpu_ng_bufs.push(gathered.then_some(buf));
+            } else {
+                cpu_ng_bufs.push(None);
+            }
+        }
+
+        let step_out = {
+            let mut lanes: Vec<crate::cuda::batch::BatchLaneInput<'_>> = Vec::with_capacity(sessions.len());
+            for ((s, &(tok, pos, last2)), ng_opt) in sessions.iter_mut().zip(meta.iter()).zip(cpu_ng_bufs.iter()) {
+                let cs = s.live.state.cuda.as_mut().expect("checked");
+                lanes.push(crate::cuda::batch::BatchLaneInput {
+                    token_id: tok,
+                    pos: [pos, pos, pos],
+                    last2,
+                    state: cs,
+                    cpu_ngram_bytes: ng_opt.as_deref(),
+                });
+            }
+            plan.launch_batch(&mut lanes)?
+        };
+
+        let mut tokens_out = Vec::with_capacity(sessions.len());
+        for (b, ((s, &pick), &(tok, _, _))) in sessions.iter_mut().zip(picks).zip(meta.iter()).enumerate() {
+            let next = match pick {
+                Pick::Best => step_out.greedy_tokens[b],
+                Pick::Random { temperature, top_p } => {
+                    let scores = plan.read_lane_logits_f32(b)?;
+                    choose(&scores, temperature, top_p, random(&mut s.live.random))
+                }
+            };
+            s.live.state.last = [s.live.state.last[1], tok];
+            s.live.state.tokens += 1;
+            s.live.position += 1;
+            s.cuda.has_last = true;
+            s.live.last = None;
+            s.live.unread = Some(next);
+            tokens_out.push(next);
+        }
+        Ok(tokens_out)
+    }
+
+    /// Writes one token across `sessions` (sequentially on CPU/Metal; delegates to `write_batch_cuda` on CUDA).
+    pub fn write_batch_fallback(sessions: &mut [&mut Session], picks: &[Pick]) -> Result<Vec<u32>> {
+        ensure!(sessions.len() == picks.len(), "sessions/picks length mismatch");
+        let mut out = Vec::with_capacity(sessions.len());
+        for (s, &p) in sessions.iter_mut().zip(picks) {
+            out.push(s.write(p)?);
+        }
+        Ok(out)
     }
 
     /// Writes a given token, as if the model had picked it. For replays and scripted tests.

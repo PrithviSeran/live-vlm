@@ -325,6 +325,34 @@ int qwen4_ngram_bf16(
     );
 }
 
+int qwen4_ngram_gate_conv_norm_f32(
+    const float* x, const float* k_raw, const float* val,
+    const float* key_scale, const float* query_scale, const float* conv_scale,
+    float* gated_out, float* conv_in_out,
+    int tokens, int hidden, int streams, float eps, cudaStream_t stream
+) {
+    if (tokens <= 0 || hidden <= 0 || streams <= 0) return static_cast<int>(cudaSuccess);
+    const int threads = qwen4::pick_threads(hidden);
+    ngram_gate_conv_norm_kernel<float><<<dim3(tokens, streams), threads, 0, stream>>>(
+        x, k_raw, val, key_scale, query_scale, conv_scale, gated_out, conv_in_out, hidden, streams, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qwen4_ngram_gate_conv_norm_bf16(
+    const __nv_bfloat16* x, const __nv_bfloat16* k_raw, const __nv_bfloat16* val,
+    const float* key_scale, const float* query_scale, const float* conv_scale,
+    __nv_bfloat16* gated_out, __nv_bfloat16* conv_in_out,
+    int tokens, int hidden, int streams, float eps, cudaStream_t stream
+) {
+    if (tokens <= 0 || hidden <= 0 || streams <= 0) return static_cast<int>(cudaSuccess);
+    const int threads = qwen4::pick_threads(hidden);
+    ngram_gate_conv_norm_kernel<__nv_bfloat16><<<dim3(tokens, streams), threads, 0, stream>>>(
+        x, k_raw, val, key_scale, query_scale, conv_scale, gated_out, conv_in_out, hidden, streams, eps
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 int qwen4_ngram_gather_gpu_f32(
     const uint32_t* tok_ids, const uint32_t* last2, const uint64_t* shard_ptrs,
     const int64_t* multipliers, const int64_t* sizes, const int64_t* offsets,

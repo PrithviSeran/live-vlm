@@ -14,10 +14,11 @@
 //! The weights are Kyutai's (`kyutai/stt-1b-en_fr-candle`, CC-BY 4.0). Plain numbers go in, and words come out.
 
 use crate::stream::Event;
-use crate::stt::AsrState;
+use crate::stt::{AsrState, SttWeights};
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::{DType, Device, Tensor};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Samples a second, one channel, as the speech model takes them.
 pub const RATE: usize = 24_000;
@@ -32,10 +33,74 @@ const FRESH_AFTER: usize = 7500;
 const RESET_AFTER_QUIET: usize = 250;
 /// Hard backstop: reset after 2 minutes of silence even if VAD stayed uncertain.
 const RESET_AFTER_IDLE_STEPS: usize = 1500;
+/// RMS threshold below which an already-quiet slot short-circuits Mimi + STT LM to 0 ms GPU compute.
+const SILENT_MIC_RMS_THRESHOLD: f32 = 0.002;
+
+/// Shared multi-user Kyutai STT factory: holds `Arc<SttWeights>` (~2.0 GB VRAM loaded once on a
+/// dedicated non-blocking CUDA stream) and mints isolated per-slot [`Ears`] instances (~102 MiB/slot).
+pub struct EarsPool {
+    weights: Arc<SttWeights>,
+    pieces: Arc<Vec<String>>,
+    delay: f64,
+    behind: usize,
+    pause_frames: usize,
+}
+
+impl EarsPool {
+    pub fn load(folder: &Path, device: &str) -> Result<Arc<Self>> {
+        let dev = match device {
+            "cpu" => Device::Cpu,
+            "metal" => Device::new_metal(0)?,
+            "cuda" => Device::new_cuda_with_stream(0)?,
+            other => bail!("unknown device {other}"),
+        };
+        let weights = SttWeights::load(folder, &dev)?;
+        let delay = weights.cfg.stt_config.audio_delay_seconds;
+        let pieces = Arc::new(pieces(&std::fs::read(folder.join(&weights.cfg.tokenizer_name))?)?);
+        ensure!(
+            pieces.len() == weights.cfg.text_card,
+            "{} word pieces, and the model writes {}",
+            pieces.len(),
+            weights.cfg.text_card
+        );
+        let pool = Arc::new(Self {
+            weights,
+            pieces,
+            delay,
+            behind: (delay * 12.5) as usize + 1,
+            pause_frames: DEFAULT_PAUSE_FRAMES,
+        });
+        // Warm up CUDA/Metal kernels once via a scratch slot.
+        let mut warmup = pool.new_slot()?;
+        warmup.step(&[0.0; CHUNK])?;
+        Ok(pool)
+    }
+
+    pub fn new_slot(&self) -> Result<Ears> {
+        let state = AsrState::from_shared(self.weights.clone())?;
+        Ok(Ears {
+            state,
+            pieces: self.pieces.clone(),
+            device: self.weights.device.clone(),
+            rest: vec![],
+            talking: false,
+            steps: 0,
+            quiet_steps: 0,
+            pause_steps: 0,
+            pause_frames: self.pause_frames,
+            speech_onset_steps: 0,
+            speech_barge_armed: true,
+            delay: self.delay,
+            behind: self.behind,
+            silent_short_circuit: true,
+            silent_idle: false,
+        })
+    }
+}
 
 pub struct Ears {
     state: AsrState,
-    pieces: Vec<String>,
+    pieces: Arc<Vec<String>>,
     device: Device,
     /// Sound that does not fill 80 ms yet.
     rest: Vec<f32>,
@@ -59,6 +124,10 @@ pub struct Ears {
     pub delay: f64,
     /// The same in pieces of sound, with one more for the word's end to show.
     behind: usize,
+    /// When true (multi-user pool slots), skips Mimi+LM GPU work for idle near-silent mic frames.
+    silent_short_circuit: bool,
+    /// Latched after a quiet-idle reset so subsequent near-silent chunks bypass GPU until mic energy rises.
+    silent_idle: bool,
 }
 
 impl Ears {
@@ -72,7 +141,7 @@ impl Ears {
         };
         let (state, cfg) = AsrState::load(folder, &device)?;
         let delay = cfg.stt_config.audio_delay_seconds;
-        let pieces = pieces(&std::fs::read(folder.join(&cfg.tokenizer_name))?)?;
+        let pieces = Arc::new(pieces(&std::fs::read(folder.join(&cfg.tokenizer_name))?)?);
         ensure!(
             pieces.len() == cfg.text_card,
             "{} word pieces, and the model writes {}",
@@ -93,11 +162,35 @@ impl Ears {
             speech_barge_armed: true,
             delay,
             behind: (delay * 12.5) as usize + 1,
+            silent_short_circuit: false,
+            silent_idle: false,
         };
         // The first piece of sound is slow on a graphics card, which gets itself ready on it. Better now than later.
         ears.step(&[0.0; CHUNK])?;
         ears.fresh()?;
         Ok(ears)
+    }
+
+    /// Creates a sibling isolated `Ears` instance sharing this instance's immutable `SttWeights` (~102 MiB VRAM).
+    pub fn clone_shared(&self) -> Result<Self> {
+        let state = AsrState::from_shared(self.state.shared_weights())?;
+        Ok(Self {
+            state,
+            pieces: self.pieces.clone(),
+            device: self.device.clone(),
+            rest: vec![],
+            talking: false,
+            steps: 0,
+            quiet_steps: 0,
+            pause_steps: 0,
+            pause_frames: self.pause_frames,
+            speech_onset_steps: 0,
+            speech_barge_armed: true,
+            delay: self.delay,
+            behind: self.behind,
+            silent_short_circuit: true,
+            silent_idle: false,
+        })
     }
 
     /// Sets how many consecutive 80 ms VAD-finished frames trigger `Event::Pause` (clamped to `>= 1`).
@@ -114,8 +207,8 @@ impl Ears {
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
         self.rest.clear();
-        (self.talking, self.steps, self.quiet_steps, self.pause_steps, self.speech_onset_steps, self.speech_barge_armed) =
-            (false, 0, 0, 0, 0, true);
+        (self.talking, self.steps, self.quiet_steps, self.pause_steps, self.speech_onset_steps, self.speech_barge_armed, self.silent_idle) =
+            (false, 0, 0, 0, 0, true, false);
         Ok(())
     }
 
@@ -135,6 +228,17 @@ impl Ears {
             let slice = &self.rest[at..at + CHUNK];
             let chunk_peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
             let chunk_rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
+            // Silent-mic short-circuit (multi-user pool slots): once a quiet-idle reset has occurred
+            // and the mic stays near-zero RMS (< 0.002), skip Mimi + STT LM (0.00 ms GPU work).
+            if self.silent_short_circuit && self.silent_idle {
+                if chunk_rms < SILENT_MIC_RMS_THRESHOLD {
+                    at += CHUNK;
+                    self.speech_onset_steps = 0;
+                    self.speech_barge_armed = true;
+                    continue;
+                }
+                self.silent_idle = false;
+            }
             let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
             let (words, finished_prob) = self.step_tensor(&chunk, 1)?;
@@ -189,6 +293,7 @@ impl Ears {
                 if (self.quiet_steps >= RESET_AFTER_QUIET && self.steps > RESET_AFTER_QUIET) || safe_hard_reset {
                     let tail = self.rest.split_off(at);
                     self.fresh()?;
+                    self.silent_idle = self.silent_short_circuit && chunk_rms < SILENT_MIC_RMS_THRESHOLD;
                     self.rest = tail;
                     at = 0;
                     continue;

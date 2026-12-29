@@ -345,6 +345,11 @@ int qwen4_cuda_event_sync(void* event) {
     return static_cast<int>(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event)));
 }
 
+int qwen4_cuda_memset_async(void* dst, int value, size_t bytes, cudaStream_t stream) {
+    if (bytes == 0) return 0;
+    return static_cast<int>(cudaMemsetAsync(dst, value, bytes, stream));
+}
+
 int qwen4_graph_begin_capture(cudaStream_t stream) {
     return static_cast<int>(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
 }

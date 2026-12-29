@@ -1133,6 +1133,10 @@ impl CudaDecodePlan {
         state.active_buf_device_addr() == self.active_buf_addr
     }
 
+    pub fn has_ngram_gpu(&self) -> bool {
+        !self._keep_ngram_gpu.is_empty()
+    }
+
     fn upload_step_inputs(
         &mut self, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
     ) -> Result<()> {

@@ -1,0 +1,604 @@
+//! Production TLS 1.3 WebSocket server (`/v1/stream`) carrying exact `engine::wire` binary packets,
+//! offline Ed25519 JWT authentication, bounded per-client ingress/egress, off-GPU PNG decode,
+//! `30 s` sticky reconnect grace window, and graceful `SIGTERM` drain (Stage M5).
+
+use crate::health::{BootProgress, BootStage};
+use crate::server::auth::{JwtClaims, JwtVerifier};
+use crate::server::scheduler::{AttachError, AttachOutcome, MultiUserScheduler};
+use crate::server::stt_pool::{SttOutput, SttWorker};
+use crate::stream::{Event, Out};
+use crate::wire::{Arrived, Receiver, ToEngine, decode_frame, encode_frame};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+
+pub struct WssServerConfig {
+    pub bind: SocketAddr,
+    pub tls_cert: std::path::PathBuf,
+    pub tls_key: std::path::PathBuf,
+    pub verifier: Arc<JwtVerifier>,
+    pub progress: Arc<BootProgress>,
+    pub drain_timeout: Duration,
+}
+
+enum SchedCmd {
+    Attach {
+        claims: JwtClaims,
+        egress_tx: tokio_mpsc::Sender<Out>,
+        voice_mode: Arc<AtomicBool>,
+        epoch: Arc<AtomicU64>,
+        reply: oneshot::Sender<Result<(AttachOutcome, u64)>>,
+    },
+    Detach {
+        slot_id: usize,
+        conn_id: u64,
+    },
+    Deliver {
+        slot_id: usize,
+        conn_id: u64,
+        event: Event,
+        now_s: f64,
+        active_app: Option<String>,
+    },
+    PassiveFrame {
+        slot_id: usize,
+        conn_id: u64,
+        frame: crate::stream::Frame,
+        now_s: f64,
+    },
+    Shutdown,
+}
+
+struct ActiveConn {
+    conn_id: u64,
+    egress_tx: tokio_mpsc::Sender<Out>,
+    voice_mode: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+}
+
+/// Handle to a running TLS 1.3 WSS multi-user server.
+pub struct WssServerHandle {
+    pub local_addr: SocketAddr,
+    draining: Arc<AtomicBool>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    accept_task: tokio::task::JoinHandle<()>,
+    sched_thread: Option<std::thread::JoinHandle<()>>,
+    sched_tx: std_mpsc::SyncSender<SchedCmd>,
+}
+
+impl WssServerHandle {
+    /// Initiates graceful drain: flips `BootStage::Draining` (HTTP 503 for new clients), waits up
+    /// to `timeout` for active sessions to finish, then shuts down the GPU scheduler cleanly.
+    pub async fn drain_and_shutdown(mut self, timeout: Duration, progress: &BootProgress) {
+        self.draining.store(true, Ordering::Release);
+        progress.set_stage(BootStage::Draining);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let snap = progress.snapshot();
+            if snap.capacity.used_slots == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = self.sched_tx.send(SchedCmd::Shutdown);
+        let _ = self.accept_task.await;
+        if let Some(h) = self.sched_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Loads a rustls TLS 1.3/1.2 `ServerConfig` from PEM certificate chain and private key files.
+pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
+    let cert_file = std::fs::File::open(cert_path).with_context(|| format!("opening TLS cert {}", cert_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<std::result::Result<_, _>>()
+        .context("parsing TLS certificate PEM")?;
+    ensure!(!certs.is_empty(), "no certificates found in {}", cert_path.display());
+
+    let key_file = std::fs::File::open(key_path).with_context(|| format!("opening TLS key {}", key_path.display()))?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .context("parsing TLS private key PEM")?
+        .context("no private key found in TLS key PEM")?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configuring TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("building rustls ServerConfig")?;
+    Ok(Arc::new(cfg))
+}
+
+/// Starts the production TLS 1.3 WSS `/v1/stream` listener backed by `scheduler` and optional `stt`.
+pub async fn spawn_wss_server(
+    cfg: WssServerConfig,
+    mut scheduler: MultiUserScheduler,
+    stt: Option<Arc<SttWorker>>,
+    stt_rx: Option<std_mpsc::Receiver<SttOutput>>,
+) -> Result<WssServerHandle> {
+    let tls_cfg = load_tls_config(&cfg.tls_cert, &cfg.tls_key)?;
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind(cfg.bind)
+        .await
+        .with_context(|| format!("binding WSS server on {}", cfg.bind))?;
+    let local_addr = listener.local_addr()?;
+
+    let (sched_tx, sched_rx) = std_mpsc::sync_channel::<SchedCmd>(256);
+    let max_conns = (scheduler.max_slots() * 4).max(16);
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let draining = Arc::new(AtomicBool::new(false));
+    let progress = cfg.progress.clone();
+    let stt_for_sched = stt.clone();
+    let epoch_start = Instant::now();
+
+    // Dedicated GPU scheduler thread owns `MultiUserScheduler` (all GPU work serialized here).
+    let sched_thread = std::thread::Builder::new().name("gpu-scheduler".into()).spawn(move || {
+        let mut conns: HashMap<usize, ActiveConn> = HashMap::new();
+        let mut next_conn_id = 1u64;
+        let mut last_sweep = Instant::now();
+        let mut running = true;
+
+        while running {
+            // 1. Drain control/event commands without blocking when GPU work is ready.
+            let now_s = epoch_start.elapsed().as_secs_f64();
+            let has_work = scheduler.has_any_work(now_s);
+            let first = if has_work {
+                sched_rx.try_recv().ok()
+            } else {
+                match sched_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(c) => Some(c),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            };
+
+            for cmd in first.into_iter().chain(sched_rx.try_iter()) {
+                let now = Instant::now();
+                match cmd {
+                    SchedCmd::Attach { claims, egress_tx, voice_mode, epoch, reply } => {
+                        let res = scheduler.attach(
+                            claims.sub,
+                            claims.sid,
+                            claims.resume,
+                            Some(claims.max_idle_s),
+                            claims.trace_opt_in,
+                            now,
+                        );
+                        match res {
+                            Ok(outcome) => {
+                                let slot_id = match outcome {
+                                    AttachOutcome::Fresh { slot_id } | AttachOutcome::Resumed { slot_id } => slot_id,
+                                };
+                                let conn_id = next_conn_id;
+                                next_conn_id += 1;
+                                if let Some(stt_w) = &stt_for_sched {
+                                    match outcome {
+                                        AttachOutcome::Fresh { .. } => stt_w.attach_slot(slot_id, conn_id),
+                                        AttachOutcome::Resumed { .. } => stt_w.rebind_slot(slot_id, conn_id),
+                                    }
+                                }
+                                let _ = egress_tx.try_send(Out::Hello);
+                                conns.insert(slot_id, ActiveConn { conn_id, egress_tx, voice_mode, epoch });
+                                scheduler.sync_health(&progress);
+                                let _ = reply.send(Ok((outcome, conn_id)));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
+                    SchedCmd::Detach { slot_id, conn_id } => {
+                        if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
+                            conns.remove(&slot_id);
+                            let _ = scheduler.detach(slot_id, now);
+                            scheduler.sync_health(&progress);
+                        }
+                    }
+                    SchedCmd::Deliver { slot_id, conn_id, event, now_s, active_app } => {
+                        if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
+                            if matches!(event, Event::Typed(_) | Event::Heard(_))
+                                && let Some(c) = conns.get(&slot_id)
+                                && c.voice_mode.load(Ordering::Acquire)
+                            {
+                                let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                            }
+                            let _ = scheduler.deliver(slot_id, event, now, now_s, active_app);
+                        }
+                    }
+                    SchedCmd::PassiveFrame { slot_id, conn_id, frame, now_s } => {
+                        if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
+                            let _ = scheduler.deliver(slot_id, Event::Frame(frame), now, now_s, None);
+                        }
+                    }
+                    SchedCmd::Shutdown => {
+                        running = false;
+                        break;
+                    }
+                }
+            }
+            if !running {
+                break;
+            }
+
+            // 2. Drain any multi-slot STT outputs without blocking (strictly matching active `conn_id`).
+            if let Some(rx) = &stt_rx {
+                let now = Instant::now();
+                let now_s = epoch_start.elapsed().as_secs_f64();
+                for out in rx.try_iter() {
+                    match out {
+                        SttOutput::VadBargeIn { slot_id, conn_id, .. } => {
+                            if let Some(c) = conns.get(&slot_id)
+                                && c.conn_id == conn_id
+                                && c.voice_mode.load(Ordering::Acquire)
+                            {
+                                let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                            }
+                        }
+                        SttOutput::Word { slot_id, conn_id, word } => {
+                            if let Some(c) = conns.get(&slot_id)
+                                && c.conn_id == conn_id
+                            {
+                                if c.voice_mode.load(Ordering::Acquire) {
+                                    let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                                }
+                                let _ = c.egress_tx.try_send(Out::Word(word.clone()));
+                                let _ = scheduler.deliver(slot_id, Event::Word(word), now, now_s, None);
+                            }
+                        }
+                        SttOutput::Pause { slot_id, conn_id } => {
+                            if let Some(c) = conns.get(&slot_id)
+                                && c.conn_id == conn_id
+                            {
+                                let _ = c.egress_tx.try_send(Out::Pause);
+                                let _ = scheduler.deliver(slot_id, Event::Pause, now, now_s, None);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Sweep expired detached/idle slots every 250 ms & zeroize VRAM.
+            if last_sweep.elapsed() >= Duration::from_millis(250) {
+                last_sweep = Instant::now();
+                if let Ok(closed) = scheduler.sweep_expired(last_sweep)
+                    && !closed.is_empty()
+                {
+                    for id in closed {
+                        conns.remove(&id);
+                        if let Some(stt_w) = &stt_for_sched {
+                            stt_w.reset_slot(id);
+                        }
+                    }
+                    scheduler.sync_health(&progress);
+                }
+            }
+
+            // 4. Execute one GPU scheduler tick (P0 -> P1-Decode(B=1..8) -> P1-Interactive -> P2-Passive).
+            let now = Instant::now();
+            let now_s = epoch_start.elapsed().as_secs_f64();
+            match scheduler.tick(now, now_s) {
+                Ok((worked, outputs)) => {
+                    let mut slow_slots = Vec::new();
+                    for (slot_id, outs) in outputs {
+                        if let Some(c) = conns.get(&slot_id) {
+                            for o in outs {
+                                if c.egress_tx.try_send(o).is_err() {
+                                    // Never silently drop protocol frames: detach & drop egress_tx so
+                                    // the slow client disconnects cleanly and can sticky-reconnect.
+                                    slow_slots.push(slot_id);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for slot_id in slow_slots {
+                        conns.remove(&slot_id);
+                        let _ = scheduler.detach(slot_id, now);
+                        scheduler.sync_health(&progress);
+                    }
+                    if worked {
+                        scheduler.sync_health(&progress);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[gpu-scheduler] tick error: {e:#}");
+                }
+            }
+        }
+    })?;
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let verifier = cfg.verifier.clone();
+    let accept_draining = draining.clone();
+    let accept_progress = cfg.progress.clone();
+    let accept_sched_tx = sched_tx.clone();
+    let accept_stt = stt;
+
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                res = listener.accept() => res,
+            };
+            let Ok((tcp, _peer)) = accepted else { continue };
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                drop(tcp);
+                continue;
+            };
+            let _ = tcp.set_nodelay(true);
+
+            let acceptor = acceptor.clone();
+            let verifier = verifier.clone();
+            let draining = accept_draining.clone();
+            let progress = accept_progress.clone();
+            let sched_tx = accept_sched_tx.clone();
+            let stt = accept_stt.clone();
+
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = handle_wss_client(tcp, acceptor, verifier, draining, progress, sched_tx, stt, epoch_start).await {
+                    eprintln!("[wss] client session closed: {e:#}");
+                }
+            });
+        }
+    });
+
+    Ok(WssServerHandle {
+        local_addr,
+        draining,
+        shutdown_tx: Some(shutdown_tx),
+        accept_task,
+        sched_thread: Some(sched_thread),
+        sched_tx,
+    })
+}
+
+fn reject_http(status: StatusCode, body: &str) -> ErrorResponse {
+    HttpResponse::builder()
+        .status(status)
+        .header("Content-Type", "text/plain")
+        .body(Some(body.to_string()))
+        .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_wss_client(
+    tcp: tokio::net::TcpStream,
+    acceptor: TlsAcceptor,
+    verifier: Arc<JwtVerifier>,
+    draining: Arc<AtomicBool>,
+    progress: Arc<BootProgress>,
+    sched_tx: std_mpsc::SyncSender<SchedCmd>,
+    stt: Option<Arc<SttWorker>>,
+    epoch_start: Instant,
+) -> Result<()> {
+    let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
+        .await
+        .context("TLS handshake timeout")?
+        .context("TLS handshake failed")?;
+    let verified_claims: Arc<std::sync::Mutex<Option<JwtClaims>>> = Arc::new(std::sync::Mutex::new(None));
+    let claims_slot = verified_claims.clone();
+
+    let ws = tokio::time::timeout(
+        Duration::from_secs(10),
+        accept_hdr_async(tls_stream, move |req: &Request, resp: Response| {
+            if req.uri().path() != "/v1/stream" {
+                return Err(reject_http(StatusCode::NOT_FOUND, "not found"));
+            }
+            if draining.load(Ordering::Acquire) {
+                return Err(reject_http(StatusCode::SERVICE_UNAVAILABLE, "pod draining"));
+            }
+            let Some(auth_val) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) else {
+                return Err(reject_http(StatusCode::UNAUTHORIZED, "missing Authorization header"));
+            };
+            let Some(token) = auth_val.strip_prefix("Bearer ").or_else(|| auth_val.strip_prefix("bearer ")) else {
+                return Err(reject_http(StatusCode::UNAUTHORIZED, "expected Bearer token"));
+            };
+            let claims = match verifier.verify(token.trim()) {
+                Ok(c) => c,
+                Err(e) => return Err(reject_http(StatusCode::UNAUTHORIZED, &format!("invalid JWT: {e}"))),
+            };
+            // Fast-path pre-check: reject immediately with 503 if all slots are occupied and not resuming.
+            let snap = progress.snapshot();
+            if !claims.resume && (snap.capacity.used_slots + snap.capacity.held_slots) >= snap.capacity.max_slots {
+                return Err(reject_http(StatusCode::SERVICE_UNAVAILABLE, "all inference slots full"));
+            }
+            *claims_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(claims);
+            Ok(resp)
+        }),
+    )
+    .await
+    .context("WebSocket upgrade timeout")?
+    .context("WebSocket upgrade rejected or failed")?;
+
+    let claims = verified_claims
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .context("missing verified JWT claims after handshake")?;
+
+    let (egress_tx, mut egress_rx) = tokio_mpsc::channel::<Out>(128);
+    let voice_mode = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(AtomicU64::new(0));
+    let (reply_tx, reply_rx) = oneshot::channel();
+    sched_tx
+        .send(SchedCmd::Attach {
+            claims,
+            egress_tx,
+            voice_mode: voice_mode.clone(),
+            epoch,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow::anyhow!("scheduler stopped"))?;
+
+    let (outcome, conn_id) = match reply_rx.await.context("scheduler dropped attach reply")? {
+        Ok(o) => o,
+        Err(e) => {
+            let (mut ws_tx, _) = ws.split();
+            let reason = if e.downcast_ref::<AttachError>() == Some(&AttachError::CapacityFull) {
+                "all slots busy"
+            } else {
+                "attach failed"
+            };
+            let _ = ws_tx
+                .send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                    reason: reason.into(),
+                })))
+                .await;
+            bail!("{e:#}");
+        }
+    };
+    let slot_id = match outcome {
+        AttachOutcome::Fresh { slot_id } | AttachOutcome::Resumed { slot_id } => slot_id,
+    };
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let writer = tokio::spawn(async move {
+        while let Some(out) = egress_rx.recv().await {
+            let Ok(bytes) = encode_frame(&out, &[]) else { break };
+            if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Dedicated CPU decode queue per connection so PNG decompression never blocks the async reader or GPU loop.
+    let (raw_tx, mut raw_rx) = tokio_mpsc::channel::<(ToEngine, Vec<u8>, f64)>(32);
+    let sched_tx_dec = sched_tx.clone();
+    let decoder = tokio::task::spawn_blocking(move || {
+        let mut wire_rx = Receiver::default();
+        let mut clock_offset = 0.0f64;
+        while let Some((msg, payload, recv_at)) = raw_rx.blocking_recv() {
+            let Ok(arrived) = wire_rx.decode(msg, payload) else {
+                continue;
+            };
+            match arrived {
+                Arrived::Clock(client_at) => {
+                    clock_offset = recv_at - client_at;
+                }
+                Arrived::Event(mut ev) => {
+                    adjust_event_clock(&mut ev, clock_offset);
+                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                        slot_id,
+                        conn_id,
+                        event: ev,
+                        now_s: recv_at,
+                        active_app: None,
+                    });
+                }
+                Arrived::FrameWithApp { mut frame, active_app } => {
+                    frame.at += clock_offset;
+                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                        slot_id,
+                        conn_id,
+                        event: Event::Frame(frame),
+                        now_s: recv_at,
+                        active_app,
+                    });
+                }
+                Arrived::PerformedWithApp { id, at, active_app, output } => {
+                    let ev = match output {
+                        Some(out) => Event::PerformedOutput { id, at: at + clock_offset, output: out },
+                        None => Event::Performed { id, at: at + clock_offset },
+                    };
+                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                        slot_id,
+                        conn_id,
+                        event: ev,
+                        now_s: recv_at,
+                        active_app,
+                    });
+                }
+                Arrived::PassiveFrame(mut frame) => {
+                    frame.at += clock_offset;
+                    let _ = sched_tx_dec.send(SchedCmd::PassiveFrame {
+                        slot_id,
+                        conn_id,
+                        frame,
+                        now_s: recv_at,
+                    });
+                }
+                Arrived::CanvasEvent { id, event, data, .. } => {
+                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                        slot_id,
+                        conn_id,
+                        event: Event::CanvasEvent { id, event, data },
+                        now_s: recv_at,
+                        active_app: None,
+                    });
+                }
+                Arrived::Sound(_) | Arrived::VoiceMode(_) | Arrived::CanvasMode(_) | Arrived::NativeZoom(_) | Arrived::UserInput { .. } => {}
+            }
+        }
+    });
+
+    while let Some(frame_res) = ws_rx.next().await {
+        let msg = match frame_res {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        match msg {
+            Message::Binary(bin) => {
+                let Ok((to_engine, payload)) = decode_frame::<ToEngine>(&bin) else {
+                    break;
+                };
+                match to_engine {
+                    ToEngine::Sound => {
+                        if let Some(stt_w) = &stt {
+                            let _ = stt_w.push_audio(slot_id, conn_id, crate::hear::from_bytes(&payload));
+                        }
+                    }
+                    ToEngine::VoiceMode { enabled } => {
+                        voice_mode.store(enabled, Ordering::Release);
+                    }
+                    other => {
+                        let recv_at = epoch_start.elapsed().as_secs_f64();
+                        if raw_tx.send((other, payload, recv_at)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
+        }
+    }
+
+    drop(raw_tx);
+    let _ = decoder.await;
+    let _ = sched_tx.send(SchedCmd::Detach { slot_id, conn_id });
+    writer.abort();
+    Ok(())
+}
+
+fn adjust_event_clock(ev: &mut Event, offset: f64) {
+    match ev {
+        Event::Frame(f) => f.at += offset,
+        Event::Performed { at, .. } | Event::PerformedOutput { at, .. } => *at += offset,
+        _ => {}
+    }
+}

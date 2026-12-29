@@ -165,6 +165,10 @@ impl Drop for CudaMtpPlan {
 }
 
 impl CudaMtpPlan {
+    pub fn has_ngram_gpu(&self) -> bool {
+        !self._keep_ngram_gpu.is_empty()
+    }
+
     pub fn matches_state(&self, cs: &CudaState, k_draft: usize) -> bool {
         if self.k_draft != k_draft || !cs.layout.has_mtp {
             return false;

@@ -16,8 +16,13 @@ impl Linear {
     }
 
     pub fn load(w: &Weights, name: &str, bias: bool) -> Result<Self> {
+        let weight = if w.is_packed() {
+            w.get(&format!("{name}.weight_t"))?
+        } else {
+            w.get(&format!("{name}.weight"))?.t()?.contiguous()?
+        };
         Ok(Self {
-            w: w.get(&format!("{name}.weight"))?.t()?.contiguous()?,
+            w: weight,
             bias: if bias { Some(w.get(&format!("{name}.bias"))?) } else { None },
         })
     }
@@ -49,7 +54,11 @@ pub struct RmsNorm {
 
 impl RmsNorm {
     pub fn load(w: &Weights, name: &str, groups: usize, eps: f64) -> Result<Self> {
-        let scale = (w.get(&format!("{name}.weight"))?.to_dtype(DType::F32)? + 1.0)?;
+        let scale = if w.is_packed() {
+            w.get(&format!("{name}.scale_f32"))?
+        } else {
+            (w.get(&format!("{name}.weight"))?.to_dtype(DType::F32)? + 1.0)?
+        };
         Ok(Self { scale, groups, eps })
     }
 
@@ -167,6 +176,9 @@ pub fn causal_conv(x: &Tensor, past: &Tensor, weight: &Tensor, dilation: usize) 
 
 /// Loads a depthwise kernel `[channels, 1, kernel]` as `[kernel, channels]`.
 pub fn conv_weight(w: &Weights, name: &str) -> Result<Tensor> {
+    if w.is_packed() {
+        return w.get(&format!("{name}.weight_kc"));
+    }
     Ok(w.get(&format!("{name}.weight"))?.squeeze(1)?.t()?.contiguous()?)
 }
 

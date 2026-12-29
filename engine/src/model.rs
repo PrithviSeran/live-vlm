@@ -3,7 +3,7 @@
 use crate::config::{Config, TextConfig};
 use crate::nn::*;
 use crate::ops::{DeltaInput, Experts, Ops};
-use crate::weights::Weights;
+use crate::weights::{MappedTensor, Weights};
 use anyhow::{Result, ensure};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use std::collections::BTreeMap;
@@ -158,13 +158,20 @@ struct StreamMix {
 
 impl StreamMix {
     fn load(w: &Weights, name: &str, c: &TextConfig, back: bool) -> Result<Self> {
-        let down = w.get(&format!("{name}.input_mix_weight_down.weight"))?;
-        let lowrank = down.dim(0)?;
-        let down_and_back = if back {
-            let b = w.get(&format!("{name}.block_inject_weight.weight"))?;
-            Tensor::cat(&[&down, &b], 0)?
+        let (down_and_back, lowrank) = if w.is_packed() {
+            let db = w.get(&format!("{name}.down_and_back"))?;
+            let lr = if back { db.dim(0)? - c.hc_count } else { db.dim(0)? };
+            (db, lr)
         } else {
-            down
+            let down = w.get(&format!("{name}.input_mix_weight_down.weight"))?;
+            let lowrank = down.dim(0)?;
+            let down_and_back = if back {
+                let b = w.get(&format!("{name}.block_inject_weight.weight"))?;
+                Tensor::cat(&[&down, &b], 0)?
+            } else {
+                down
+            };
+            (down_and_back, lowrank)
         };
         let up = w.get(&format!("{name}.input_mix_weight_up.weight"))?;
         Ok(Self {
@@ -256,19 +263,33 @@ struct Recurrent {
 
 impl Recurrent {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
-        let qkv_w = w.get(&format!("{name}.in_proj_qkv.weight"))?;
-        let z_w = w.get(&format!("{name}.in_proj_z.weight"))?;
-        let a_w = w.get(&format!("{name}.in_proj_a.weight"))?;
-        let b_w = w.get(&format!("{name}.in_proj_b.weight"))?;
-        let in_proj_all = Tensor::cat(&[&qkv_w, &z_w, &a_w, &b_w], 0)?;
+        let (in_proj_all, decay, dt_bias, norm) = if w.is_packed() {
+            (
+                w.get(&format!("{name}.in_proj_all"))?,
+                w.get(&format!("{name}.decay_f32"))?,
+                w.get(&format!("{name}.dt_bias_f32"))?,
+                w.get(&format!("{name}.norm.weight_f32"))?,
+            )
+        } else {
+            let f32_of = |n: &str| -> Result<Tensor> { Ok(w.raw(&format!("{name}.{n}"), &w.device)?.to_dtype(DType::F32)?) };
+            let qkv_w = w.get(&format!("{name}.in_proj_qkv.weight"))?;
+            let z_w = w.get(&format!("{name}.in_proj_z.weight"))?;
+            let a_w = w.get(&format!("{name}.in_proj_a.weight"))?;
+            let b_w = w.get(&format!("{name}.in_proj_b.weight"))?;
+            (
+                Tensor::cat(&[&qkv_w, &z_w, &a_w, &b_w], 0)?,
+                f32_of("A_log")?.exp()?,
+                f32_of("dt_bias")?,
+                f32_of("norm.weight")?,
+            )
+        };
         Ok(Self {
             in_proj_all,
             out_w: w.get(&format!("{name}.out_proj.weight"))?,
             conv: conv_weight(w, &format!("{name}.conv1d"))?,
-            decay: f32_of("A_log")?.exp()?,
-            dt_bias: f32_of("dt_bias")?,
-            norm: f32_of("norm.weight")?,
+            decay,
+            dt_bias,
+            norm,
             eps: c.rms_norm_eps,
             key_heads: c.linear_num_key_heads,
             heads: c.linear_num_value_heads,
@@ -358,11 +379,15 @@ struct Attention {
 impl Attention {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), 1, c.rms_norm_eps);
-        let q_w = w.get(&format!("{name}.q_proj.weight"))?;
-        let k_w = w.get(&format!("{name}.k_proj.weight"))?;
-        let v_w = w.get(&format!("{name}.v_proj.weight"))?;
-        let s_w = w.get(&format!("{name}.indexer.index_qk_proj.weight"))?;
-        let qkv_search_proj = Tensor::cat(&[&q_w, &k_w, &v_w, &s_w], 0)?;
+        let qkv_search_proj = if w.is_packed() {
+            w.get(&format!("{name}.qkv_search_proj"))?
+        } else {
+            let q_w = w.get(&format!("{name}.q_proj.weight"))?;
+            let k_w = w.get(&format!("{name}.k_proj.weight"))?;
+            let v_w = w.get(&format!("{name}.v_proj.weight"))?;
+            let s_w = w.get(&format!("{name}.indexer.index_qk_proj.weight"))?;
+            Tensor::cat(&[&q_w, &k_w, &v_w, &s_w], 0)?
+        };
         Ok(Self {
             qkv_search_proj,
             out_w: w.get(&format!("{name}.o_proj.weight"))?,
@@ -521,13 +546,15 @@ impl Moe {
         let experts = Experts { gate_up: stack("gate_up_proj")?, down: stack("down_proj")? };
         ensure!(experts.gate_up.dim(0)? == c.num_experts, "{name}: wrong number of experts");
 
-        let router_w = w.get(&format!("{name}.gate.weight"))?;
-        let sg_w = w.get(&format!("{name}.shared_expert_gate.weight"))?;
-        let router_and_sg_w = Tensor::cat(&[&router_w, &sg_w], 0)?;
-
-        let s_gate = w.get(&format!("{name}.shared_expert.gate_proj.weight"))?;
-        let s_up = w.get(&format!("{name}.shared_expert.up_proj.weight"))?;
-        let shared_gate_up = Tensor::cat(&[&s_gate, &s_up], 0)?;
+        let (router_and_sg_w, shared_gate_up) = if w.is_packed() {
+            (w.get(&format!("{name}.router_and_sg_w"))?, w.get(&format!("{name}.shared_gate_up"))?)
+        } else {
+            let router_w = w.get(&format!("{name}.gate.weight"))?;
+            let sg_w = w.get(&format!("{name}.shared_expert_gate.weight"))?;
+            let s_gate = w.get(&format!("{name}.shared_expert.gate_proj.weight"))?;
+            let s_up = w.get(&format!("{name}.shared_expert.up_proj.weight"))?;
+            (Tensor::cat(&[&router_w, &sg_w], 0)?, Tensor::cat(&[&s_gate, &s_up], 0)?)
+        };
         let shared_down = w.get(&format!("{name}.shared_expert.down_proj.weight"))?;
         #[cfg(feature = "cuda")]
         let shared_matches_moe = shared_down.dim(1)? == experts.down.dim(2)?;
@@ -592,13 +619,157 @@ impl Moe {
     }
 }
 
+/// Zero-copy read-only mmap backing (HF safetensors 128 shards or single contiguous `ngram.lvlm`)
+/// with an owned CPU fallback for unit tests.
+enum NgramBacking {
+    Mapped(Vec<MappedTensor>),
+    #[allow(dead_code)]
+    Owned(Vec<Tensor>),
+}
+
+impl NgramBacking {
+    fn dtype(&self) -> DType {
+        match self {
+            Self::Mapped(v) => v[0].dtype,
+            Self::Owned(v) => v[0].dtype(),
+        }
+    }
+
+    /// Appends the raw bytes of row `local_r` in shard `shard_idx` converted to `target_dtype`.
+    fn extend_row_bytes(&self, shard_idx: usize, local_r: usize, width: usize, target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Mapped(parts) => {
+                let part = &parts[shard_idx];
+                let src_dt = part.dtype;
+                let src_row_bytes = width * src_dt.size_in_bytes();
+                let off = local_r * src_row_bytes;
+                let raw = &part.as_bytes()[off..off + src_row_bytes];
+                if src_dt == target_dtype {
+                    dst.extend_from_slice(raw);
+                    return Ok(());
+                }
+                convert_row_bytes(raw, src_dt, target_dtype, dst)
+            }
+            Self::Owned(parts) => {
+                let part = &parts[shard_idx];
+                if part.dtype() == target_dtype && part.is_contiguous() {
+                    let (storage, layout) = part.storage_and_layout();
+                    let elem_off = layout.start_offset() + local_r * width;
+                    let row_bytes = width * target_dtype.size_in_bytes();
+                    if let candle_core::Storage::Cpu(cpu) = &*storage {
+                        match (cpu, target_dtype) {
+                            (candle_core::CpuStorage::F32(v), DType::F32) => {
+                                let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                                dst.extend_from_slice(b);
+                                return Ok(());
+                            }
+                            (candle_core::CpuStorage::BF16(v), DType::BF16) => {
+                                let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                                dst.extend_from_slice(b);
+                                return Ok(());
+                            }
+                            (candle_core::CpuStorage::F16(v), DType::F16) => {
+                                let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                                dst.extend_from_slice(b);
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let row_t = part.i(local_r)?.to_dtype(target_dtype)?.contiguous()?;
+                let (storage, layout) = row_t.storage_and_layout();
+                let elem_off = layout.start_offset();
+                let row_bytes = width * target_dtype.size_in_bytes();
+                if let candle_core::Storage::Cpu(cpu) = &*storage {
+                    match (cpu, target_dtype) {
+                        (candle_core::CpuStorage::F32(v), DType::F32) => {
+                            let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                            dst.extend_from_slice(b);
+                            return Ok(());
+                        }
+                        (candle_core::CpuStorage::BF16(v), DType::BF16) => {
+                            let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                            dst.extend_from_slice(b);
+                            return Ok(());
+                        }
+                        (candle_core::CpuStorage::F16(v), DType::F16) => {
+                            let b = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
+                            dst.extend_from_slice(b);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                anyhow::bail!("unsupported ngram target dtype {target_dtype:?}")
+            }
+        }
+    }
+
+    fn mapped_shards(&self) -> Option<&[MappedTensor]> {
+        match self {
+            Self::Mapped(v) => Some(v),
+            Self::Owned(_) => None,
+        }
+    }
+}
+
+fn convert_row_bytes(raw: &[u8], src: DType, dst_dt: DType, dst: &mut Vec<u8>) -> Result<()> {
+    match (src, dst_dt) {
+        (DType::BF16, DType::F32) => {
+            for &c in raw.as_chunks::<2>().0 {
+                let v = half::bf16::from_le_bytes(c).to_f32();
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        (DType::F32, DType::BF16) => {
+            for &c in raw.as_chunks::<4>().0 {
+                let v = half::bf16::from_f32(f32::from_le_bytes(c));
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        (DType::F16, DType::F32) => {
+            for &c in raw.as_chunks::<2>().0 {
+                let v = half::f16::from_le_bytes(c).to_f32();
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        (DType::F32, DType::F16) => {
+            for &c in raw.as_chunks::<4>().0 {
+                let v = half::f16::from_f32(f32::from_le_bytes(c));
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        (DType::BF16, DType::F16) => {
+            for &c in raw.as_chunks::<2>().0 {
+                let v = half::f16::from_f32(half::bf16::from_le_bytes(c).to_f32());
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        (DType::F16, DType::BF16) => {
+            for &c in raw.as_chunks::<2>().0 {
+                let v = half::bf16::from_f32(half::f16::from_le_bytes(c).to_f32());
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("unsupported ngram conversion {src:?} -> {dst_dt:?}"),
+    }
+}
+
 /// The n-gram table: looks up each token together with the one or two before it. The table is 41 GB in the real
-/// model, so it stays in ordinary memory (or on disk) by default; with `--ngram-gpu` (Stage P2.7F, H200 141 GB),
-/// shards are uploaded to CUDA VRAM for zero-sync GPU gather inside the fused `draft+ngram+verify` graph.
+/// model, so it stays zero-copy mmapped in host memory by default; with `--ngram-gpu` (Stage P2.7F + Stage B1),
+/// shards are uploaded to CUDA VRAM (synchronously or asynchronously in the background) for zero-sync GPU gather
+/// inside the fused `draft+ngram+verify` graph.
 struct Ngram {
-    parts: Vec<Tensor>,
+    backing: NgramBacking,
     #[cfg(feature = "cuda")]
-    gpu_parts: Option<Vec<Tensor>>,
+    gpu_parts: Arc<OnceLock<Vec<Tensor>>>,
     part_rows: usize,
     width: usize,
     multipliers: Vec<i64>,
@@ -618,23 +789,54 @@ struct Ngram {
 
 impl Ngram {
     fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
-        let cpu = Device::Cpu;
-        let table = format!("{name}.ple_embedding");
-        let ints = |n: &str| -> Result<Vec<i64>> { Ok(w.raw(&format!("{table}.{n}"), &cpu)?.to_vec1()?) };
-        let parts: Vec<Tensor> =
-            (0..c.split_ngram_parts).map(|i| w.raw(&format!("{table}.ngram_embedding.shard_{i}.weight"), &cpu)).collect::<Result<_>>()?;
-        let (part_rows, width) = parts[0].dims2()?;
-        ensure!(parts.iter().all(|p| p.dims() == [part_rows, width]), "n-gram table parts differ in size");
+        let (backing, part_rows, width, multipliers, sizes, offsets) = if let Some((meta, mapped)) = w.packed_ngram() {
+            let total_rows = meta.part_rows * meta.num_parts;
+            ensure!(
+                mapped.shape == [total_rows, meta.width],
+                "packed ngram shape {:?} != [{total_rows}, {}]",
+                mapped.shape,
+                meta.width
+            );
+            (
+                NgramBacking::Mapped(vec![mapped.clone()]),
+                total_rows,
+                meta.width,
+                meta.multipliers.clone(),
+                meta.sizes.clone(),
+                meta.offsets.clone(),
+            )
+        } else {
+            let cpu = Device::Cpu;
+            let table = format!("{name}.ple_embedding");
+            let ints = |n: &str| -> Result<Vec<i64>> { Ok(w.raw(&format!("{table}.{n}"), &cpu)?.to_vec1()?) };
+            let parts: Vec<MappedTensor> = (0..c.split_ngram_parts)
+                .map(|i| w.mapped(&format!("{table}.ngram_embedding.shard_{i}.weight")))
+                .collect::<Result<_>>()?;
+            ensure!(!parts.is_empty() && parts[0].shape.len() == 2, "invalid n-gram shard shape");
+            let (part_rows, width) = (parts[0].shape[0], parts[0].shape[1]);
+            ensure!(
+                parts.iter().all(|p| p.shape == [part_rows, width]),
+                "n-gram table parts differ in size"
+            );
+            (
+                NgramBacking::Mapped(parts),
+                part_rows,
+                width,
+                ints("layer_multipliers")?,
+                ints("ngram_heads_vocab_sizes")?,
+                ints("ngram_heads_offsets")?,
+            )
+        };
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), c.hc_count, c.rms_norm_eps);
         Ok(Self {
-            parts,
+            backing,
             #[cfg(feature = "cuda")]
-            gpu_parts: None,
+            gpu_parts: Arc::new(OnceLock::new()),
             part_rows,
             width,
-            multipliers: ints("layer_multipliers")?,
-            sizes: ints("ngram_heads_vocab_sizes")?,
-            offsets: ints("ngram_heads_offsets")?,
+            multipliers,
+            sizes,
+            offsets,
             per_ngram: c.heads_per_ngram,
             eos: c.eos_token_id,
             key: Linear::load(w, &format!("{name}.key_proj"), false)?,
@@ -648,28 +850,131 @@ impl Ngram {
         })
     }
 
+    /// Pre-faults N-gram rows for common low token IDs (ASCII, XML tags, `[silent]`) to eliminate first-turn cold jitter.
+    fn prefault_hot_rows(&self, max_token_id: u32) {
+        let Some(shards) = self.backing.mapped_shards() else { return };
+        let row_bytes = self.width * self.backing.dtype().size_in_bytes();
+        let mut sink = 0u8;
+        let ids: Vec<u32> = (0..max_token_id).collect();
+        let rows = self.rows(&ids, [self.eos, self.eos]);
+        for r in rows {
+            let shard = &shards[r / self.part_rows];
+            let off = (r % self.part_rows) * row_bytes;
+            let bytes = shard.as_bytes();
+            if off < bytes.len() {
+                sink ^= bytes[off];
+            }
+        }
+        std::hint::black_box(sink);
+    }
+
+    /// Spawns a background low-priority `madvise(MADV_WILLNEED)` prefetcher walking the zero-copy mmap
+    /// in 64 MB chunks while checking Linux `MemAvailable` so it never triggers OOM or swap thrashing.
+    fn spawn_host_prefetch(&self) {
+        let Some(shards) = self.backing.mapped_shards() else { return };
+        let shards: Vec<MappedTensor> = shards.to_vec();
+        let rate_mbps = std::env::var("ENGINE_NGRAM_PREFETCH_MBPS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(800);
+        let _ = std::thread::Builder::new().name("ngram-prefetch".into()).spawn(move || {
+            const CHUNK: usize = 64 * 1024 * 1024;
+            for shard in shards {
+                let total = shard.as_bytes().len();
+                let mut off = 0usize;
+                while off < total {
+                    if host_mem_available_gib().is_some_and(|avail| avail < 16.0) {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        continue;
+                    }
+                    let len = (total - off).min(CHUNK);
+                    shard.advise_willneed(off, len);
+                    off += len;
+                    if rate_mbps > 0 {
+                        let wait_ms = ((len as u64 / (1024 * 1024)) * 1000) / rate_mbps.max(1);
+                        if wait_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     #[cfg(feature = "cuda")]
-    fn upload_gpu(&mut self, device: &Device, dtype: DType) -> Result<()> {
+    fn upload_gpu_inner(
+        shards: &[MappedTensor],
+        part_rows: usize,
+        width: usize,
+        device: &Device,
+        dtype: DType,
+        reserved_extra_bytes: usize,
+    ) -> Result<Option<Vec<Tensor>>> {
         let cuda_dev = device.as_cuda_device()?;
-        let table_bytes = self.parts.len() * self.part_rows * self.width * dtype.size_in_bytes();
+        let table_bytes = shards.len() * part_rows * width * dtype.size_in_bytes();
         let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
         const HEADROOM_BYTES: usize = 5 * 1024 * 1024 * 1024;
-        if table_bytes > 1024 * 1024 * 1024 && free_bytes < table_bytes.saturating_add(HEADROOM_BYTES) {
+        let need_bytes = table_bytes.saturating_add(HEADROOM_BYTES).saturating_add(reserved_extra_bytes);
+        if table_bytes > 1024 * 1024 * 1024 && free_bytes < need_bytes {
             eprintln!(
-                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + 5.0 GiB headroom); falling back to CPU Ngram gather",
+                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + {:.1} GiB reserved + 5.0 GiB headroom); keeping zero-copy CPU mmap Ngram",
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                table_bytes.saturating_add(HEADROOM_BYTES) as f64 / (1024.0 * 1024.0 * 1024.0),
+                need_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                reserved_extra_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
-            self.gpu_parts = None;
-            return Ok(());
+            return Ok(None);
         }
-        let mut uploaded = Vec::with_capacity(self.parts.len());
-        for p in &self.parts {
-            uploaded.push(p.to_device(device)?.to_dtype(dtype)?.contiguous()?);
+        let mut uploaded = Vec::with_capacity(shards.len());
+        for s in shards {
+            let t = Tensor::from_raw_buffer(s.as_bytes(), s.dtype, &s.shape, &Device::Cpu)?
+                .to_device(device)?
+                .to_dtype(dtype)?
+                .contiguous()?;
+            uploaded.push(t);
+            s.advise_dontneed();
         }
-        self.gpu_parts = Some(uploaded);
-        Ok(())
+        Ok(Some(uploaded))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload_gpu(&self, device: &Device, dtype: DType, reserved_extra_bytes: usize) -> Result<bool> {
+        let Some(shards) = self.backing.mapped_shards() else { return Ok(false) };
+        if let Some(uploaded) = Self::upload_gpu_inner(shards, self.part_rows, self.width, device, dtype, reserved_extra_bytes)? {
+            let _ = self.gpu_parts.set(uploaded);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Spawns non-blocking background upload of the 41 GB N-gram table into H200 HBM so `/health 200`
+    /// is never delayed by 41 GB of N-gram I/O; CUDA graphs hot-upgrade on the next idle turn boundary.
+    #[cfg(feature = "cuda")]
+    fn spawn_upload_gpu_async(
+        &self,
+        device: Device,
+        dtype: DType,
+        reserved_extra_bytes: usize,
+        progress: Option<Arc<crate::health::BootProgress>>,
+    ) {
+        let Some(shards) = self.backing.mapped_shards() else { return };
+        let shards: Vec<MappedTensor> = shards.to_vec();
+        let part_rows = self.part_rows;
+        let width = self.width;
+        let slot = self.gpu_parts.clone();
+        let _ = std::thread::Builder::new().name("ngram-gpu-upload".into()).spawn(move || {
+            match Self::upload_gpu_inner(&shards, part_rows, width, &device, dtype, reserved_extra_bytes) {
+                Ok(Some(uploaded)) => {
+                    let _ = slot.set(uploaded);
+                    if let Some(p) = progress {
+                        p.set_ngram_gpu_ready(true);
+                    }
+                    eprintln!("[ngram-gpu] background HBM upload complete; CUDA graphs will hot-upgrade on next turn");
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("[ngram-gpu] background upload failed (keeping mmap fallback): {e:#}"),
+            }
+        });
     }
 
     /// Table rows for each token. N-grams do not reach back past an end-of-turn token.
@@ -691,19 +996,40 @@ impl Ngram {
     }
 
     fn lookup(&self, rows: &[usize], tokens: usize, like: &Tensor) -> Result<Tensor> {
-        // Single-token decode has disjoint per-head offsets, so skip dedup HashMap allocation.
+        let target_dt = like.dtype();
+        let row_bytes = self.width * target_dt.size_in_bytes();
+        // Gather deduplicated rows directly from zero-copy mmap bytes into ONE flat buffer -> 1 Tensor!
         let picked = if tokens == 1 {
-            let found: Vec<Tensor> = rows.iter().map(|r| Ok(self.parts[r / self.part_rows].i(r % self.part_rows)?)).collect::<Result<_>>()?;
-            Tensor::stack(&found, 0)?
+            let mut buf = Vec::with_capacity(rows.len() * row_bytes);
+            for &r in rows {
+                self.backing.extend_row_bytes(r / self.part_rows, r % self.part_rows, self.width, target_dt, &mut buf)?;
+            }
+            Tensor::from_raw_buffer(&buf, target_dt, &[tokens, self.width * self.sizes.len()], &Device::Cpu)?
+                .to_device(like.device())?
         } else {
-            // Image tokens share one id, so a frame asks for the same few rows hundreds of times.
             let mut seen = std::collections::HashMap::new();
-            let mut order = vec![];
-            let at: Vec<u32> = rows.iter().map(|&r| *seen.entry(r).or_insert_with(|| { order.push(r); order.len() as u32 - 1 })).collect();
-            let found: Vec<Tensor> = order.iter().map(|r| Ok(self.parts[r / self.part_rows].i(r % self.part_rows)?)).collect::<Result<_>>()?;
-            Tensor::stack(&found, 0)?.index_select(&Tensor::new(at, &Device::Cpu)?, 0)?
+            let mut order = Vec::new();
+            let at: Vec<u32> = rows
+                .iter()
+                .map(|&r| {
+                    *seen.entry(r).or_insert_with(|| {
+                        order.push(r);
+                        order.len() as u32 - 1
+                    })
+                })
+                .collect();
+            let mut unique_buf = Vec::with_capacity(order.len() * row_bytes);
+            for r in order {
+                self.backing
+                    .extend_row_bytes(r / self.part_rows, r % self.part_rows, self.width, target_dt, &mut unique_buf)?;
+            }
+            let unique_t = Tensor::from_raw_buffer(&unique_buf, target_dt, &[seen.len(), self.width], &Device::Cpu)?;
+            unique_t
+                .index_select(&Tensor::new(at, &Device::Cpu)?, 0)?
+                .reshape((tokens, self.width * self.sizes.len()))?
+                .to_device(like.device())?
         };
-        Ok(picked.reshape((tokens, self.width * self.sizes.len()))?.to_device(like.device())?.to_dtype(like.dtype())?)
+        Ok(picked)
     }
 
     fn forward(&self, x: &Tensor, ids: &[u32], last: [u32; 2], past: &mut Tensor) -> Result<Tensor> {
@@ -748,49 +1074,24 @@ impl Ngram {
     }
 
     #[cfg(feature = "cuda")]
-    fn extend_cpu_row(t: &Tensor, row_idx: usize, width: usize, target_dtype: DType, dst: &mut Vec<u8>) -> bool {
-        let (storage, layout) = t.storage_and_layout();
-        let elem_off = layout.start_offset() + row_idx * width;
-        let row_bytes = width * target_dtype.size_in_bytes();
-        if let candle_core::Storage::Cpu(cpu) = &*storage {
-            match (cpu, target_dtype) {
-                (candle_core::CpuStorage::F32(v), DType::F32) => {
-                    let bytes = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
-                    dst.extend_from_slice(bytes);
-                    return true;
-                }
-                (candle_core::CpuStorage::BF16(v), DType::BF16) => {
-                    let bytes = unsafe { std::slice::from_raw_parts(v[elem_off..elem_off + width].as_ptr() as *const u8, row_bytes) };
-                    dst.extend_from_slice(bytes);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    #[cfg(feature = "cuda")]
     fn gather_batch_bytes(&self, ids: &[u32], last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
         let rows = self.rows(ids, last);
         dst.clear();
         dst.reserve(rows.len() * self.width * target_dtype.size_in_bytes());
         for r in rows {
-            let part = &self.parts[r / self.part_rows];
-            let local_r = r % self.part_rows;
-            if part.dtype() == target_dtype
-                && part.is_contiguous()
-                && Self::extend_cpu_row(part, local_r, self.width, target_dtype, dst)
-            {
-                continue;
-            }
-            let row_t = part.i(local_r)?.to_dtype(target_dtype)?.contiguous()?;
-            ensure!(
-                Self::extend_cpu_row(&row_t, 0, self.width, target_dtype, dst),
-                "unsupported ngram target dtype {target_dtype:?}"
-            );
+            self.backing
+                .extend_row_bytes(r / self.part_rows, r % self.part_rows, self.width, target_dtype, dst)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn num_parts(&self) -> usize {
+        match &self.backing {
+            NgramBacking::Mapped(v) => v.len(),
+            NgramBacking::Owned(v) => v.len(),
+        }
     }
 
     fn forward_state(&self, h: &Tensor, ids: &[u32], state: &mut State) -> Result<Tensor> {
@@ -903,17 +1204,21 @@ impl MtpHead {
             return Ok(None);
         }
         let attn = Attention::load(w, "mtp.layers.0.self_attn", c)?;
-        let q_dim = attn.heads * 2 * attn.dim;
-        let kv_dim = attn.kv_heads * attn.dim;
-        let sk_off = q_dim + 2 * kv_dim + attn.search_heads * attn.search_dim;
-        let kv_sk_proj = Tensor::cat(
-            &[
-                &attn.qkv_search_proj.narrow(0, q_dim, 2 * kv_dim)?,
-                &attn.qkv_search_proj.narrow(0, sk_off, attn.search_dim)?,
-            ],
-            0,
-        )?
-        .contiguous()?;
+        let kv_sk_proj = if w.is_packed() {
+            w.get("mtp.layers.0.self_attn.kv_sk_proj")?
+        } else {
+            let q_dim = attn.heads * 2 * attn.dim;
+            let kv_dim = attn.kv_heads * attn.dim;
+            let sk_off = q_dim + 2 * kv_dim + attn.search_heads * attn.search_dim;
+            Tensor::cat(
+                &[
+                    &attn.qkv_search_proj.narrow(0, q_dim, 2 * kv_dim)?,
+                    &attn.qkv_search_proj.narrow(0, sk_off, attn.search_dim)?,
+                ],
+                0,
+            )?
+            .contiguous()?
+        };
         Ok(Some(Self {
             pre_fc_norm_embedding: RmsNorm::load(w, "mtp.pre_fc_norm_embedding", 1, c.rms_norm_eps)?,
             pre_fc_norm_hidden: RmsNorm::load(w, "mtp.pre_fc_norm_hidden", 1, c.rms_norm_eps)?,
@@ -980,17 +1285,48 @@ impl MtpHead {
 // ---------------------------------------------------------------- model
 
 /// Optional runtime loading flags (defaults match `Model::load`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     /// Keep the 41 GB PLE Ngram embedding table in CUDA VRAM (H200 141 GB) to enable zero-sync single-graph
     /// `draft + ngram + verify` MTP cycles and zero-H2D `T = 1` decode (Stage P2.7F).
     pub ngram_gpu: bool,
+    /// When `ngram_gpu` is true, upload the 41 GB table asynchronously after boot (default true in server mode)
+    /// so `/health 200 OK` is never delayed; CUDA graphs hot-upgrade automatically when upload completes.
+    pub ngram_gpu_async: bool,
+    /// Extra VRAM bytes to reserve for multi-user KV/STT slots before allowing `--ngram-gpu` upload.
+    pub reserved_slot_vram_bytes: usize,
+    /// Spawn background low-priority `madvise(MADV_WILLNEED)` host prefetcher after load (when not using GPU Ngram).
+    pub ngram_prefetch: bool,
+    /// Optional boot progress reporter for async `--ngram-gpu` completion updates.
+    pub progress: Option<Arc<crate::health::BootProgress>>,
 }
 
 impl LoadOptions {
     pub fn from_env() -> Self {
-        Self { ngram_gpu: std::env::var("QWEN4_NGRAM_GPU").as_deref() == Ok("1") }
+        Self {
+            ngram_gpu: std::env::var("QWEN4_NGRAM_GPU").as_deref() == Ok("1"),
+            ngram_gpu_async: std::env::var("QWEN4_NGRAM_GPU_ASYNC").as_deref() == Ok("1"),
+            reserved_slot_vram_bytes: 0,
+            ngram_prefetch: std::env::var("QWEN4_NGRAM_PREFETCH").as_deref() == Ok("1"),
+            progress: None,
+        }
     }
+}
+
+fn host_mem_available_gib() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb as f64 / (1024.0 * 1024.0));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 pub struct Model {
@@ -1083,13 +1419,44 @@ impl Model {
         };
         let embed = w.get(&format!("{root}.embed_tokens.weight"))?;
         let last_mix = StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?;
-        #[cfg(not(feature = "cuda"))]
-        let _ = opts;
+        if opts.ngram_prefetch || (opts.ngram_gpu && opts.ngram_gpu_async) {
+            let hot_cap = c.vocab_size.min(4_096) as u32;
+            for layer in &layers {
+                if let Some(ngram) = &layer.ngram {
+                    ngram.prefault_hot_rows(hot_cap);
+                }
+            }
+        }
         #[cfg(feature = "cuda")]
         if opts.ngram_gpu && w.device.is_cuda() {
-            for layer in &mut layers {
-                if let Some(ngram) = layer.ngram.as_mut() {
-                    ngram.upload_gpu(&w.device, w.dtype)?;
+            for layer in &layers {
+                if let Some(ngram) = &layer.ngram {
+                    if opts.ngram_gpu_async {
+                        ngram.spawn_upload_gpu_async(
+                            w.device.clone(),
+                            w.dtype,
+                            opts.reserved_slot_vram_bytes,
+                            opts.progress.clone(),
+                        );
+                    } else if ngram.upload_gpu(&w.device, w.dtype, opts.reserved_slot_vram_bytes)?
+                        && let Some(p) = &opts.progress
+                    {
+                        p.set_ngram_gpu_ready(true);
+                    }
+                }
+            }
+        } else if opts.ngram_prefetch {
+            for layer in &layers {
+                if let Some(ngram) = &layer.ngram {
+                    ngram.spawn_host_prefetch();
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        if opts.ngram_prefetch {
+            for layer in &layers {
+                if let Some(ngram) = &layer.ngram {
+                    ngram.spawn_host_prefetch();
                 }
             }
         }
@@ -1307,7 +1674,7 @@ impl Model {
                 streams: n.streams,
                 dilation: n.dilation,
                 eps: n.key_norm.eps(),
-                gpu_table: n.gpu_parts.as_ref().map(|parts| NgramGpuSpec {
+                gpu_table: n.gpu_parts.get().map(|parts| NgramGpuSpec {
                     gpu_parts: parts.clone(),
                     part_rows: n.part_rows,
                     width: n.width,
@@ -1375,8 +1742,18 @@ impl Model {
     }
 
     #[cfg(feature = "cuda")]
+    pub fn ngram_gpu_ready(&self) -> bool {
+        self.layers.iter().any(|l| l.ngram.as_ref().is_some_and(|n| n.gpu_parts.get().is_some()))
+    }
+
+    #[cfg(feature = "cuda")]
     fn ensure_decode_plan(&self, cs: &mut crate::cuda::state::CudaState) -> Result<()> {
-        if cs.decode_plan.as_ref().is_some_and(|p| p.matches_state(cs)) {
+        let want_ngram_gpu = self.ngram_gpu_ready();
+        if cs
+            .decode_plan
+            .as_ref()
+            .is_some_and(|p| p.matches_state(cs) && p.has_ngram_gpu() == want_ngram_gpu)
+        {
             return Ok(());
         }
         let spec = self.build_decode_plan_spec()?;
@@ -1387,7 +1764,12 @@ impl Model {
 
     #[cfg(feature = "cuda")]
     fn ensure_mtp_plan(&self, cs: &mut crate::cuda::state::CudaState, k_draft: usize) -> Result<()> {
-        if cs.mtp_plan.as_ref().is_some_and(|p| p.matches_state(cs, k_draft)) {
+        let want_ngram_gpu = self.ngram_gpu_ready();
+        if cs
+            .mtp_plan
+            .as_ref()
+            .is_some_and(|p| p.matches_state(cs, k_draft) && p.has_ngram_gpu() == want_ngram_gpu)
+        {
             return Ok(());
         }
         let spec = self.build_decode_plan_spec()?;
@@ -1466,13 +1848,11 @@ impl Model {
         self.ensure_decode_plan(cs)?;
         let past_len = cs.kv_len;
         let last2 = state.last;
-        let has_cpu_ngram = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
-            if n.gpu_parts.is_some() {
-                false
-            } else {
-                n.gather_1tok_bytes(token_id, last2, self.dtype, &mut cs.ngram_buf)?;
-                true
-            }
+        let has_cpu_ngram = if !cs.decode_plan.as_ref().is_some_and(|p| p.has_ngram_gpu())
+            && let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref())
+        {
+            n.gather_1tok_bytes(token_id, last2, self.dtype, &mut cs.ngram_buf)?;
+            true
         } else {
             false
         };
@@ -1483,6 +1863,67 @@ impl Model {
         state.last = [state.last[1], token_id];
         state.tokens += 1;
         Ok(res)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn build_batch_decode_plan(
+        &self,
+        layout: &crate::cuda::state::CudaStateLayout,
+        batch_b: usize,
+    ) -> Result<crate::cuda::batch::CudaBatchDecodePlan> {
+        let Device::Cuda(dev) = &self.device else {
+            anyhow::bail!("build_batch_decode_plan requires CUDA device");
+        };
+        let spec = self.build_decode_plan_spec()?;
+        crate::cuda::batch::CudaBatchDecodePlan::build(&spec, layout, dev, batch_b)
+    }
+
+    /// Runs a single batched KV-only `MtpHead::forward_cuda` pass over any buffered `mtp_catchup_ring`
+    /// entries recorded while this slot was decoding in `B >= 2` batch mode, restoring `mtp_kv_len == kv_len`
+    /// in ~0.06–0.15 ms so solo `B = 1` MTP K=3 resumes seamlessly.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn flush_mtp_catchup_ring(&self, state: &mut State) -> Result<()> {
+        let Some(cs) = state.cuda.as_mut() else {
+            return Ok(());
+        };
+        if cs.mtp_catchup_meta.is_empty() {
+            return Ok(());
+        }
+        let n = cs.mtp_catchup_meta.len();
+        let Some(mtp) = self.mtp.as_ref() else {
+            cs.mtp_catchup_meta.clear();
+            return Ok(());
+        };
+        // Only resync if the ring covers the exact contiguous gap `[mtp_kv_len .. kv_len)`.
+        if cs.mtp_kv_len + n != cs.kv_len {
+            cs.mtp_catchup_meta.clear();
+            return Ok(());
+        }
+        let mut ids = Vec::with_capacity(n);
+        let mut pos = Positions::default();
+        for &(tok, p) in &cs.mtp_catchup_meta {
+            ids.push(tok);
+            pos[0].push(p[0]);
+            pos[1].push(p[1]);
+            pos[2].push(p[2]);
+        }
+        let x = self.embed(&ids)?;
+        let (cos, sin) = self.rotation(&pos)?;
+        let ring_h = cs.take_catchup_ring_tensor(n)?;
+        mtp.forward_cuda(&x, &ring_h, &cos, &sin, cs)?;
+        cs.mtp_catchup_meta.clear();
+        Ok(())
+    }
+
+    /// Gathers Layer-1 Ngram row bytes from host backing unconditionally (caller gates on `!plan.has_ngram_gpu()`
+    /// to avoid any TOCTOU race with background async `--ngram-gpu` upload completing mid-step).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gather_cpu_ngram_for_host_plan(&self, token_id: u32, last2: [u32; 2], dst: &mut Vec<u8>) -> Result<bool> {
+        if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
+            n.gather_1tok_bytes(token_id, last2, self.dtype, dst)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Zero-allocation single-graph decode + greedy argmax for `Session::write(Pick::Best)`.

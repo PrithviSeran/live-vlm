@@ -1,7 +1,9 @@
 //! Zero-copy Rust FFI bridge to our custom CUDA kernels (`engine/cuda/*.cu`), sharing Candle's active
 //! `CUstream` and `CudaDevice` context via `candle_core::cuda_backend::cudarc` (`0.19`).
 
+pub mod batch;
 pub mod graph;
+pub mod loader;
 pub mod mtp;
 pub mod state;
 
@@ -321,6 +323,7 @@ unsafe extern "C" {
     fn qwen4_cuda_free_host(ptr: *mut c_void) -> c_int;
     fn qwen4_cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cuda_memcpy_d2h_sync(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
+    fn qwen4_cuda_memset_async(dst: *mut c_void, value: c_int, bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cuda_stream_create_nonblocking(out_stream: *mut *mut c_void) -> c_int;
     fn qwen4_cuda_stream_sync(stream: *mut c_void) -> c_int;
     fn qwen4_cuda_stream_destroy(stream: *mut c_void) -> c_int;
@@ -432,6 +435,10 @@ pub(crate) fn memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usiz
 
 pub(crate) fn memcpy_d2h_sync(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void, ctx: &str) -> Result<()> {
     check_cuda(unsafe { qwen4_cuda_memcpy_d2h_sync(dst, src, bytes, stream) }, ctx)
+}
+
+pub(crate) fn memset_async(dst: *mut c_void, value: c_int, bytes: usize, stream: *mut c_void, ctx: &str) -> Result<()> {
+    check_cuda(unsafe { qwen4_cuda_memset_async(dst, value, bytes, stream) }, ctx)
 }
 
 pub(crate) fn graph_launch(exec: *mut c_void, stream: *mut c_void, ctx: &str) -> Result<()> {

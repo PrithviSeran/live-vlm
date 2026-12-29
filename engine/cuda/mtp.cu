@@ -1151,6 +1151,7 @@ __global__ void verify_moe_route_v_kernel(
 
 __global__ void verify_moe_group_v_kernel(
     const uint32_t* __restrict__ top_idx,
+    const uint32_t* __restrict__ valid_mask_ptr,
     uint32_t* __restrict__ unique_e,
     uint32_t* __restrict__ unique_mask,
     uint8_t* __restrict__ unique_slot,
@@ -1159,10 +1160,13 @@ __global__ void verify_moe_group_v_kernel(
     int v_tokens
 ) {
     const int lane = threadIdx.x;
+    const uint32_t all_mask = (v_tokens >= 32) ? 0xffffffffu : ((1u << v_tokens) - 1u);
+    const uint32_t vmask = (valid_mask_ptr != nullptr) ? ((*valid_mask_ptr) & all_mask) : all_mask;
     __shared__ uint32_t s_ue[MTP_MAX_V * 32];
     int u_cnt = 0;
 
     for (int t = 0; t < v_tokens; ++t) {
+        if ((vmask & (1u << t)) == 0u) continue;
         for (int k = 0; k < top_k; ++k) {
             const uint32_t e = top_idx[static_cast<size_t>(t) * top_k + k];
             int found = -1;
@@ -1190,10 +1194,10 @@ __global__ void verify_moe_group_v_kernel(
         }
     }
 
-    // Append shared expert as sentinel `UINT32_MAX` at slot `top_k` for all `v_tokens`.
+    // Append shared expert as sentinel `UINT32_MAX` at slot `top_k` for all active tokens in `vmask`.
     if (lane == 0) {
         unique_e[u_cnt] = UINT32_MAX;
-        unique_mask[u_cnt] = (1u << v_tokens) - 1u;
+        unique_mask[u_cnt] = vmask;
         for (int t = 0; t < v_tokens; ++t) {
             unique_slot[u_cnt * MTP_MAX_V + t] = static_cast<uint8_t>(top_k);
         }
@@ -1854,6 +1858,117 @@ __global__ void verify_moe_down_reduce_v4_bf16_kernel(
         if (v_tokens > 1) out[H + row] = __float2bfloat16(s_red[row_in_blk][0][1] + s_red[row_in_blk][1][1]);
         if (v_tokens > 2) out[2 * H + row] = __float2bfloat16(s_red[row_in_blk][0][2] + s_red[row_in_blk][1][2]);
         if (v_tokens > 3) out[3 * H + row] = __float2bfloat16(s_red[row_in_blk][0][3] + s_red[row_in_blk][1][3]);
+    }
+}
+
+// Zero-SMEM L2-resident Hopper BF16 MoE down-reduce for B = 5..8 (`inter` = 72 KB fits cleanly in 50 MB H200 L2).
+__global__ void verify_moe_down_reduce_v8_bf16_kernel(
+    const __nv_bfloat16* __restrict__ inter,
+    const __nv_bfloat16* __restrict__ down,
+    const __nv_bfloat16* __restrict__ shared_down,
+    const float* __restrict__ top_w,
+    const float* __restrict__ shared_w,
+    const uint32_t* __restrict__ unique_e,
+    const uint32_t* __restrict__ unique_mask,
+    const uint8_t* __restrict__ unique_slot,
+    const int32_t* __restrict__ num_unique,
+    __nv_bfloat16* __restrict__ out,
+    int hidden,
+    int inner,
+    int top_k,
+    int v_tokens
+) {
+    __shared__ uint32_t s_ue[128];
+    __shared__ uint32_t s_um[128];
+    __shared__ uint8_t s_us[128 * 8];
+    __shared__ float s_w[8 * 33];
+    __shared__ float s_red[2][2][8];
+
+    const int tid = threadIdx.x;
+    const int active_slots = top_k + 1;
+    const int nu = *num_unique;
+
+    const int total_w = v_tokens * active_slots;
+    for (int idx = tid; idx < total_w; idx += blockDim.x) {
+        const int t = idx / active_slots;
+        const int slot = idx - t * active_slots;
+        s_w[idx] = (slot < top_k) ? top_w[t * top_k + slot] : shared_w[t];
+    }
+    for (int u = tid; u < nu; u += blockDim.x) {
+        s_ue[u] = unique_e[u];
+        s_um[u] = unique_mask[u];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            s_us[u * 8 + t] = unique_slot[u * MTP_MAX_V + t];
+        }
+    }
+    __syncthreads();
+
+    const int row_in_blk = tid >> 6;
+    const int lane64 = tid & 63;
+    const int half_w = lane64 >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 2 + row_in_blk;
+    const size_t H = static_cast<size_t>(hidden);
+    const size_t I = static_cast<size_t>(inner);
+    const int n8 = inner >> 3;
+
+    float tot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (row < hidden) {
+        for (int u = 0; u < nu; ++u) {
+            const uint32_t e = s_ue[u];
+            const uint32_t mask = s_um[u];
+            if (mask == 0u) continue;
+            const __nv_bfloat16* w_row = (e == UINT32_MAX)
+                ? (shared_down + static_cast<size_t>(row) * I)
+                : (down + (static_cast<size_t>(e) * H + static_cast<size_t>(row)) * I);
+            const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = lane64; i < n8; i += 64) {
+                const uint4 wraw = __ldg(wv8 + i);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wraw);
+                const float2 w0f = __bfloat1622float2(w2[0]), w1f = __bfloat1622float2(w2[1]);
+                const float2 w2f = __bfloat1622float2(w2[2]), w3f = __bfloat1622float2(w2[3]);
+
+                uint32_t m = mask;
+                while (m != 0u) {
+                    const int t = __ffs(m) - 1;
+                    m &= (m - 1u);
+                    const int sl = static_cast<int>(s_us[u * 8 + t]);
+                    const uint4* iv = reinterpret_cast<const uint4*>(inter + static_cast<size_t>(t * active_slots + sl) * I);
+                    const uint4 ir = __ldg(iv + i);
+                    const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(&ir);
+                    const float2 f0 = __bfloat1622float2(i2[0]), f1 = __bfloat1622float2(i2[1]);
+                    const float2 f2 = __bfloat1622float2(i2[2]), f3 = __bfloat1622float2(i2[3]);
+                    float a = acc[t];
+                    a = fmaf(f0.x, w0f.x, fmaf(f0.y, w0f.y, fmaf(f1.x, w1f.x, fmaf(f1.y, w1f.y, a))));
+                    a = fmaf(f2.x, w2f.x, fmaf(f2.y, w2f.y, fmaf(f3.x, w3f.x, fmaf(f3.y, w3f.y, a))));
+                    acc[t] = a;
+                }
+            }
+            uint32_t m = mask;
+            while (m != 0u) {
+                const int t = __ffs(m) - 1;
+                m &= (m - 1u);
+                const int sl = static_cast<int>(s_us[u * 8 + t]);
+                tot[t] = fmaf(s_w[t * active_slots + sl], acc[t], tot[t]);
+            }
+        }
+    }
+
+    for (int t = 0; t < v_tokens; ++t) {
+        tot[t] = qwen4::warp_reduce_sum(tot[t]);
+        if (lane == 0) {
+            s_red[row_in_blk][half_w][t] = tot[t];
+        }
+    }
+    __syncthreads();
+
+    if (row < hidden && lane64 == 0) {
+        for (int t = 0; t < v_tokens; ++t) {
+            out[static_cast<size_t>(t) * H + row] = __float2bfloat16(s_red[row_in_blk][0][t] + s_red[row_in_blk][1][t]);
+        }
     }
 }
 
@@ -2562,6 +2677,7 @@ template <typename T>
 int launch_verify_moe_v(
     const T* x, const T* router_sg, const T* gate_up, const T* down,
     const T* shared_gate_up, const T* shared_down,
+    const uint32_t* valid_mask_ptr,
     uint32_t* top_idx, float* top_w, float* shared_w,
     uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
     T* inter, T* part_out, T* out,
@@ -2573,7 +2689,7 @@ int launch_verify_moe_v(
     QWEN4_CUDA_CHECK_LAST();
 
     verify_moe_group_v_kernel<<<1, 32, 0, stream>>>(
-        top_idx, unique_e, unique_mask, unique_slot, num_unique, top_k, v_tokens
+        top_idx, valid_mask_ptr, unique_e, unique_mask, unique_slot, num_unique, top_k, v_tokens
     );
     QWEN4_CUDA_CHECK_LAST();
 
@@ -2609,12 +2725,52 @@ int launch_verify_moe_v(
             );
             return static_cast<int>(cudaGetLastError());
         }
+        const bool fast_v8 = (v_tokens > 4) && (v_tokens <= 8) && (max_u <= 128) && (active_slots <= 33)
+            && ((hidden & 7) == 0) && ((inner & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(inter) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(down) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(shared_down) & 15u) == 0u);
+        if (fast_v8) {
+            const int row_tiles = (inner + 7) / 8;
+            const int total_max_work = max_u * row_tiles;
+            const int gu_blocks = (total_max_work < 528) ? total_max_work : 528;
+            const size_t gu_smem = static_cast<size_t>(v_tokens) * hidden * sizeof(T);
+            if (gu_smem > 48u * 1024u) {
+                cudaFuncSetAttribute(
+                    verify_moe_gate_up_silu_v_kernel<T>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(gu_smem)
+                );
+            }
+            verify_moe_gate_up_silu_v_kernel<T><<<gu_blocks, 128, gu_smem, stream>>>(
+                x, gate_up, shared_gate_up, unique_e, unique_mask, unique_slot, num_unique,
+                inter, hidden, inner, top_k, v_tokens
+            );
+            QWEN4_CUDA_CHECK_LAST();
+
+            verify_moe_down_reduce_v8_bf16_kernel<<<(hidden + 1) / 2, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(inter),
+                reinterpret_cast<const __nv_bfloat16*>(down),
+                reinterpret_cast<const __nv_bfloat16*>(shared_down),
+                top_w, shared_w, unique_e, unique_mask, unique_slot, num_unique,
+                reinterpret_cast<__nv_bfloat16*>(out),
+                hidden, inner, top_k, v_tokens
+            );
+            return static_cast<int>(cudaGetLastError());
+        }
     }
 
     const int row_tiles = (inner + 7) / 8;
     const int total_max_work = max_u * row_tiles;
     const int gu_blocks = (total_max_work < 528) ? total_max_work : 528;
     const size_t gu_smem = static_cast<size_t>(v_tokens) * hidden * sizeof(T);
+    if (gu_smem > 48u * 1024u) {
+        cudaFuncSetAttribute(
+            verify_moe_gate_up_silu_v_kernel<T>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(gu_smem)
+        );
+    }
     verify_moe_gate_up_silu_v_kernel<T><<<gu_blocks, 128, gu_smem, stream>>>(
         x, gate_up, shared_gate_up, unique_e, unique_mask, unique_slot, num_unique,
         inter, hidden, inner, top_k, v_tokens
@@ -2940,7 +3096,7 @@ int qwen4_verify_moe_v_f32(
     int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
 ) {
     return launch_verify_moe_v<float>(
-        x, router_sg, gate_up, down, shared_gate_up, shared_down, top_idx, top_w, shared_w,
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, nullptr, top_idx, top_w, shared_w,
         unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
         hidden, inner, num_experts, top_k, v_tokens, stream
     );
@@ -2955,7 +3111,39 @@ int qwen4_verify_moe_v_bf16(
     int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
 ) {
     return launch_verify_moe_v<__nv_bfloat16>(
-        x, router_sg, gate_up, down, shared_gate_up, shared_down, top_idx, top_w, shared_w,
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, nullptr, top_idx, top_w, shared_w,
+        unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
+        hidden, inner, num_experts, top_k, v_tokens, stream
+    );
+}
+
+int qwen4_verify_moe_v_masked_f32(
+    const float* x, const float* router_sg, const float* gate_up, const float* down,
+    const float* shared_gate_up, const float* shared_down,
+    const uint32_t* valid_mask_ptr,
+    uint32_t* top_idx, float* top_w, float* shared_w,
+    uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
+    float* inter, float* part_out, float* out,
+    int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
+) {
+    return launch_verify_moe_v<float>(
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, valid_mask_ptr, top_idx, top_w, shared_w,
+        unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
+        hidden, inner, num_experts, top_k, v_tokens, stream
+    );
+}
+
+int qwen4_verify_moe_v_masked_bf16(
+    const __nv_bfloat16* x, const __nv_bfloat16* router_sg, const __nv_bfloat16* gate_up, const __nv_bfloat16* down,
+    const __nv_bfloat16* shared_gate_up, const __nv_bfloat16* shared_down,
+    const uint32_t* valid_mask_ptr,
+    uint32_t* top_idx, float* top_w, float* shared_w,
+    uint32_t* unique_e, uint32_t* unique_mask, uint8_t* unique_slot, int32_t* num_unique,
+    __nv_bfloat16* inter, __nv_bfloat16* part_out, __nv_bfloat16* out,
+    int hidden, int inner, int num_experts, int top_k, int v_tokens, cudaStream_t stream
+) {
+    return launch_verify_moe_v<__nv_bfloat16>(
+        x, router_sg, gate_up, down, shared_gate_up, shared_down, valid_mask_ptr, top_idx, top_w, shared_w,
         unique_e, unique_mask, unique_slot, num_unique, inter, part_out, out,
         hidden, inner, num_experts, top_k, v_tokens, stream
     );

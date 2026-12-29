@@ -4,7 +4,7 @@
 //! contiguous `active_buf` (~64.6 MB on Qwen4) so every `Session::snapshot`, `rollback`, `set_base`, and `restart`
 //! executes as a single async D2D `cudaMemcpyAsync` (~36 us on H200) without ever changing active GPU pointers.
 
-use super::{alloc_slice, memcpy_d2d_async, set_device, slice_mut_ptr, storage_const_ptr, stream_ptr};
+use super::{alloc_slice, memcpy_d2d_async, memset_async, set_device, slice_mut_ptr, storage_const_ptr, stream_ptr};
 use anyhow::{Result, bail, ensure};
 use candle_core::backend::BackendDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
@@ -206,7 +206,13 @@ pub struct CudaState {
     pub mtp_plan: Option<Box<super::mtp::CudaMtpPlan>>,
     /// Reusable host staging buffer for Layer-1 Ngram row gathers (avoids per-step `Vec` allocations).
     pub ngram_buf: Vec<u8>,
+    /// 64-entry `pending_h` ring buffer (`1.0 MiB` on Qwen4 BF16) recording pre-step `pending_h` during
+    /// `B >= 2` batched decode so dropping back to `B = 1` MTP runs a single `0.06–0.15 ms` KV-only resync.
+    pub mtp_catchup_ring: Option<CudaSlice<u8>>,
+    pub mtp_catchup_meta: Vec<(u32, [u32; 3])>,
 }
+
+pub const MTP_CATCHUP_RING_CAP: usize = 64;
 
 impl CudaState {
     pub fn new(dev: &CudaDevice, layout: Arc<CudaStateLayout>) -> Result<Self> {
@@ -214,14 +220,15 @@ impl CudaState {
         let active_buf = dev.alloc_zeros::<u8>(layout.total_fixed_bytes)?;
         let kv_total_bytes = (layout.num_attn * layout.kv_layer_bytes).max(ALIGN_BYTES);
         let idx_total_elems = (layout.num_attn * layout.index_layer_elems).max(1);
-        let (mtp_k_slab, mtp_v_slab, mtp_index_slab) = if layout.has_mtp {
+        let (mtp_k_slab, mtp_v_slab, mtp_index_slab, mtp_catchup_ring) = if layout.has_mtp {
             (
                 Some(dev.alloc_zeros::<u8>(layout.kv_layer_bytes.max(ALIGN_BYTES))?),
                 Some(dev.alloc_zeros::<u8>(layout.kv_layer_bytes.max(ALIGN_BYTES))?),
                 Some(dev.alloc_zeros::<f32>(layout.index_layer_elems.max(1))?),
+                Some(dev.alloc_zeros::<u8>((MTP_CATCHUP_RING_CAP * layout.pending_h_bytes).max(ALIGN_BYTES))?),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let slabs = CudaSlabs {
             k_slab: dev.alloc_zeros::<u8>(kv_total_bytes)?,
@@ -241,7 +248,98 @@ impl CudaState {
             decode_plan: None,
             mtp_plan: None,
             ngram_buf: Vec::new(),
+            mtp_catchup_ring,
+            mtp_catchup_meta: Vec::with_capacity(MTP_CATCHUP_RING_CAP),
         })
+    }
+
+    /// Returns `(active_buf, k_slab, v_slab, index_slab)` raw device base addresses for `BatchDecodeParams`.
+    pub fn batch_device_addrs(&self) -> (u64, u64, u64, u64) {
+        let stream = self.dev.cuda_stream();
+        let (act, _) = self.active_buf.device_ptr(&stream);
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let (k, _) = slabs.k_slab.device_ptr(&stream);
+        let (v, _) = slabs.v_slab.device_ptr(&stream);
+        let (i, _) = slabs.index_slab.device_ptr(&stream);
+        (act, k, v, i)
+    }
+
+    /// Device pointer to the next free entry in `mtp_catchup_ring` (or `0` if full / no MTP).
+    pub fn next_catchup_ring_addr(&self) -> u64 {
+        let Some(ring) = &self.mtp_catchup_ring else { return 0 };
+        if self.mtp_catchup_meta.len() >= MTP_CATCHUP_RING_CAP {
+            return 0;
+        }
+        let stream = self.dev.cuda_stream();
+        let (base, _) = ring.device_ptr(&stream);
+        base + (self.mtp_catchup_meta.len() * self.layout.pending_h_bytes) as u64
+    }
+
+    /// Copies the `[n, hc_count * hidden]` buffered `pending_h` entries out of `mtp_catchup_ring` as a Candle Tensor.
+    pub fn take_catchup_ring_tensor(&self, n: usize) -> Result<Tensor> {
+        let ring = self
+            .mtp_catchup_ring
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("CudaState has no mtp_catchup_ring"))?;
+        ensure!(n > 0 && n <= MTP_CATCHUP_RING_CAP, "invalid catchup ring count {n}");
+        let stream = self.dev.cuda_stream();
+        let (base, _) = ring.device_ptr(&stream);
+        self.copy_out_tensor(base, self.layout.dtype, (n, self.layout.hc_count * self.layout.hidden))
+    }
+
+    /// Cryptographic-grade tenant zeroization: asynchronously zeroes `active_buf`, KV/index/MTP slabs,
+    /// and `mtp_catchup_ring` (~0.33 ms on H200) and resets counters while preserving allocated addresses.
+    pub fn zeroize_async(&mut self) -> Result<()> {
+        set_device(&self.dev)?;
+        let stream = self.dev.cuda_stream();
+        let raw = stream_ptr(&stream);
+        {
+            let (p, _g) = self.active_buf.device_ptr_mut(&stream);
+            memset_async(p as *mut c_void, 0, self.layout.total_fixed_bytes, raw, "zeroize active_buf")?;
+        }
+        {
+            let mut slabs_guard = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let slabs = &mut *slabs_guard;
+            let kv_bytes = slabs.k_slab.len();
+            {
+                let (kp, _gk) = slabs.k_slab.device_ptr_mut(&stream);
+                memset_async(kp as *mut c_void, 0, kv_bytes, raw, "zeroize k_slab")?;
+            }
+            {
+                let (vp, _gv) = slabs.v_slab.device_ptr_mut(&stream);
+                memset_async(vp as *mut c_void, 0, kv_bytes, raw, "zeroize v_slab")?;
+            }
+            {
+                let idx_bytes = slabs.index_slab.len() * 4;
+                let (ip, _gi) = slabs.index_slab.device_ptr_mut(&stream);
+                memset_async(ip as *mut c_void, 0, idx_bytes, raw, "zeroize index_slab")?;
+            }
+            if let Some(mk) = slabs.mtp_k_slab.as_mut() {
+                let len = mk.len();
+                let (p, _g) = mk.device_ptr_mut(&stream);
+                memset_async(p as *mut c_void, 0, len, raw, "zeroize mtp_k_slab")?;
+            }
+            if let Some(mv) = slabs.mtp_v_slab.as_mut() {
+                let len = mv.len();
+                let (p, _g) = mv.device_ptr_mut(&stream);
+                memset_async(p as *mut c_void, 0, len, raw, "zeroize mtp_v_slab")?;
+            }
+            if let Some(mi) = slabs.mtp_index_slab.as_mut() {
+                let len = mi.len() * 4;
+                let (p, _g) = mi.device_ptr_mut(&stream);
+                memset_async(p as *mut c_void, 0, len, raw, "zeroize mtp_index_slab")?;
+            }
+        }
+        if let Some(ring) = self.mtp_catchup_ring.as_mut() {
+            let len = ring.len();
+            let (p, _g) = ring.device_ptr_mut(&stream);
+            memset_async(p as *mut c_void, 0, len, raw, "zeroize mtp_catchup_ring")?;
+        }
+        self.kv_len = 0;
+        self.mtp_kv_len = 0;
+        self.mtp_catchup_meta.clear();
+        self.ngram_buf.clear();
+        Ok(())
     }
 
     fn copy_into_active(&mut self, t: &Tensor, cols: usize, offset: usize, bytes: usize, label: &str) -> Result<()> {
@@ -323,6 +421,8 @@ impl CudaState {
             decode_plan: None,
             mtp_plan: None,
             ngram_buf: Vec::new(),
+            mtp_catchup_ring: None,
+            mtp_catchup_meta: Vec::new(),
         })
     }
 
@@ -503,6 +603,27 @@ impl CudaSnapshotPool {
     /// 1 single async D2D copy from `episode_slot` back into `state.active_buf` (active pointer unchanged!).
     pub fn restore_episode(&self, state: &mut CudaState) -> Result<()> {
         copy_d2d(&self.dev, &self.episode_slot, &mut state.active_buf, self.bytes)
+    }
+
+    /// Asynchronously zeroes every snapshot slot + `base_slot` + `episode_slot` and resets the free list.
+    pub fn zeroize_async(&mut self) -> Result<()> {
+        set_device(&self.dev)?;
+        let stream = self.dev.cuda_stream();
+        let raw = stream_ptr(&stream);
+        for s in &mut self.slots {
+            let (p, _g) = s.device_ptr_mut(&stream);
+            memset_async(p as *mut c_void, 0, self.bytes, raw, "zeroize snap slot")?;
+        }
+        {
+            let (p, _g) = self.base_slot.device_ptr_mut(&stream);
+            memset_async(p as *mut c_void, 0, self.bytes, raw, "zeroize base_slot")?;
+        }
+        {
+            let (p, _g) = self.episode_slot.device_ptr_mut(&stream);
+            memset_async(p as *mut c_void, 0, self.bytes, raw, "zeroize episode_slot")?;
+        }
+        self.free_slots = (0..self.slots.len()).rev().collect();
+        Ok(())
     }
 }
 

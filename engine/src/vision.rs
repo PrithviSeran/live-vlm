@@ -382,6 +382,12 @@ struct LayerNorm {
 
 impl LayerNorm {
     fn load(w: &Weights, name: &str) -> Result<Self> {
+        if w.is_packed() {
+            return Ok(Self {
+                scale: w.get(&format!("{name}.weight_f32"))?,
+                shift: w.get(&format!("{name}.bias_f32"))?,
+            });
+        }
         Ok(Self {
             scale: w.get(&format!("{name}.weight"))?.to_dtype(DType::F32)?,
             shift: w.get(&format!("{name}.bias"))?.to_dtype(DType::F32)?,
@@ -431,8 +437,12 @@ impl Vision {
             })
             .collect::<Result<_>>()?;
         // The patch embedding is stored as a 3D convolution whose step equals its size: a plain matrix in disguise.
-        let kernel = w.get(&format!("{root}.patch_embed.proj.weight"))?.flatten_from(1)?;
-        let embed = Linear::new(kernel.t()?.contiguous()?, Some(w.get(&format!("{root}.patch_embed.proj.bias"))?));
+        let embed_w = if w.is_packed() {
+            w.get(&format!("{root}.patch_embed.proj.weight_t"))?
+        } else {
+            w.get(&format!("{root}.patch_embed.proj.weight"))?.flatten_from(1)?.t()?.contiguous()?
+        };
+        let embed = Linear::new(embed_w, Some(w.get(&format!("{root}.patch_embed.proj.bias"))?));
         let axis = c.hidden_size / c.num_heads / 2;
         Ok(Self {
             embed,

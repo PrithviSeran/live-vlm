@@ -867,6 +867,128 @@ impl<M: Mind> Stream<M> {
         self.turn.is_some()
     }
 
+    pub fn mind(&self) -> &M {
+        &self.mind
+    }
+
+    pub fn mind_mut(&mut self) -> &mut M {
+        &mut self.mind
+    }
+
+    /// Consumes the `Stream`, returning its underlying `Mind` (used by `MultiUserScheduler` to
+    /// reclaim and zeroize pre-allocated `Session` GPU slabs without reallocating).
+    pub fn into_mind(self) -> M {
+        self.mind
+    }
+
+    /// True when the user has urgent input (`Typed`/`CanvasEvent`/`Word`) waiting to interrupt an active turn (P0).
+    pub fn has_urgent_barge_in(&self) -> bool {
+        if self.turn.is_none() {
+            return false;
+        }
+        let in_peek = self.turn.as_ref().is_some_and(|t| t.peek);
+        matches!(self.said.front(), Some(Said::Typed(_) | Said::CanvasEvent { .. }))
+            || (!in_peek && matches!(self.said.front(), Some(Said::Word(_))))
+    }
+
+    /// True when the very next `Stream::step()` call will invoke `self.write()` directly (eligible for P1-Decode batching).
+    /// Excludes `Writing::Thought` at `thought_limit` (which prefills `</think>`) and `Writing::Words` before
+    /// `measure_quiet` probes `chance(end)`, both of which run cleanly in P1-Interactive.
+    pub fn is_decoding_next(&self) -> bool {
+        let Some(turn) = &self.turn else {
+            return false;
+        };
+        let in_peek = turn.peek;
+        let has_preempt = matches!(self.said.front(), Some(Said::Typed(_) | Said::CanvasEvent { .. }))
+            || (!in_peek && matches!(self.said.front(), Some(Said::Word(_) | Said::Pause)));
+        if has_preempt {
+            return false;
+        }
+        match turn.part {
+            Writing::Thought { tokens } if tokens >= turn.thought_limit => false,
+            Writing::Words if self.set.measure_quiet && turn.note.quiet.is_none() => false,
+            _ => true,
+        }
+    }
+
+    /// True when the upcoming `write_token()` step will call `self.mind.mark()` before `self.write()`.
+    /// Used by `MultiUserScheduler` to snapshot pre-token state BEFORE launching a `B >= 2` batch decode step.
+    pub fn needs_pre_write_mark(&self) -> bool {
+        let Some(turn) = &self.turn else {
+            return false;
+        };
+        match turn.part {
+            Writing::Thought { tokens } => tokens < turn.thought_limit,
+            Writing::Words => turn.silent_resolved || turn.note.thought > 0 || !turn.silent_buf.trim().is_empty(),
+            Writing::Call { .. } => false,
+        }
+    }
+
+    /// True when this slot has interactive (non-passive) prefill/vision/event/opening work ready right now.
+    pub fn is_interactive_ready(&self, now: f64) -> bool {
+        if self.turn.is_some() {
+            return true;
+        }
+        if !self.said.is_empty() {
+            return true;
+        }
+        if self.hearing {
+            return (self.set.peek_words > 0 && self.words_since_peek >= self.set.peek_words)
+                || (!self.set.hold_frames_while_hearing && (self.slot.is_some() || self.encoded.is_some()));
+        }
+        if !self.results.is_empty() && self.pending_zoom_req.is_none() {
+            return true;
+        }
+        if self.pending.is_empty() && self.settle.is_none() && !self.pending_zooms.is_empty() {
+            return true;
+        }
+        if !self.stuck_handoff_sent && self.stuck_handoff.is_some() {
+            return true;
+        }
+        if !self.asked && !self.pending.is_empty() {
+            return false;
+        }
+        if self.active || self.asked || self.shown.has().is_none() {
+            let settle_elapsed = self.settle.is_none_or(|until| now >= until);
+            let acted = if self.asked || settle_elapsed { f64::NEG_INFINITY } else { self.acted_at };
+            let frame_ready = !self.looked
+                && (self.encoded.as_ref().is_some_and(|e| e.frame.at >= acted)
+                    || self.slot.as_ref().is_some_and(|f| f.at >= acted));
+            if frame_ready {
+                return true;
+            }
+            let idle = self.set.quiet_when_idle && !self.active;
+            if self.news && self.settle.is_none() && !idle && !self.suppress_idle_open {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when this slot has passive background frame work ready (P2 tier, anti-starvation promoted at 400 ms).
+    pub fn is_passive_ready(&self, now: f64) -> bool {
+        if self.turn.is_some() || self.hearing || !self.said.is_empty() || !self.results.is_empty() {
+            return false;
+        }
+        if self.active || self.asked || self.set.quiet_when_idle || self.shown.has().is_none() {
+            return false;
+        }
+        if !self.pending.is_empty() || now < self.passive_cooldown_until {
+            return false;
+        }
+        let settle_elapsed = self.settle.is_none_or(|until| now >= until);
+        let acted = if settle_elapsed { f64::NEG_INFINITY } else { self.acted_at };
+        (!self.looked
+            && (self.encoded.as_ref().is_some_and(|e| e.frame.at >= acted)
+                || self.slot.as_ref().is_some_and(|f| f.at >= acted)))
+            || (self.news && self.settle.is_none() && !self.suppress_idle_open)
+    }
+
+    /// Marks the next incoming frame after a sticky client reconnect as requiring a fresh full-screen baseline.
+    pub fn request_full_frame_on_reconnect(&mut self) {
+        self.force_full_frame = true;
+    }
+
     /// Passively ingests a single video/gameplay frame directly through `Diff` + `Region Crops` + `encode` + `read`
     /// without triggering an assistant opening (used by multi-frame video clip evaluations).
     pub fn ingest_video_frame(&mut self, mut frame: Frame, now: f64) -> Result<()> {

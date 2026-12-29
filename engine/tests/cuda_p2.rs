@@ -1623,10 +1623,10 @@ mod gpu {
                 let w_cpu = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
                 let w_gpu = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
                 let m_cpu = Arc::new(
-                    engine::model::Model::load_with_options(&tmp_cfg, &w_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false }).unwrap(),
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false, ..Default::default() }).unwrap(),
                 );
                 let m_gpu = Arc::new(
-                    engine::model::Model::load_with_options(&tmp_cfg, &w_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true }).unwrap(),
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true, ..Default::default() }).unwrap(),
                 );
 
                 // Include EOS inside prompt so `two = (one == eos) ? eos : prev2` branch is exercised!
@@ -1652,10 +1652,10 @@ mod gpu {
                 let wb_cpu = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
                 let wb_gpu = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
                 let mb_cpu = Arc::new(
-                    engine::model::Model::load_with_options(&cfg, &wb_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false }).unwrap(),
+                    engine::model::Model::load_with_options(&cfg, &wb_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false, ..Default::default() }).unwrap(),
                 );
                 let mb_gpu = Arc::new(
-                    engine::model::Model::load_with_options(&cfg, &wb_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true }).unwrap(),
+                    engine::model::Model::load_with_options(&cfg, &wb_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true, ..Default::default() }).unwrap(),
                 );
                 let mut d_cpu = Session::new(mb_cpu, None, cfg.image_token_id, 31).unwrap();
                 let mut d_gpu = Session::new(mb_gpu, None, cfg.image_token_id, 31).unwrap();
@@ -1839,6 +1839,88 @@ mod gpu {
                     w < 1.5e-2 && (rel < 5e-2 || w <= 8e-3),
                     "P2.7G ViT FlashAttn BF16 mismatch (H={heads}, D={dim}, N={n}): worst={w:.2e} rel={rel:.2e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_m2_parallel_batch_decode_parity_and_isolation() {
+        use engine::ops::CudaOps;
+        use engine::session::{Pick, Session};
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let ids: Vec<u32> = (1..=48).map(|i| (i * 7) % cfg.text_config.vocab_size as u32).collect();
+
+        for dtype in [DType::F32, DType::BF16] {
+            let w = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
+            let model = Arc::new(engine::model::Model::load(&cfg, &w, Arc::new(CudaOps)).unwrap());
+
+            // Test B = 2, masked 3 on B = 4, full B = 4, and B = 8 (exercises verify_moe_down_reduce_v8_bf16_kernel).
+            for &(plan_b, active_n) in &[(2usize, 2usize), (4, 3), (4, 4), (8, 8)] {
+                let mut solo: Vec<Session> = Vec::with_capacity(active_n);
+                let mut batched: Vec<Session> = Vec::with_capacity(active_n);
+                let mut picks = Vec::with_capacity(active_n);
+
+                for i in 0..active_n {
+                    let seed = 100 + i as u64;
+                    let mut s_ref = Session::new_with_cap_and_keep(model.clone(), None, cfg.image_token_id, seed, 512, 4).unwrap();
+                    let mut s_bat = Session::new_with_cap_and_keep(model.clone(), None, cfg.image_token_id, seed, 512, 4).unwrap();
+                    // Distinct prompt lengths per lane (mixing short dense and longer sparse-indexer KV!).
+                    let plen = 4 + (i * 5) % 28;
+                    s_ref.add_text(&ids[..plen]).unwrap();
+                    s_bat.add_text(&ids[..plen]).unwrap();
+                    // Prime first unread token on both so batch decode graph runs from step 1.
+                    let t_ref = s_ref.write(Pick::Best).unwrap();
+                    let t_bat = s_bat.write(Pick::Best).unwrap();
+                    assert_eq!(t_ref, t_bat, "initial token mismatch lane={i}");
+                    solo.push(s_ref);
+                    batched.push(s_bat);
+                    picks.push(if i % 3 == 2 {
+                        Pick::Random { temperature: 0.7, top_p: 0.9 }
+                    } else {
+                        Pick::Best
+                    });
+                }
+
+                let layout = batched[0].cuda_layout().expect("CUDA layout");
+                let mut plan = model.build_batch_decode_plan(&layout, plan_b).unwrap();
+
+                for step in 0..12 {
+                    let mut ref_out = Vec::with_capacity(active_n);
+                    for (s, &p) in solo.iter_mut().zip(&picks) {
+                        ref_out.push(s.write(p).unwrap());
+                    }
+                    let mut refs: Vec<&mut Session> = batched.iter_mut().collect();
+                    let got_out = Session::write_batch_cuda(&mut plan, &mut refs, &picks).unwrap();
+                    if dtype == DType::F32 {
+                        assert_eq!(got_out, ref_out, "F32 batch decode mismatch plan_b={plan_b} active={active_n} step={step}");
+                    } else {
+                        for (lane, &tok) in got_out.iter().enumerate() {
+                            assert!((tok as usize) < cfg.text_config.vocab_size, "BF16 OOB tok lane={lane}");
+                        }
+                    }
+                }
+
+                if dtype == DType::F32 {
+                    for i in 0..active_n {
+                        let a = batched[i].values().unwrap();
+                        let b = solo[i].values().unwrap();
+                        assert_eq!(a.len(), b.len());
+                        for (j, (ta, tb)) in a.iter().zip(&b).enumerate() {
+                            let (w_gap, rel) = super::common::gap(ta, tb);
+                            assert!(rel < 5e-4, "F32 state drift plan_b={plan_b} lane={i} val[{j}]: worst={w_gap:.2e} rel={rel:.2e}");
+                        }
+                    }
+                }
+
+                // Verify zeroize_and_reset preserves active_buf address & zeroes state cleanly.
+                let before_addr = batched[0].cuda_active_buf_addr();
+                batched[0].zeroize_and_reset(777).unwrap();
+                assert_eq!(batched[0].cuda_active_buf_addr(), before_addr, "zeroize must preserve active_buf addr");
+                assert_eq!(batched[0].tokens(), 0);
             }
         }
     }

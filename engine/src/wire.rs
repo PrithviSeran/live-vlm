@@ -75,13 +75,29 @@ const MOST: u32 = 64 << 20;
 /// The largest screen taken, in pixels each way.
 const WIDEST: usize = 16384;
 
-pub fn send(w: &mut impl Write, message: &impl Serialize, picture: &[u8]) -> Result<()> {
+/// Encodes `(message, picture)` into the exact length-prefixed binary format used by [`send`],
+/// suitable for sending as a single WebSocket binary frame over `/v1/stream`.
+pub fn encode_frame(message: &impl Serialize, picture: &[u8]) -> Result<Vec<u8>> {
     let text = serde_json::to_vec(message)?;
+    ensure!(text.len() <= MOST as usize && picture.len() <= MOST as usize, "message payload exceeds {MOST} bytes");
     let mut all = Vec::with_capacity(text.len() + picture.len() + 8);
     all.extend((text.len() as u32).to_le_bytes());
     all.extend(text);
     all.extend((picture.len() as u32).to_le_bytes());
     all.extend(picture);
+    Ok(all)
+}
+
+/// Decodes one binary frame produced by [`encode_frame`] (or [`send`]) into `(T, payload)`.
+pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<u8>)> {
+    let mut slice = bytes;
+    let res = receive::<T>(&mut slice)?;
+    ensure!(slice.is_empty(), "trailing {} bytes in binary wire frame", slice.len());
+    Ok(res)
+}
+
+pub fn send(w: &mut impl Write, message: &impl Serialize, picture: &[u8]) -> Result<()> {
+    let all = encode_frame(message, picture)?;
     w.write_all(&all)?;
     Ok(w.flush()?)
 }

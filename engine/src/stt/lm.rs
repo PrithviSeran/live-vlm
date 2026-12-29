@@ -20,17 +20,16 @@ use std::path::Path;
 /// Index of Kyutai's 2.0 s pause-prediction head in `extra_heads`.
 const FINISHED_HEAD: usize = 2;
 
-struct LmLayer {
+struct LmLayerWeights {
     norm1_alpha: Tensor, // [d_model] F32
     norm2_alpha: Tensor, // [d_model] F32
     in_proj: Tensor,     // [3 * d_model, d_model]
     out_proj: Tensor,    // [d_model, d_model]
     gate_up: Tensor,     // [2 * hidden, d_model]
     down: Tensor,        // [d_model, hidden]
-    kv_cache: RotatingKvCache,
 }
 
-impl LmLayer {
+impl LmLayerWeights {
     fn load(
         st: &MmapedSafetensors,
         idx: usize,
@@ -50,7 +49,6 @@ impl LmLayer {
             .load(&format!("{p}.norm2.alpha"), device)?
             .reshape(cfg.dim)?
             .to_dtype(DType::F32)?;
-        let head_dim = cfg.dim / cfg.num_heads;
         Ok(Self {
             norm1_alpha,
             norm2_alpha,
@@ -58,20 +56,29 @@ impl LmLayer {
             out_proj: load_w("self_attn.out_proj.weight")?,
             gate_up: load_w("gating.linear_in.weight")?,
             down: load_w("gating.linear_out.weight")?,
-            kv_cache: RotatingKvCache::new(cfg.num_heads, cfg.context, head_dim, dtype, device)?,
         })
-    }
-
-    fn reset_state(&mut self) {
-        self.kv_cache.reset();
     }
 }
 
-pub struct SttLm {
+/// Per-user mutable KV caches for the 16-layer Kyutai STT LM (~96 MiB BF16 per slot).
+pub struct SttLmState {
+    kv_caches: Vec<RotatingKvCache>,
+}
+
+impl SttLmState {
+    pub fn reset(&mut self) {
+        for kv in &mut self.kv_caches {
+            kv.reset();
+        }
+    }
+}
+
+/// Immutable shared Kyutai STT LM weights (loaded once and shared across `N` concurrent user slots).
+pub struct SttLmWeights {
     text_emb: Tensor,         // [text_vocab + 1, d_model]
     audio_emb: Tensor,        // [n_q * (card + 1), d_model]
     codebook_offsets: Tensor, // [n_q] u32
-    layers: Vec<LmLayer>,
+    layers: Vec<LmLayerWeights>,
     out_norm_alpha: Tensor,   // [d_model] F32
     text_linear: Tensor,      // [text_vocab, d_model]
     extra_head_2: Tensor,     // [extra_heads_dim, d_model]
@@ -80,15 +87,18 @@ pub struct SttLm {
     inv_freq_1d: Tensor,
     #[cfg(feature = "cuda")]
     use_fused_cuda: bool,
+    device: Device,
+    dtype: DType,
     d_model: usize,
     num_heads: usize,
     head_dim: usize,
+    context: usize,
     hidden: usize,
     n_q: usize,
     audio_vocab: usize,
 }
 
-impl SttLm {
+impl SttLmWeights {
     pub fn load(model_path: &Path, cfg: &SttConfig, device: &Device) -> Result<Self> {
         ensure!(cfg.num_layers > 0 && cfg.n_q > 0 && cfg.context > 0, "invalid STT config dimensions");
         ensure!(cfg.dim.is_multiple_of(cfg.num_heads), "dim {} not divisible by num_heads {}", cfg.dim, cfg.num_heads);
@@ -110,7 +120,7 @@ impl SttLm {
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for idx in 0..cfg.num_layers {
-            layers.push(LmLayer::load(&st, idx, cfg, dtype, device)?);
+            layers.push(LmLayerWeights::load(&st, idx, cfg, dtype, device)?);
         }
 
         let out_norm_alpha = st.load("out_norm.alpha", device)?.reshape(cfg.dim)?.to_dtype(DType::F32)?;
@@ -145,19 +155,23 @@ impl SttLm {
             inv_freq_1d,
             #[cfg(feature = "cuda")]
             use_fused_cuda,
+            device: device.clone(),
+            dtype,
             d_model: cfg.dim,
             num_heads: cfg.num_heads,
             head_dim,
+            context: cfg.context,
             hidden,
             n_q: cfg.n_q,
             audio_vocab,
         })
     }
 
-    pub fn reset_state(&mut self) {
-        for layer in &mut self.layers {
-            layer.reset_state();
-        }
+    pub fn new_state(&self) -> Result<SttLmState> {
+        let kv_caches = (0..self.layers.len())
+            .map(|_| RotatingKvCache::new(self.num_heads, self.context, self.head_dim, self.dtype, &self.device))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SttLmState { kv_caches })
     }
 
     fn embed_input(&self, text_tok: u32, audio_codes: &Tensor) -> Result<Tensor> {
@@ -186,20 +200,20 @@ impl SttLm {
         Ok(sum.reshape((1, self.d_model))?)
     }
 
-    fn forward_hidden(&mut self, text_tok: u32, audio_codes: &Tensor) -> Result<Tensor> {
+    fn forward_hidden(&self, text_tok: u32, audio_codes: &Tensor, state: &mut SttLmState) -> Result<Tensor> {
         let mut x = self.embed_input(text_tok, audio_codes)?;
-        let pos = self.layers[0].kv_cache.current_seq_len();
+        let pos = state.kv_caches[0].current_seq_len();
         let scale = (self.head_dim as f64).powf(-0.5);
 
-        for layer in &mut self.layers {
+        for (layer, kv_cache) in self.layers.iter().zip(&mut state.kv_caches) {
             let h = rmsnorm(&x, &layer.norm1_alpha, 1e-8)?;
             let qkv = h.matmul(&layer.in_proj.t()?)?; // [1, 3 * d_model]
 
             let (q, k_active, v_active) = {
                 #[cfg(feature = "cuda")]
                 if self.use_fused_cuda {
-                    let slot = layer.kv_cache.offset();
-                    let (k_buf, v_buf) = layer.kv_cache.buffers();
+                    let slot = kv_cache.offset();
+                    let (k_buf, v_buf) = kv_cache.buffers();
                     let q = crate::stt::cuda::qkv_rope_ring(
                         &qkv,
                         &self.inv_freq_1d,
@@ -208,17 +222,17 @@ impl SttLm {
                         pos as u32,
                         slot,
                         self.num_heads,
-                        layer.kv_cache.context(),
+                        kv_cache.context(),
                         self.head_dim,
                     )?;
-                    let (ka, va) = layer.kv_cache.advance_one()?;
+                    let (ka, va) = kv_cache.advance_one()?;
                     (q, ka, va)
                 } else {
-                    attention_prep_candle(&self.rope, &qkv, layer, pos, self.d_model, self.num_heads, self.head_dim)?
+                    attention_prep_candle(&self.rope, &qkv, kv_cache, pos, self.d_model, self.num_heads, self.head_dim)?
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    attention_prep_candle(&self.rope, &qkv, layer, pos, self.d_model, self.num_heads, self.head_dim)?
+                    attention_prep_candle(&self.rope, &qkv, kv_cache, pos, self.d_model, self.num_heads, self.head_dim)?
                 }
             };
 
@@ -260,9 +274,9 @@ impl SttLm {
         rmsnorm(&x, &self.out_norm_alpha, 1e-8)
     }
 
-    /// Runs 1 LM step and returns `(next_text_token, finished_prob)` via ONE 8-byte D2H readback.
-    pub fn step(&mut self, text_tok: u32, audio_codes: &Tensor) -> Result<(u32, f32)> {
-        let y = self.forward_hidden(text_tok, audio_codes)?;
+    /// Runs 1 LM step for a given user's `state` and returns `(next_text_token, finished_prob)`.
+    pub fn step_with_state(&self, text_tok: u32, audio_codes: &Tensor, state: &mut SttLmState) -> Result<(u32, f32)> {
+        let y = self.forward_hidden(text_tok, audio_codes, state)?;
         let logits = y.matmul(&self.text_linear.t()?)?.squeeze(0)?; // [text_vocab]
         let extra2 = y.matmul(&self.extra_head_2.t()?)?.squeeze(0)?; // [extra_heads_dim]
 
@@ -279,8 +293,8 @@ impl SttLm {
     }
 
     /// Runs 1 LM step and also returns the full F32 text logits vector (for parity verification).
-    pub fn step_with_logits(&mut self, text_tok: u32, audio_codes: &Tensor) -> Result<(u32, Vec<f32>, f32)> {
-        let y = self.forward_hidden(text_tok, audio_codes)?;
+    pub fn step_with_logits(&self, text_tok: u32, audio_codes: &Tensor, state: &mut SttLmState) -> Result<(u32, Vec<f32>, f32)> {
+        let y = self.forward_hidden(text_tok, audio_codes, state)?;
         let logits = y.matmul(&self.text_linear.t()?)?.squeeze(0)?;
         let extra2 = y.matmul(&self.extra_head_2.t()?)?.squeeze(0)?.to_dtype(DType::F32)?;
         let tok = logits.argmax(0)?.to_scalar::<u32>()?;
@@ -290,10 +304,35 @@ impl SttLm {
     }
 }
 
+pub struct SttLm {
+    weights: std::sync::Arc<SttLmWeights>,
+    state: SttLmState,
+}
+
+impl SttLm {
+    pub fn load(model_path: &Path, cfg: &SttConfig, device: &Device) -> Result<Self> {
+        let weights = std::sync::Arc::new(SttLmWeights::load(model_path, cfg, device)?);
+        let state = weights.new_state()?;
+        Ok(Self { weights, state })
+    }
+
+    pub fn reset_state(&mut self) {
+        self.state.reset();
+    }
+
+    pub fn step(&mut self, text_tok: u32, audio_codes: &Tensor) -> Result<(u32, f32)> {
+        self.weights.step_with_state(text_tok, audio_codes, &mut self.state)
+    }
+
+    pub fn step_with_logits(&mut self, text_tok: u32, audio_codes: &Tensor) -> Result<(u32, Vec<f32>, f32)> {
+        self.weights.step_with_logits(text_tok, audio_codes, &mut self.state)
+    }
+}
+
 fn attention_prep_candle(
     rope: &InterleavedRope,
     qkv: &Tensor,
-    layer: &mut LmLayer,
+    kv_cache: &mut RotatingKvCache,
     pos: usize,
     d_model: usize,
     num_heads: usize,
@@ -304,6 +343,6 @@ fn attention_prep_candle(
     let v = qkv.narrow(1, 2 * d_model, d_model)?.reshape((num_heads, 1, head_dim))?;
     let q = rope.apply(&q, pos)?;
     let k = rope.apply(&k, pos)?;
-    let (ka, va) = layer.kv_cache.append(&k, &v)?;
+    let (ka, va) = kv_cache.append(&k, &v)?;
     Ok((q, ka, va))
 }
