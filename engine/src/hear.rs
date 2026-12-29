@@ -1,24 +1,22 @@
 //! Speech, turned into words while it is being spoken.
 //!
 //! Sound comes in as it is captured, 80 ms at a time, and goes through Kyutai's streaming speech-to-text model, which
-//! runs here, next to Qwen. Each word comes out about half a second after it was said, and goes to the scheduler at
-//! once as `Event::Word`: the model reads words as they are spoken, among the squares, in one stream. The same model
-//! says when the speaker has fallen silent, which is `Event::Pause`, and that is when Qwen is asked what it makes of it.
+//! runs natively here on `candle-core 0.11.1` (via [`crate::stt`]), next to Qwen. Each word comes out about half a
+//! second after it was said, and goes to the scheduler at once as `Event::Word`: the model reads words as they are
+//! spoken, among the squares, in one stream. The same model says when the speaker has fallen silent, which is
+//! `Event::Pause`, and that is when Qwen is asked what it makes of it.
 //!
 //! The speech model notices the silence straight away, but its words run half a second behind the sound, so the last
 //! words of a sentence are still on their way when the silence is noticed. Waiting for them would cost that half
 //! second every time. Instead the model is given half a second of silence at once, as fast as it can take it, which
 //! brings the last words out now. This is its makers' own way of ending a turn quickly.
 //!
-//! The model and the code that runs it are Kyutai's (`moshi`, and the weights `kyutai/stt-1b-en_fr-candle`, CC-BY 4.0).
-//! It is built on an older Candle than the rest of the engine, so nothing of Candle crosses this file's edge: plain
-//! numbers go in, and words come out.
+//! The weights are Kyutai's (`kyutai/stt-1b-en_fr-candle`, CC-BY 4.0). Plain numbers go in, and words come out.
 
 use crate::stream::Event;
+use crate::stt::AsrState;
 use anyhow::{Context, Result, bail, ensure};
-use candle_old::{Device, Tensor};
-use moshi::asr::{AsrMsg, State};
-use serde::Deserialize;
+use candle_core::{DType, Device, Tensor};
 use std::path::Path;
 
 /// Samples a second, one channel, as the speech model takes them.
@@ -27,8 +25,6 @@ pub const RATE: usize = 24_000;
 pub const CHUNK: usize = 1920;
 /// Default consecutive 80 ms frames with `talking && finished` before emitting `Event::Pause` (3 frames = 240 ms).
 pub const DEFAULT_PAUSE_FRAMES: usize = 3;
-/// Of the model's guesses that nobody will speak for a while, the one its makers use for "they have finished".
-const FINISHED: usize = 2;
 /// Its memory runs out after about twenty minutes of sound. After ten, it starts afresh at the next pause.
 const FRESH_AFTER: usize = 7500;
 /// Reset after 20 s (250 × 80 ms) of continuous VAD-confirmed silence so the 60 s sliding context (`context = 750`)
@@ -37,31 +33,8 @@ const RESET_AFTER_QUIET: usize = 250;
 /// Hard backstop: reset after 2 minutes of silence even if VAD stayed uncertain.
 const RESET_AFTER_IDLE_STEPS: usize = 1500;
 
-#[derive(Deserialize)]
-struct Config {
-    mimi_name: String,
-    tokenizer_name: String,
-    card: usize,
-    text_card: usize,
-    dim: usize,
-    n_q: usize,
-    context: usize,
-    max_period: f64,
-    num_heads: usize,
-    num_layers: usize,
-    causal: bool,
-    extra_heads_num_heads: usize,
-    extra_heads_dim: usize,
-    stt_config: Delay,
-}
-
-#[derive(Deserialize)]
-struct Delay {
-    audio_delay_seconds: f64,
-}
-
 pub struct Ears {
-    state: State,
+    state: AsrState,
     pieces: Vec<String>,
     device: Device,
     /// Sound that does not fill 80 ms yet.
@@ -77,8 +50,8 @@ pub struct Ears {
     /// Threshold of consecutive `talking && finished` 80 ms frames before emitting `Event::Pause`
     /// (default: [`DEFAULT_PAUSE_FRAMES`] = 3 frames = 240 ms).
     pause_frames: usize,
-    /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`prs[FINISHED] < 0.30`)
-    /// and audible mic energy, used to trigger ~160 ms barge-in ahead of `Event::Word`.
+    /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`finished_prob < 0.15`)
+    /// and audible mic energy, used to trigger ~240 ms barge-in ahead of `Event::Word`.
     speech_onset_steps: usize,
     /// Armed to fire one instant speech-onset barge-in per user utterance; re-arms on pause/silence.
     speech_barge_armed: bool,
@@ -97,53 +70,15 @@ impl Ears {
             "cuda" => Device::new_cuda_with_stream(0)?,
             other => bail!("unknown device {other}"),
         };
-        let file = folder.join("config.json");
-        let c: Config = serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?)?;
-        let transformer = moshi::transformer::Config {
-            d_model: c.dim,
-            num_heads: c.num_heads,
-            num_layers: c.num_layers,
-            dim_feedforward: c.dim * 4,
-            causal: c.causal,
-            norm_first: true,
-            bias_ff: false,
-            bias_attn: false,
-            layer_scale: None,
-            context: c.context,
-            max_period: c.max_period as usize,
-            use_conv_block: false,
-            use_conv_bias: true,
-            cross_attention: None,
-            gating: Some(candle_nn::Activation::Silu),
-            norm: moshi::NormType::RmsNorm,
-            positional_embedding: moshi::transformer::PositionalEmbedding::Rope,
-            conv_layout: false,
-            conv_kernel_size: 3,
-            kv_repeat: 1,
-            max_seq_len: 4096 * 4,
-            shared_cross_attn: false,
-        };
-        let config = moshi::lm::Config {
-            transformer,
-            depformer: None,
-            audio_vocab_size: c.card + 1,
-            text_in_vocab_size: c.text_card + 1,
-            text_out_vocab_size: c.text_card,
-            audio_codebooks: c.n_q,
-            conditioners: Default::default(),
-            extra_heads: Some(moshi::lm::ExtraHeadsConfig { num_heads: c.extra_heads_num_heads, dim: c.extra_heads_dim }),
-        };
-        let weights = folder.join("model.safetensors");
-        ensure!(weights.exists(), "{} is missing", weights.display());
-        // Safe as long as nobody changes the file while it is open.
-        let vb = unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(&[&weights], device.bf16_default_to_f32(), &device)? };
-        let lm = moshi::lm::LmModel::new(&config, moshi::nn::MaybeQuantizedVarBuilder::Real(vb))?;
-        let sound = folder.join(&c.mimi_name);
-        let sound = moshi::mimi::load(sound.to_str().context("a path that is not text")?, Some(c.n_q), &device)?;
-        let delay = c.stt_config.audio_delay_seconds;
-        let state = State::new(1, (delay * 12.5) as usize, 0.0, sound, lm)?;
-        let pieces = pieces(&std::fs::read(folder.join(&c.tokenizer_name))?)?;
-        ensure!(pieces.len() == c.text_card, "{} word pieces, and the model writes {}", pieces.len(), c.text_card);
+        let (state, cfg) = AsrState::load(folder, &device)?;
+        let delay = cfg.stt_config.audio_delay_seconds;
+        let pieces = pieces(&std::fs::read(folder.join(&cfg.tokenizer_name))?)?;
+        ensure!(
+            pieces.len() == cfg.text_card,
+            "{} word pieces, and the model writes {}",
+            pieces.len(),
+            cfg.text_card
+        );
         let mut ears = Self {
             state,
             pieces,
@@ -202,7 +137,7 @@ impl Ears {
             let chunk_rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
             let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
             at += CHUNK;
-            let (words, finished_prob) = self.step_tensor(chunk, 1)?;
+            let (words, finished_prob) = self.step_tensor(&chunk, 1)?;
             let finished = finished_prob > 0.5;
             if finished_prob < 0.15 && chunk_rms > 0.060 {
                 self.speech_onset_steps += 1;
@@ -222,8 +157,8 @@ impl Ears {
                     // `audio_delay_seconds` lookahead; batch the remaining silence flush into a
                     // single `step_pcm` call to avoid `flush_chunks` redundant encoder launches.
                     let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
-                    let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), candle_old::DType::F32, &self.device)?;
-                    out.extend(self.step_tensor(silence, flush_chunks)?.0.into_iter().map(Event::Word));
+                    let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), DType::F32, &self.device)?;
+                    out.extend(self.step_tensor(&silence, flush_chunks)?.0.into_iter().map(Event::Word));
                     self.talking = false;
                     self.quiet_steps = 0;
                     self.pause_steps = 0;
@@ -269,32 +204,28 @@ impl Ears {
 
     /// One piece of sound through the model: the words that came out, and the VAD "speaker finished" probability.
     fn step(&mut self, chunk: &[f32]) -> Result<(Vec<String>, f32)> {
-        self.step_tensor(Tensor::from_slice(chunk, (1, 1, CHUNK), &self.device)?, 1)
+        let tensor = Tensor::from_slice(chunk, (1, 1, CHUNK), &self.device)?;
+        self.step_tensor(&tensor, 1)
     }
 
-    fn step_tensor(&mut self, chunk: Tensor, n_chunks: usize) -> Result<(Vec<String>, f32)> {
+    fn step_tensor(&mut self, chunk: &Tensor, n_chunks: usize) -> Result<(Vec<String>, f32)> {
         self.steps += n_chunks;
-        let (mut words, mut finished_prob) = (vec![], 1.0f32);
-        for message in self.state.step_pcm(chunk, None, &().into(), |_, _, _| ())? {
-            match message {
-                AsrMsg::Word { tokens, .. } => {
-                    let word: String = tokens.iter().map(|&t| self.pieces[t as usize].as_str()).collect();
-                    let word = word.replace('\u{2581}', " ");
-                    if !word.trim().is_empty() {
-                        words.push(word.trim().to_string());
-                    }
-                }
-                AsrMsg::Step { prs, .. } => finished_prob = prs[FINISHED][0],
-                AsrMsg::EndWord { .. } => {}
+        let out = self.state.step_pcm(chunk)?;
+        let mut words = Vec::with_capacity(out.words.len());
+        for tokens in out.words {
+            let word: String = tokens.iter().map(|&t| self.pieces[t as usize].as_str()).collect();
+            let word = word.replace('\u{2581}', " ");
+            if !word.trim().is_empty() {
+                words.push(word.trim().to_string());
             }
         }
-        Ok((words, finished_prob))
+        Ok((words, out.finished_prob))
     }
 }
 
 /// The word pieces of a SentencePiece model, in order. The file is a list of entries, each a piece of text with a score
 /// and a kind. Only the text is needed to turn the model's numbers back into words.
-fn pieces(file: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn pieces(file: &[u8]) -> Result<Vec<String>> {
     fn number(b: &[u8], at: &mut usize) -> Result<u64> {
         let mut n = 0u64;
         for shift in (0..64).step_by(7) {
@@ -369,11 +300,17 @@ pub fn wav(file: &[u8]) -> Result<Vec<f32>> {
         }
         at += 8 + len + len % 2;
     }
-    let (format, sound) = (format.context("the WAV file does not say what is in it")?, sound.context("the WAV file has no sound")?);
+    let (format, sound) = (
+        format.context("the WAV file does not say what is in it")?,
+        sound.context("the WAV file has no sound")?,
+    );
     ensure!(format.len() >= 16, "the WAV file's description is cut short");
     let two = |at: usize| u16::from_le_bytes([format[at], format[at + 1]]);
     let rate = u32::from_le_bytes(format[4..8].try_into()?) as usize;
-    ensure!((two(0), two(2), rate, two(14)) == (1, 1, RATE, 16), "the sound has to be one channel of 16-bit samples at {RATE} a second");
+    ensure!(
+        (two(0), two(2), rate, two(14)) == (1, 1, RATE, 16),
+        "the sound has to be one channel of 16-bit samples at {RATE} a second"
+    );
     Ok(from_bytes(sound))
 }
 
@@ -396,6 +333,15 @@ mod tests {
         file.extend([0x12, 3, 1, 2, 3]);
         assert_eq!(pieces(&file).unwrap(), ["<unk>", "\u{2581}hi"]);
         assert!(pieces(&file[..file.len() - 2]).is_err());
+
+        // If local STT checkpoint is present, also verify the real 8000-piece SentencePiece model.
+        let real_spm = Path::new("assets/stt/tokenizer_en_fr_audio_8000.model");
+        if real_spm.exists() {
+            let vocab = pieces(&std::fs::read(real_spm).unwrap()).unwrap();
+            assert_eq!(vocab.len(), 8000);
+            assert_eq!(vocab[0], "<unk>");
+            assert_eq!(vocab[3], "<pad>");
+        }
     }
 
     #[test]
@@ -414,5 +360,41 @@ mod tests {
         assert_eq!(wav(&file).unwrap(), back);
         file[22] = 2;
         assert!(wav(&file).is_err(), "two channels are not taken");
+    }
+
+    #[test]
+    fn fresh_reset_is_deterministic() -> Result<()> {
+        let folder = Path::new("assets/stt");
+        let wav_path = folder.join("try.wav");
+        if !folder.join("model.safetensors").exists() || !wav_path.exists() {
+            return Ok(());
+        }
+        let device = if cfg!(feature = "metal") { "metal" } else { "cpu" };
+        let mut ears = Ears::load(folder, device)?;
+        let mut sound = wav(&std::fs::read(&wav_path)?)?;
+        // Use first ~2.2 s + 1 s silence so CPU test stays fast while exercising words + pause.
+        sound.truncate(RATE * 2 + CHUNK * 3);
+        sound.resize(sound.len() + RATE, 0.0);
+
+        let run = |ears: &mut Ears| -> Result<Vec<(usize, String)>> {
+            let mut log = Vec::new();
+            for (idx, chunk) in sound.chunks(CHUNK).enumerate() {
+                for ev in ears.hear(chunk)? {
+                    match ev {
+                        Event::Word(w) => log.push((idx, format!("W:{w}"))),
+                        Event::Pause => log.push((idx, "PAUSE".to_string())),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(log)
+        };
+
+        let first = run(&mut ears)?;
+        assert!(!first.is_empty(), "expected words/pause on try.wav");
+        ears.fresh()?;
+        let second = run(&mut ears)?;
+        assert_eq!(first, second, "Ears::fresh() must produce identical deterministic output");
+        Ok(())
     }
 }

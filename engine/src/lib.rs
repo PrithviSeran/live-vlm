@@ -19,6 +19,7 @@ pub mod recorder;
 pub mod session;
 pub mod standin;
 pub mod stream;
+pub mod stt;
 pub mod tokenizer;
 pub mod vision;
 pub mod weights;

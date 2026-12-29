@@ -16,7 +16,7 @@ A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend
 | `src/session.rs` | Open incremental session: append text/images, sample, 8+1 rollback snapshot ring, and base/episode checkpoints |
 | `src/stream.rs` | Real-time loop: unified input stream, openings, barge-in interruption, `[silent]` sentinel, Advancing Sawtooth compaction, repeat guard, and foveated zoom |
 | `src/action.rs` | Qwen4 tool schemas and parser (`click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `set_keys`, `wait`, `zoom`, `canvas_draw`, `canvas`) |
-| `src/hear.rs` | Streaming speech-to-text via Kyutai `moshi` (`kyutai/stt-1b-en_fr-candle`) with VAD speech-onset barge-in |
+| `src/hear.rs`, `src/stt/` | Native `candle-core 0.11.1` Kyutai Streaming STT (`kyutai/stt-1b-en_fr-candle`): encoder-only Mimi, 16-layer LM, fused CUDA kernels (`cuda/stt.cu`), and VAD speech-onset barge-in |
 | `src/wire.rs` | Length-prefixed JSON + PNG binary protocol (lossless screen diffing, Native Retina zoom, voice/canvas negotiation) |
 | `src/meter.rs`, `src/recorder.rs` | Real-time latency telemetry and deterministic session recording/replay |
 | `src/standin.rs` | Scripted timing stand-in (`Scripted`) and real-model adapter (`Real`) |
@@ -29,7 +29,7 @@ A streaming inference engine for Qwen4-35B-A3B in Rust (Candle reference backend
 
 ## Audio Architecture
 
-- **STT (Engine):** `src/hear.rs` runs Kyutai Streaming STT (`kyutai/stt-1b-en_fr-candle`) alongside Qwen4, streaming `Out::Word` / `Out::Pause` and firing instant VAD barge-in `Out::StopSound` signals to the client.
+- **STT (Engine):** `src/hear.rs` + `src/stt/` run Kyutai Streaming STT (`kyutai/stt-1b-en_fr-candle`) natively on `candle-core 0.11.1` (encoder-only Mimi, stacked audio embeddings, static rotating KV cache, single `extra_heads[2]` D2H readback, and fused CUDA helpers in `cuda/stt.cu`) alongside Qwen4, streaming `Out::Word` / `Out::Pause` and firing instant VAD barge-in `Out::StopSound` signals to the client.
 - **TTS (Local Mac Client):** All speech synthesis runs locally on the Mac in `../mac-client` via **Kyutai Pocket TTS MLX** (`pocket_mlx.py`) → CoreAudio `VoiceProcessingIO` hardware AEC. The engine only negotiates `--voice-mode` / `ToEngine::VoiceMode` for conversational prompt formatting and barge-in signaling.
 
 ## Tests
