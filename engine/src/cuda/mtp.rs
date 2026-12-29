@@ -75,6 +75,11 @@ pub struct SpecBatchResult {
     pub base_pos: u32,
 }
 
+enum MtpExecGraph {
+    Separate { draft: CudaGraphExec, verify: CudaGraphExec },
+    Fused(CudaGraphExec),
+}
+
 pub struct CudaMtpPlan {
     dev: CudaDevice,
     dtype: DType,
@@ -114,11 +119,8 @@ pub struct CudaMtpPlan {
     d_attn_tail_offsets: CudaSlice<u64>,
 
     // Handles dropped before GPU scratch/weights (after Drop::drop syncs the stream).
-    draft_exec: CudaGraphExec,
+    exec: MtpExecGraph,
     catchup_exec: CudaGraphExec,
-    verify_exec: CudaGraphExec,
-    /// Optional single-graph fused `draft + ngram_gather_gpu + verify` (Stage P2.7F, built when `--ngram-gpu` or no Ngram).
-    draft_and_verify_exec: Option<CudaGraphExec>,
     _cublas: CublasHandle,
     host_draft: PinnedHostBuf,
     host_verify: PinnedHostBuf,
@@ -561,10 +563,7 @@ impl CudaMtpPlan {
             Ok(())
         };
 
-        // 2. Capture `draft_exec` (all K sequential draft steps in ONE graph).
-        let draft_exec = CudaGraphExec::capture(raw_stream, "draft", emit_draft_body)?;
-
-        // 3. Capture `catchup_exec` (KV/index/tail-only 1-token MTP catch-up: skips Q/SQ/Attention/MoE/LM head).
+        // 2. Capture `catchup_exec` (KV/index/tail-only 1-token MTP catch-up: skips Q/SQ/Attention/MoE/LM head).
         let catchup_exec = CudaGraphExec::capture(raw_stream, "catchup", || {
             let step_p_addr = p_step_params + (k_draft * std::mem::size_of::<DecodeStepParams>()) as u64;
             let rc_prep = unsafe {
@@ -762,13 +761,12 @@ impl CudaMtpPlan {
             check_cuda(rc_am, "verify_argmax_v")
         };
 
-        let verify_exec = CudaGraphExec::capture(raw_stream, "verify", emit_verify_body)?;
-
-        // 5. Stage P2.7F: When Ngram is GPU-resident (or absent), fuse draft + ngram_gather_gpu + verify into ONE graph!
+        // 3. Stage P2.7F: When Ngram is GPU-resident (or absent), capture ONE single fused `draft_and_verify` graph;
+        //    otherwise capture separate `draft` and `verify` graphs (never capturing unused graphs).
         let ngram_gpu_opt = pinned.layers.iter().find_map(|l| l.ngram.as_ref().and_then(|n| n.gpu.as_ref()));
         let can_fuse_dv = !has_ngram || ngram_gpu_opt.is_some();
-        let draft_and_verify_exec = if can_fuse_dv {
-            Some(CudaGraphExec::capture(raw_stream, "draft_and_verify", || {
+        let exec = if can_fuse_dv {
+            MtpExecGraph::Fused(CudaGraphExec::capture(raw_stream, "draft_and_verify", || {
                 emit_draft_body()?;
                 let rc_p = unsafe {
                     super::qwen4_mtp_draft_to_verify_params(
@@ -793,7 +791,9 @@ impl CudaMtpPlan {
                 emit_verify_body()
             })?)
         } else {
-            None
+            let draft = CudaGraphExec::capture(raw_stream, "draft", emit_draft_body)?;
+            let verify = CudaGraphExec::capture(raw_stream, "verify", emit_verify_body)?;
+            MtpExecGraph::Separate { draft, verify }
         };
 
         cublas.set_stream(main_raw_stream)?;
@@ -835,10 +835,8 @@ impl CudaMtpPlan {
             d_rec_mem_offsets,
             d_rec_conv_offsets,
             d_attn_tail_offsets,
-            draft_exec,
+            exec,
             catchup_exec,
-            verify_exec,
-            draft_and_verify_exec,
             _cublas: cublas,
             host_draft,
             host_verify,
@@ -950,89 +948,91 @@ impl CudaMtpPlan {
 
         let mut draft_arr = [0u32; MTP_MAX_V];
         let mut target_arr = [0u32; MTP_MAX_V];
-        let (t_draft, t_verify) = if let Some(fused_exec) = &self.draft_and_verify_exec {
-            // Stage P2.7F: Single fused graph `draft + ngram_gather_gpu + verify` (1 H2D + 1 launch + 1 D2H sync)!
-            fused_exec.launch(raw_stream, "launch(draft_and_verify_exec)")?;
-            {
-                let (dt_dev, _g0) = self.d_draft_toks.device_ptr(&stream);
-                let (tt_dev, _g1) = self.d_target_toks.device_ptr(&stream);
-                memcpy_d2h_sync(
-                    draft_arr.as_mut_ptr() as *mut c_void,
-                    (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
-                    self.k_draft * std::mem::size_of::<u32>(),
-                    raw_stream,
-                    "d2h(draft_tokens)",
-                )?;
-                memcpy_d2h_sync(
-                    target_arr.as_mut_ptr() as *mut c_void,
-                    tt_dev as *const c_void,
-                    self.v_tokens * std::mem::size_of::<u32>(),
-                    raw_stream,
-                    "d2h(target_tokens)",
-                )?;
-            }
-            let tv = profile.then(std::time::Instant::now);
-            (t0, tv)
-        } else {
-            self.draft_exec.launch(raw_stream, "launch(draft_exec)")?;
-
-            // 3. Read back K drafted tokens [d_1..d_K] into stack buffer.
-            {
-                let (dt_dev, _g) = self.d_draft_toks.device_ptr(&stream);
-                memcpy_d2h_sync(
-                    draft_arr.as_mut_ptr() as *mut c_void,
-                    (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
-                    self.k_draft * std::mem::size_of::<u32>(),
-                    raw_stream,
-                    "d2h(draft_tokens)",
-                )?;
-            }
-            let t_draft = profile.then(std::time::Instant::now);
-
-            // 4. Prepare V = K + 1 verify tokens [cur_tok, d_1, ..., d_K] + gather Ngram rows on CPU (reusing `self.ngram_buf`).
-            let mut vp = MtpVerifyParams { tokens: [0u32; MTP_MAX_V], base_pos: [pos0, pos0, pos0], past_len: base_kv_len as i32 };
-            vp.tokens[0] = cur_tok;
-            vp.tokens[1..=self.k_draft].copy_from_slice(&draft_arr[..self.k_draft]);
-            self.ngram_buf.clear();
-            if self.has_ngram {
-                ngram_gather(&vp.tokens[..self.v_tokens], last2, &mut self.ngram_buf)?;
-                let expected = self.v_tokens * self.ngram_in * self.dtype.size_in_bytes();
-                ensure!(
-                    self.ngram_buf.len() == expected && HOST_NGRAM_OFFSET + self.ngram_buf.len() <= self.host_verify_bytes,
-                    "verify ngram buffer mismatch: got {} expected {expected}", self.ngram_buf.len()
-                );
-            }
-            let verify_ptr = self.host_verify.as_ptr();
-            unsafe {
-                std::ptr::write(verify_ptr as *mut MtpVerifyParams, vp);
-                if !self.ngram_buf.is_empty() {
-                    std::ptr::copy_nonoverlapping(self.ngram_buf.as_ptr(), verify_ptr.add(HOST_NGRAM_OFFSET), self.ngram_buf.len());
+        let (t_draft, t_verify) = match &self.exec {
+            MtpExecGraph::Fused(fused_exec) => {
+                // Stage P2.7F: Single fused graph `draft + ngram_gather_gpu + verify` (1 H2D + 1 launch + 1 D2H sync)!
+                fused_exec.launch(raw_stream, "launch(draft_and_verify_exec)")?;
+                {
+                    let (dt_dev, _g0) = self.d_draft_toks.device_ptr(&stream);
+                    let (tt_dev, _g1) = self.d_target_toks.device_ptr(&stream);
+                    memcpy_d2h_sync(
+                        draft_arr.as_mut_ptr() as *mut c_void,
+                        (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
+                        self.k_draft * std::mem::size_of::<u32>(),
+                        raw_stream,
+                        "d2h(draft_tokens)",
+                    )?;
+                    memcpy_d2h_sync(
+                        target_arr.as_mut_ptr() as *mut c_void,
+                        tt_dev as *const c_void,
+                        self.v_tokens * std::mem::size_of::<u32>(),
+                        raw_stream,
+                        "d2h(target_tokens)",
+                    )?;
                 }
+                (None, profile.then(std::time::Instant::now))
             }
-            {
-                let (vp_dev, _g0) = self.d_verify_params.device_ptr_mut(&stream);
-                let (ng_dev, _g1) = self.d_verify_ngram_rows.device_ptr_mut(&stream);
-                memcpy_h2d_async(vp_dev as *mut c_void, verify_ptr as *const c_void, std::mem::size_of::<MtpVerifyParams>(), raw_stream, "h2d(verify_params)")?;
-                if !self.ngram_buf.is_empty() {
-                    let ng_src = unsafe { verify_ptr.add(HOST_NGRAM_OFFSET) };
-                    memcpy_h2d_async(ng_dev as *mut c_void, ng_src as *const c_void, self.ngram_buf.len(), raw_stream, "h2d(verify_ngram)")?;
-                }
-            }
+            MtpExecGraph::Separate { draft, verify } => {
+                draft.launch(raw_stream, "launch(draft_exec)")?;
 
-            // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens into stack buffer.
-            self.verify_exec.launch(raw_stream, "launch(verify_exec)")?;
-            {
-                let (tt_dev, _g) = self.d_target_toks.device_ptr(&stream);
-                memcpy_d2h_sync(
-                    target_arr.as_mut_ptr() as *mut c_void,
-                    tt_dev as *const c_void,
-                    self.v_tokens * std::mem::size_of::<u32>(),
-                    raw_stream,
-                    "d2h(target_tokens)",
-                )?;
+                // 3. Read back K drafted tokens [d_1..d_K] into stack buffer.
+                {
+                    let (dt_dev, _g) = self.d_draft_toks.device_ptr(&stream);
+                    memcpy_d2h_sync(
+                        draft_arr.as_mut_ptr() as *mut c_void,
+                        (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
+                        self.k_draft * std::mem::size_of::<u32>(),
+                        raw_stream,
+                        "d2h(draft_tokens)",
+                    )?;
+                }
+                let t_draft = profile.then(std::time::Instant::now);
+
+                // 4. Prepare V = K + 1 verify tokens [cur_tok, d_1, ..., d_K] + gather Ngram rows on CPU (reusing `self.ngram_buf`).
+                let mut vp = MtpVerifyParams { tokens: [0u32; MTP_MAX_V], base_pos: [pos0, pos0, pos0], past_len: base_kv_len as i32 };
+                vp.tokens[0] = cur_tok;
+                vp.tokens[1..=self.k_draft].copy_from_slice(&draft_arr[..self.k_draft]);
+                self.ngram_buf.clear();
+                if self.has_ngram {
+                    ngram_gather(&vp.tokens[..self.v_tokens], last2, &mut self.ngram_buf)?;
+                    let expected = self.v_tokens * self.ngram_in * self.dtype.size_in_bytes();
+                    ensure!(
+                        self.ngram_buf.len() == expected && HOST_NGRAM_OFFSET + self.ngram_buf.len() <= self.host_verify_bytes,
+                        "verify ngram buffer mismatch: got {} expected {expected}", self.ngram_buf.len()
+                    );
+                }
+                let verify_ptr = self.host_verify.as_ptr();
+                unsafe {
+                    std::ptr::write(verify_ptr as *mut MtpVerifyParams, vp);
+                    if !self.ngram_buf.is_empty() {
+                        std::ptr::copy_nonoverlapping(self.ngram_buf.as_ptr(), verify_ptr.add(HOST_NGRAM_OFFSET), self.ngram_buf.len());
+                    }
+                }
+                {
+                    let (vp_dev, _g0) = self.d_verify_params.device_ptr_mut(&stream);
+                    let (ng_dev, _g1) = self.d_verify_ngram_rows.device_ptr_mut(&stream);
+                    memcpy_h2d_async(vp_dev as *mut c_void, verify_ptr as *const c_void, std::mem::size_of::<MtpVerifyParams>(), raw_stream, "h2d(verify_params)")?;
+                    if !self.ngram_buf.is_empty() {
+                        let ng_src = unsafe { verify_ptr.add(HOST_NGRAM_OFFSET) };
+                        memcpy_h2d_async(ng_dev as *mut c_void, ng_src as *const c_void, self.ngram_buf.len(), raw_stream, "h2d(verify_ngram)")?;
+                    }
+                }
+
+                // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens into stack buffer.
+                verify.launch(raw_stream, "launch(verify_exec)")?;
+                {
+                    let (tt_dev, _g) = self.d_target_toks.device_ptr(&stream);
+                    memcpy_d2h_sync(
+                        target_arr.as_mut_ptr() as *mut c_void,
+                        tt_dev as *const c_void,
+                        self.v_tokens * std::mem::size_of::<u32>(),
+                        raw_stream,
+                        "d2h(target_tokens)",
+                    )?;
+                }
+                let t_verify = profile.then(std::time::Instant::now);
+                (t_draft, t_verify)
             }
-            let t_verify = profile.then(std::time::Instant::now);
-            (t_draft, t_verify)
         };
 
         // 6. Compute exact greedy acceptance count (optionally clamped by `force_accept` in tests).
@@ -1080,17 +1080,27 @@ impl CudaMtpPlan {
         }
         cs.mtp_kv_len = base_kv_len + accepted + 1;
 
-        if let (Some(t0), Some(td), Some(tv)) = (t0, t_draft, t_verify) {
+        if let (Some(t0), Some(tv)) = (t0, t_verify) {
             let _ = stream.synchronize();
             let t_end = std::time::Instant::now();
-            eprintln!(
-                "[mtp-prof K={}] acc={}/{} draft={:.2}ms verify={:.2}ms commit+catchup={:.2}ms total={:.2}ms",
-                self.k_draft, accepted, self.k_draft,
-                (td - t0).as_secs_f64() * 1000.0,
-                (tv - td).as_secs_f64() * 1000.0,
-                (t_end - tv).as_secs_f64() * 1000.0,
-                (t_end - t0).as_secs_f64() * 1000.0,
-            );
+            if let Some(td) = t_draft {
+                eprintln!(
+                    "[mtp-prof K={}] acc={}/{} draft={:.2}ms verify={:.2}ms commit+catchup={:.2}ms total={:.2}ms",
+                    self.k_draft, accepted, self.k_draft,
+                    (td - t0).as_secs_f64() * 1000.0,
+                    (tv - td).as_secs_f64() * 1000.0,
+                    (t_end - tv).as_secs_f64() * 1000.0,
+                    (t_end - t0).as_secs_f64() * 1000.0,
+                );
+            } else {
+                eprintln!(
+                    "[mtp-prof K={}] acc={}/{} fused={:.2}ms commit+catchup={:.2}ms total={:.2}ms",
+                    self.k_draft, accepted, self.k_draft,
+                    (tv - t0).as_secs_f64() * 1000.0,
+                    (t_end - tv).as_secs_f64() * 1000.0,
+                    (t_end - t0).as_secs_f64() * 1000.0,
+                );
+            }
         }
 
         Ok(SpecBatchResult {

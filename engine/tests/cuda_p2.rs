@@ -1676,7 +1676,7 @@ mod gpu {
 
     #[test]
     fn p27g_moe_prefill_wmma_bf16_parity() {
-        use engine::ops::{CandleOps, CudaOps, Ops};
+        use engine::ops::{CandleOps, CudaOps, Experts, Ops};
         let dev = Device::new_cuda(0).expect("CUDA device 0 required");
         for (hidden, inner, num_experts, top_k) in [(64usize, 32usize, 8usize, 3usize), (256, 128, 16, 4)] {
             let gate_up = Tensor::randn(0f32, 0.1f32, (num_experts, 2 * inner, hidden), &dev)
@@ -1687,12 +1687,13 @@ mod gpu {
                 .unwrap()
                 .to_dtype(DType::BF16)
                 .unwrap();
+            let experts = Experts { gate_up, down };
             for tokens in [17usize, 64, 128] {
                 let x = Tensor::randn(0f32, 0.5f32, (tokens, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
                 let logits = Tensor::randn(0f32, 1.0f32, (tokens, num_experts), &dev).unwrap();
-                let probs = candle_nn::ops::softmax_last_dim(&logits).unwrap();
-                let got = CudaOps.experts(&x, &probs, &gate_up, &down, top_k).unwrap();
-                let want = CandleOps.experts(&x, &probs, &gate_up, &down, top_k).unwrap();
+                let probs = engine::nn::softmax_last(&logits).unwrap();
+                let got = CudaOps.experts(&x, &probs, &experts, top_k).unwrap();
+                let want = CandleOps.experts(&x, &probs, &experts, top_k).unwrap();
                 let (w, rel) = super::common::gap(&got, &want);
                 assert!(
                     rel < 2e-2,
@@ -1737,7 +1738,7 @@ mod gpu {
         }
 
         // Also exercise the `q_is_htd=false, proj!=nullptr` fused-gate path via full tiny BF16 prefill (`T >= 16`).
-        let tiny_dir = super::common::tiny_dir();
+        let tiny_dir = super::common::assets("tiny");
         let cfg = engine::config::Config::load(&tiny_dir).unwrap();
         let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
         let mut ids = super::common::ids(&gold["text.ids"]);
@@ -1762,7 +1763,7 @@ mod gpu {
         let dev = Device::new_cuda(0).expect("CUDA device 0 required");
 
         // 1. Direct GPU u8 RGB patchify vs CPU Vision::prepare / prepare_only on tiny Vision config.
-        let tiny_dir = super::common::tiny_dir();
+        let tiny_dir = super::common::assets("tiny");
         let cfg = engine::config::Config::load(&tiny_dir).unwrap();
         let (p, frames, m) = (
             cfg.vision_config.patch_size,

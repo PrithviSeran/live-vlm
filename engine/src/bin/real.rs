@@ -151,6 +151,7 @@ fn main() -> Result<()> {
             or("values", "0").parse()?,
             &or("device", "cpu"),
             &or("dtype", "f32"),
+            load_opts,
             &or("mode", "squares"),
             or("max-width", "0").parse()?,
             &or("think", "auto"),
@@ -1367,6 +1368,7 @@ fn export(
     values: usize,
     device: &str,
     dtype: &str,
+    load_opts: LoadOptions,
     mode: &str,
     max_width: usize,
     think_str: &str,
@@ -1375,7 +1377,7 @@ fn export(
     use serde_json::json;
     let config = Config::load(model)?;
     let tok = Arc::new(load_tokenizer(model)?);
-    let loaded = if values > 0 { Some(load(model, adapter, device, dtype, LoadOptions::from_env())?) } else { None };
+    let loaded = if values > 0 { Some(load(model, adapter, device, dtype, load_opts)?) } else { None };
     let image_token = config.image_token_id;
     let close_id = tok.control("</think>")?;
     let end_id = tok.control("<|im_end|>")?;

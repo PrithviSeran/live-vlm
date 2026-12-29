@@ -617,7 +617,7 @@ struct Ngram {
 }
 
 impl Ngram {
-    fn load(w: &Weights, name: &str, c: &TextConfig, ngram_gpu: bool) -> Result<Self> {
+    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
         let cpu = Device::Cpu;
         let table = format!("{name}.ple_embedding");
         let ints = |n: &str| -> Result<Vec<i64>> { Ok(w.raw(&format!("{table}.{n}"), &cpu)?.to_vec1()?) };
@@ -625,34 +625,11 @@ impl Ngram {
             (0..c.split_ngram_parts).map(|i| w.raw(&format!("{table}.ngram_embedding.shard_{i}.weight"), &cpu)).collect::<Result<_>>()?;
         let (part_rows, width) = parts[0].dims2()?;
         ensure!(parts.iter().all(|p| p.dims() == [part_rows, width]), "n-gram table parts differ in size");
-        #[cfg(not(feature = "cuda"))]
-        let _ = ngram_gpu;
-        #[cfg(feature = "cuda")]
-        let gpu_parts = if ngram_gpu && w.device.is_cuda() {
-            let cuda_dev = w.device.as_cuda_device()?;
-            let table_bytes = parts.len() * part_rows * width * w.dtype.size_in_bytes();
-            let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
-            const MIN_FREE_LARGE: usize = 46 * 1024 * 1024 * 1024;
-            if table_bytes > 1024 * 1024 * 1024 && free_bytes < MIN_FREE_LARGE {
-                anyhow::bail!(
-                    "--ngram-gpu requires at least 46 GiB free VRAM for the {:.1} GiB Ngram table (only {:.1} GiB free); omit --ngram-gpu on 80 GB GPUs",
-                    table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                );
-            }
-            let mut uploaded = Vec::with_capacity(parts.len());
-            for p in &parts {
-                uploaded.push(p.to_device(&w.device)?.to_dtype(w.dtype)?.contiguous()?);
-            }
-            Some(uploaded)
-        } else {
-            None
-        };
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), c.hc_count, c.rms_norm_eps);
         Ok(Self {
             parts,
             #[cfg(feature = "cuda")]
-            gpu_parts,
+            gpu_parts: None,
             part_rows,
             width,
             multipliers: ints("layer_multipliers")?,
@@ -669,6 +646,30 @@ impl Ngram {
             streams: c.hc_count,
             dilation: c.ngram_size,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload_gpu(&mut self, device: &Device, dtype: DType) -> Result<()> {
+        let cuda_dev = device.as_cuda_device()?;
+        let table_bytes = self.parts.len() * self.part_rows * self.width * dtype.size_in_bytes();
+        let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
+        const HEADROOM_BYTES: usize = 5 * 1024 * 1024 * 1024;
+        if table_bytes > 1024 * 1024 * 1024 && free_bytes < table_bytes.saturating_add(HEADROOM_BYTES) {
+            eprintln!(
+                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + 5.0 GiB headroom); falling back to CPU Ngram gather",
+                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_bytes.saturating_add(HEADROOM_BYTES) as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            self.gpu_parts = None;
+            return Ok(());
+        }
+        let mut uploaded = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            uploaded.push(p.to_device(device)?.to_dtype(dtype)?.contiguous()?);
+        }
+        self.gpu_parts = Some(uploaded);
+        Ok(())
     }
 
     /// Table rows for each token. N-grams do not reach back past an end-of-turn token.
@@ -1024,7 +1025,7 @@ impl Model {
             let name = format!("{root}.layers.{i}");
             layers.push(Layer {
                 ngram: if c.ple_layer_ids.contains(&(i + 1)) {
-                    Some(Ngram::load(w, &format!("{name}.ple"), c, opts.ngram_gpu)?)
+                    Some(Ngram::load(w, &format!("{name}.ple"), c)?)
                 } else {
                     None
                 },
@@ -1080,10 +1081,22 @@ impl Model {
             }
             None => (false, 0),
         };
+        let embed = w.get(&format!("{root}.embed_tokens.weight"))?;
+        let last_mix = StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?;
+        #[cfg(not(feature = "cuda"))]
+        let _ = opts;
+        #[cfg(feature = "cuda")]
+        if opts.ngram_gpu && w.device.is_cuda() {
+            for layer in &mut layers {
+                if let Some(ngram) = layer.ngram.as_mut() {
+                    ngram.upload_gpu(&w.device, w.dtype)?;
+                }
+            }
+        }
         Ok(Self {
-            embed: w.get(&format!("{root}.embed_tokens.weight"))?,
+            embed,
             layers,
-            last_mix: StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?,
+            last_mix,
             head,
             mtp,
             ops,

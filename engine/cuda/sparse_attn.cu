@@ -692,7 +692,8 @@ int launch_attn_sparse_forward(
     }
 
     if constexpr (sizeof(T) == 2) {
-        const bool can_wmma_dense = (complete_total <= max_groups) && (tokens >= 16)
+        const bool can_wmma_dense = qwen4::device_supports_bf16_wmma()
+            && (complete_total <= max_groups) && (tokens >= 16)
             && ((dim & 15) == 0) && (dim > 0) && (dim <= 256)
             && ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)
             && ((reinterpret_cast<uintptr_t>(k_slab) & 15u) == 0u)

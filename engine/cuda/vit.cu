@@ -542,6 +542,7 @@ int qwen4_vit_flash_attn_bf16(
 ) {
     if (heads <= 0 || n_tokens <= 0) return static_cast<int>(cudaSuccess);
     if (dim <= 0 || dim > 128) return static_cast<int>(cudaErrorInvalidValue);
+    if (!qwen4::device_supports_bf16_wmma()) return static_cast<int>(cudaErrorNotSupported);
     const int dim_pad = (dim + 15) & ~15;
     const size_t smem = static_cast<size_t>(256) * static_cast<size_t>(dim_pad) + 6528u;
     const dim3 grid((n_tokens + 31) / 32, heads);

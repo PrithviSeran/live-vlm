@@ -1039,7 +1039,8 @@ int launch_moe_prefill(
 
     bool ran_wmma = false;
     if constexpr (sizeof(T) == 2) {
-        const bool aligned_wmma = ((hidden & 15) == 0) && ((inner & 15) == 0)
+        const bool aligned_wmma = qwen4::device_supports_bf16_wmma()
+            && ((hidden & 15) == 0) && ((inner & 15) == 0)
             && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)
             && ((reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0u)
             && ((reinterpret_cast<uintptr_t>(down) & 15u) == 0u)
