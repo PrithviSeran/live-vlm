@@ -1759,6 +1759,9 @@ impl<M: Mind> Stream<M> {
                     // A turn that ends in the middle of a thought is over. The thought is closed first, so that the
                     // conversation keeps the form the model knows.
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                     return self.finish(turn, CUT, now, out);
                 } else {
                     self.mind.unmark(mark);
@@ -1844,6 +1847,9 @@ impl<M: Mind> Stream<M> {
                     // A stray marker would garble the conversation. It is taken back, and the turn ends there.
                     if let Some(m) = mark {
                         let _ = self.back(m);
+                        if m != turn.opened {
+                            self.mind.unmark(m);
+                        }
                     }
                     return self.finish(turn, END, now, out);
                 } else if !turn.silent_resolved {
@@ -1901,6 +1907,9 @@ impl<M: Mind> Stream<M> {
                         Ok(action) if self.stuck_handoff.is_some() => {
                             // Tool calls are disallowed on the final spoken stuck-handoff turn (checked before target_moved).
                             self.back(mark)?;
+                            if mark != turn.opened {
+                                self.mind.unmark(mark);
+                            }
                             out.push(Out::Cancelled(format!("blocked tool during stuck handoff: {}", action.short())));
                             turn.repeat_stopped = true;
                             self.finish(turn, END, now, out)?;
@@ -1911,6 +1920,9 @@ impl<M: Mind> Stream<M> {
                             // another opening once it has seen the change.
                             self.cancels += 1;
                             self.back(mark)?;
+                            if mark != turn.opened {
+                                self.mind.unmark(mark);
+                            }
                             out.push(Out::Cancelled(action.short()));
                             turn.cancelled = true;
                             self.finish(turn, END, now, out)?;
@@ -1920,6 +1932,9 @@ impl<M: Mind> Stream<M> {
                         Ok(action) => {
                             if self.set.max_repeats > 0 && self.repeat_cycle.iter().any(|c| same_action_for_repeat(c, &action)) {
                                 self.back(mark)?;
+                                if mark != turn.opened {
+                                    self.mind.unmark(mark);
+                                }
                                 out.push(Out::Cancelled(format!("stopped repeat loop: {}", action.short())));
                                 turn.repeat_stopped = true;
                                 self.stuck_handoff = Some(action.short());
@@ -2117,6 +2132,9 @@ impl<M: Mind> Stream<M> {
                     // It never finished the call: the turn ended inside it, or it ran on and on. An unfinished call
                     // never fires, and is taken back.
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                     return self.finish(turn, END, now, out);
                 } else {
                     self.call.extend(self.tok.token_bytes(t));
@@ -2159,6 +2177,7 @@ impl<M: Mind> Stream<M> {
             self.turn_said.clear();
             let rewound = self.back(turn.opened).is_ok();
             if rewound {
+                self.mind.unmark(turn.opened);
                 self.stood = turn.before;
                 self.passive_dup_streak = 0;
             } else {
@@ -2223,6 +2242,9 @@ impl<M: Mind> Stream<M> {
             Writing::Call { mark, .. } => {
                 if turn.note.kept {
                     self.back(mark)?;
+                    if mark != turn.opened {
+                        self.mind.unmark(mark);
+                    }
                 }
                 END
             }

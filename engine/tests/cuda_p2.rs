@@ -1083,9 +1083,18 @@ mod gpu {
         let cpu_argmax = |row: &[f32]| -> u32 {
             let mut best_v = f32::NEG_INFINITY;
             let mut best_i = usize::MAX;
-            for (i, &raw) in row.iter().enumerate() {
-                let v = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
-                if best_i == usize::MAX || v > best_v || (v == best_v && i < best_i) {
+            for (i, &v) in row.iter().enumerate() {
+                let better = if best_i == usize::MAX {
+                    true
+                } else {
+                    match (v.is_nan(), best_v.is_nan()) {
+                        (false, true) => true,
+                        (true, false) => false,
+                        (true, true) => i < best_i,
+                        (false, false) => v > best_v || (v == best_v && i < best_i),
+                    }
+                };
+                if better {
                     best_v = v;
                     best_i = i;
                 }
@@ -1127,6 +1136,7 @@ mod gpu {
         use std::sync::Arc;
 
         let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let cuda_dev = dev.as_cuda_device().unwrap();
         let (hidden, streams, kernel_size, dilation, eps) = (64usize, 4usize, 4usize, 3usize, 1e-6f64);
         let wide = hidden * streams;
         let keep = (kernel_size - 1) * dilation; // 9 <= 16 -> exercises in-place register-buffered path!
@@ -1138,7 +1148,7 @@ mod gpu {
                 )
                 .unwrap(),
             );
-            let mut cs = CudaState::new(&dev, layout).unwrap();
+            let mut cs = CudaState::new(cuda_dev, layout).unwrap();
             let mut ref_past = Tensor::zeros((keep, wide), dtype, &dev).unwrap();
 
             let ks = Tensor::from_vec((0..wide).map(|i| 0.8 + (i as f32 * 0.01).sin() * 0.2).collect::<Vec<_>>(), (wide,), &dev).unwrap();
@@ -1190,6 +1200,7 @@ mod gpu {
         use std::sync::Arc;
 
         let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let cuda_dev = dev.as_cuda_device().unwrap();
 
         // 1. Direct kernel parity: `attn_prep_kv_only_mtp_state` vs `attn_forward_mtp_state` on `mtp_values()`.
         let (heads, kv_heads, dim, search_heads, search_dim, rotary, limit, group, eps) =
@@ -1205,8 +1216,8 @@ mod gpu {
                 )
                 .unwrap(),
             );
-            let mut cs_full = CudaState::new(&dev, layout.clone()).unwrap();
-            let mut cs_kv = CudaState::new(&dev, layout).unwrap();
+            let mut cs_full = CudaState::new(cuda_dev, layout.clone()).unwrap();
+            let mut cs_kv = CudaState::new(cuda_dev, layout).unwrap();
             let qs = Tensor::ones((dim,), DType::F32, &dev).unwrap();
             let ks = Tensor::from_vec((0..dim).map(|i| 0.9 + i as f32 * 0.01).collect::<Vec<_>>(), (dim,), &dev).unwrap();
             let sqs = Tensor::ones((search_dim,), DType::F32, &dev).unwrap();

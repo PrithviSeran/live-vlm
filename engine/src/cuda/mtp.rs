@@ -216,6 +216,12 @@ impl CudaMtpPlan {
         let mtp_fc_hid_p = pin(&mtp.fc_hidden_w, dtype)?;
         let mtp_mix_in = pin_sm(&mtp.mix_in, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_attn = pin_attn(&mtp.attn, 0, dtype, &dev, &mut pinned.keep_alive)?;
+        let mtp_kv_sk_cols = 2 * mtp_attn.kv_heads * mtp_attn.dim + mtp_attn.search_dim;
+        ensure!(
+            mtp.kv_sk_proj.dims() == [mtp_kv_sk_cols, hidden],
+            "MTP kv_sk_proj shape mismatch: {:?} vs [{mtp_kv_sk_cols}, {hidden}]",
+            mtp.kv_sk_proj.dims()
+        );
         let mtp_kv_sk_p = pin(&mtp.kv_sk_proj, dtype)?;
         let mtp_moe_in = pin_sm(&mtp.moe_in, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_moe = pin_moe(&mtp.moe, dtype, &dev, &mut pinned.keep_alive)?;
@@ -426,7 +432,6 @@ impl CudaMtpPlan {
         };
 
         let mtp_attn_proj_cols = mtp_attn.proj_cols();
-        let mtp_kv_sk_cols = 2 * mtp_attn.kv_heads * mtp_attn.dim + mtp_attn.search_dim;
         let mtp_tail_ptr = (act_base + mtp_tail_offset) as *mut c_void;
 
         // 1-token MTP draft layer body (fused 3-kernel StreamMix + full Attention + MoE + LM head + argmax).

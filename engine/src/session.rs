@@ -783,11 +783,11 @@ fn random(state: &mut u64) -> f32 {
 }
 
 /// Picks from the smallest set of likeliest tokens whose chances add up to `top_p`.
-/// Pre-filters negligible-mass logits (`< best - 15 * temperature`) before sorting to avoid sorting 248k elements on CPU.
+/// Pre-filters negligible-mass logits (`< best - 20 * temperature`) before sorting to avoid sorting 248k elements on CPU.
 fn choose(scores: &[f32], temperature: f32, top_p: f32, r: f32) -> u32 {
     let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut p: Vec<(u32, f32)> = if temperature > 0.0 && temperature.is_finite() && best.is_finite() {
-        let cutoff = best - 15.0 * temperature;
+        let cutoff = best - 20.0 * temperature;
         let mut cands = Vec::with_capacity(256);
         for (i, &s) in scores.iter().enumerate() {
             if s >= cutoff {

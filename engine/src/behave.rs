@@ -1119,6 +1119,7 @@ impl<M: Given> Mind for Forced<M> {
             let mut t = self.inner.write()?;
             if t == self.end {
                 self.inner.back(mark)?;
+                self.inner.unmark(mark);
                 self.inner.given(self.close)?;
                 t = self.close;
             } else {
@@ -1147,6 +1148,7 @@ impl<M: Given> Mind for Forced<M> {
                 }
             }
             self.inner.back(mark)?;
+            self.inner.unmark(mark);
             let raw_text = self.tok.decode(&own);
             let active_regions = self.regions_now.lock().unwrap().clone();
             let step = self.notes.lock().unwrap().answers.len();

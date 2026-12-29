@@ -51,9 +51,11 @@ __device__ __forceinline__ void mtp_warp_reduce_argmax(float& val, int& idx) {
 __device__ __forceinline__ bool mtp_better_u32(float val, uint32_t idx, float best_v, uint32_t best_i) {
     if (idx == UINT_MAX) return false;
     if (best_i == UINT_MAX) return true;
-    const float v = isnan(val) ? -INFINITY : val;
-    const float b = isnan(best_v) ? -INFINITY : best_v;
-    return (v > b) || (v == b && idx < best_i);
+    const bool na = isnan(val);
+    const bool nb = isnan(best_v);
+    if (na != nb) return !na;
+    if (na) return idx < best_i;
+    return (val > best_v) || (val == best_v && idx < best_i);
 }
 
 __device__ __forceinline__ void mtp_warp_reduce_argmax_u32(float& val, uint32_t& idx) {

@@ -2082,7 +2082,7 @@ pub fn verify_argmax_v(logits: &Tensor) -> Result<Vec<u32>> {
     let dtype = logits.dtype();
     ensure!(matches!(dtype, DType::F32 | DType::BF16), "verify_argmax_v expects F32/BF16");
     let (v_tokens, vocab) = logits.dims2()?;
-    ensure!(v_tokens > 0 && vocab > 0 && i32::try_from(vocab).is_ok() && i32::try_from(v_tokens).is_ok(), "verify_argmax_v invalid shape");
+    ensure!(v_tokens > 0 && v_tokens <= 65535 && vocab > 0 && i32::try_from(vocab).is_ok(), "verify_argmax_v invalid shape");
     let (ls, ll) = logits.storage_and_layout();
     let lc = as_cuda(&ls, "verify_argmax_v")?;
     let dev = lc.device.clone();
