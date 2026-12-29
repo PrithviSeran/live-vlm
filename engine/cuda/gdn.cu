@@ -788,7 +788,13 @@ int launch_gdn_decode_step(
                               && (past_out == nullptr || ((reinterpret_cast<uintptr_t>(past_out) & 15u) == 0u))))) {
             const int n8 = qkv_dim >> 3;
             gdn_conv1d_silu_decode_bf16_vec8_kernel<<<(n8 + 127) / 128, 128, 0, stream>>>(
-                proj, past_in, conv_w, scratch_mixed, past_out, qkv_dim, kernel_size
+                reinterpret_cast<const __nv_bfloat16*>(proj),
+                reinterpret_cast<const __nv_bfloat16*>(past_in),
+                reinterpret_cast<const __nv_bfloat16*>(conv_w),
+                scratch_mixed,
+                reinterpret_cast<__nv_bfloat16*>(past_out),
+                qkv_dim,
+                kernel_size
             );
             vec_conv = true;
         }

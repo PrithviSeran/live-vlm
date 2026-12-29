@@ -2114,6 +2114,35 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         Ok(vec![engine::cuda::add_back(&sm_x, &sm_out, &sm_back)?])
     })?;
 
+    let abn_bytes = ((3 * sm_w + sm_h + sm_s) * dt.size_in_bytes() + sm_w * 4) as f64;
+    let abn_us = time_op(&mut flusher, "add_back+hc_norm [1, 4x2048]", abn_bytes, &|| {
+        let (h, n) = engine::cuda::add_back_hc_norm(&sm_x, &sm_out, &sm_back, &sm_scale, 1e-6)?;
+        Ok(vec![h, n])
+    })?;
+
+    let sm_x4 = Tensor::randn(0f32, 0.5f32, (4, sm_w), &dev)?.to_dtype(dt)?;
+    let sm4_bytes = (((sm_l + sm_s + sm_l) * sm_w + 4 * (sm_w + sm_h + sm_s)) * dt.size_in_bytes() + sm_w * 4) as f64;
+    let _sm4_us = time_op(&mut flusher, "stream_mix verify [4, 4x2048]", sm4_bytes, &|| {
+        let (m, b) = engine::cuda::stream_mix_verify_v(&sm_x4, &sm_scale, &sm_db, &sm_up, sm_h, sm_l, sm_s, true, 1e-6)?;
+        let mut out = vec![m];
+        out.extend(b);
+        Ok(out)
+    })?;
+
+    if dt == DType::BF16 {
+        for &(label, m, n, k) in &[
+            ("gemv_bf16 in_proj [1, 12352x2048]", 1usize, 12352usize, 2048usize),
+            ("gemv_bf16 in_proj [4, 12352x2048]", 4, 12352, 2048),
+            ("gemv_bf16 out_w   [1, 2048x4096]", 1, 2048, 4096),
+            ("gemv_bf16 router  [1, 257x2048]", 1, 257, 2048),
+        ] {
+            let gx = Tensor::randn(0f32, 0.5f32, (m, k), &dev)?.to_dtype(dt)?;
+            let gw = Tensor::randn(0f32, 0.02f32, (n, k), &dev)?.to_dtype(dt)?;
+            let gbytes = ((n * k + m * (k + n)) * 2) as f64;
+            let _ = time_op(&mut flusher, label, gbytes, &|| Ok(vec![engine::cuda::gemv_bf16(&gx, &gw)?]))?;
+        }
+    }
+
     let ng_k = Tensor::randn(0f32, 0.5f32, (1, sm_w), &dev)?.to_dtype(dt)?;
     let ng_v = Tensor::randn(0f32, 0.5f32, (1, sm_h), &dev)?.to_dtype(dt)?;
     let ng_past = Tensor::randn(0f32, 0.5f32, (9, sm_w), &dev)?.to_dtype(dt)?;
@@ -2132,12 +2161,12 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     })?;
 
     println!(
-        "\nP2.3 H200 projection: 81x StreamMix {:.2} ms + 80x add_back {:.2} ms + 1x Ngram {:.2} ms + 1x argmax {:.2} ms = {:.2} ms/tok",
+        "\nP2.3/P2.7C H200 projection: 81x StreamMix {:.2} ms + 80x add_back {:.2} ms (fused ab+norm {:.2} ms) + 1x Ngram {:.2} ms + 1x argmax {:.2} ms",
         sm_us * bw_scale * 81.0 / 1000.0,
         ab_us * bw_scale * 80.0 / 1000.0,
+        abn_us * bw_scale * 80.0 / 1000.0,
         ng_us * bw_scale / 1000.0,
         am_us * bw_scale / 1000.0,
-        (sm_us * 81.0 + ab_us * 80.0 + ng_us + am_us) * bw_scale / 1000.0,
     );
 
     // Stage P2.4: Synthetic Qwen4 Gated DeltaNet (key_heads=16, heads=32, kd=128, vd=128, hidden=2048, kernel=4).

@@ -1360,6 +1360,198 @@ mod gpu {
             std::panic::resume_unwind(payload);
         }
     }
+
+    #[test]
+    fn p27b_moe_decode_qwen4_bf16_subwarp8_parity() {
+        use engine::ops::{CandleOps, Experts, Ops};
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        // Exact Qwen4 BF16 geometry (hidden=2048, inner=512, top_k=8 + shared) exercising 2-row gate/up & 8-lane sub-warp down!
+        let (hidden, inner, num_experts, top_k) = (2048usize, 512usize, 32usize, 8usize);
+        let x = Tensor::randn(0f32, 0.5f32, (1, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let router_sg = Tensor::randn(0f32, 1.0f32, (1, num_experts + 1), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let gate_up = Tensor::randn(0f32, 0.05f32, (num_experts, 2 * inner, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let down = Tensor::randn(0f32, 0.05f32, (num_experts, hidden, inner), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let shared_gu = Tensor::randn(0f32, 0.05f32, (2 * inner, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let shared_dn = Tensor::randn(0f32, 0.05f32, (hidden, inner), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+
+        let got = engine::cuda::moe_decode_fused(&x, &router_sg, &gate_up, &down, &shared_gu, &shared_dn, top_k).unwrap();
+
+        // Reference Candle MoE (routed + shared)
+        let probs = engine::nn::softmax_last(&router_sg.narrow(1, 0, num_experts).unwrap().to_dtype(DType::F32).unwrap()).unwrap();
+        let experts = Experts { gate_up, down };
+        let routed = CandleOps.experts(&x, &probs, &experts, top_k).unwrap();
+        let s_gu = x.matmul(&shared_gu.t().unwrap()).unwrap();
+        let parts = s_gu.chunk(2, candle_core::D::Minus1).unwrap();
+        let shared = (parts[0].silu().unwrap() * &parts[1]).unwrap().matmul(&shared_dn.t().unwrap()).unwrap();
+        let sg = engine::nn::sigmoid(&router_sg.narrow(1, num_experts, 1).unwrap()).unwrap();
+        let want = (routed + shared.broadcast_mul(&sg).unwrap()).unwrap();
+
+        let (worst, rel) = super::common::gap(&got, &want);
+        assert!(rel < 2e-2, "P2.7B Qwen4 BF16 MoE decode parity drift: worst={worst:.2e} rel={rel:.2e}");
+    }
+
+    #[test]
+    fn p27c_add_back_hc_norm_and_stream_mix_verify_parity() {
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let eps = 1e-6;
+        for dtype in [DType::F32, DType::BF16] {
+            let tol = if dtype == DType::F32 { 1e-5 } else { 2e-2 };
+            for &(tokens, hidden, lowrank, streams) in &[(1usize, 64usize, 16usize, 4usize), (4, 64, 16, 4), (1, 2048, 256, 4), (4, 2048, 256, 4)] {
+                let wide = streams * hidden;
+                let h_in = Tensor::randn(0f32, 0.5f32, (tokens, wide), &dev).unwrap().to_dtype(dtype).unwrap();
+                let out_in = Tensor::randn(0f32, 0.5f32, (tokens, hidden), &dev).unwrap().to_dtype(dtype).unwrap();
+                let back_in = Tensor::randn(0f32, 0.5f32, (tokens, streams), &dev).unwrap().to_dtype(dtype).unwrap();
+                let scale = Tensor::randn(1f32, 0.1f32, (wide,), &dev).unwrap();
+
+                let (h_fused, n_fused) = engine::cuda::add_back_hc_norm(&h_in, &out_in, &back_in, &scale, eps).unwrap();
+                let h_ref = engine::cuda::add_back(&h_in, &out_in, &back_in).unwrap();
+                let n_ref = engine::cuda::rmsnorm(&h_ref, &scale, streams, eps).unwrap();
+                let (wh, rh) = super::common::gap(&h_fused, &h_ref);
+                let (wn, rn) = super::common::gap(&n_fused, &n_ref);
+                assert!(rh < 1e-5, "add_back_hc_norm h_out mismatch ({dtype:?} T={tokens} H={hidden}): worst={wh:.2e} rel={rh:.2e}");
+                assert!(rn < 1e-4, "add_back_hc_norm normed_out mismatch ({dtype:?} T={tokens} H={hidden}): worst={wn:.2e} rel={rn:.2e}");
+
+                for has_back in [true, false] {
+                    let db_rows = lowrank + if has_back { streams } else { 0 };
+                    let db = Tensor::randn(0f32, 0.05f32, (db_rows, wide), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let up = Tensor::randn(0f32, 0.05f32, (wide, lowrank), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let (got_m, got_b) = engine::cuda::stream_mix_verify_v(&h_in, &scale, &db, &up, hidden, lowrank, streams, has_back, eps).unwrap();
+
+                    // Reference unfused StreamMix
+                    let normed = rmsnorm_candle(&h_in, &scale, streams, eps).unwrap();
+                    let db_out = normed.matmul(&db.t().unwrap()).unwrap();
+                    let scaled = (db_out.to_dtype(DType::F32).unwrap() / streams as f64).unwrap();
+                    let low = scaled.narrow(1, 0, lowrank).unwrap().silu().unwrap().to_dtype(dtype).unwrap();
+                    let up_out = low.matmul(&up.t().unwrap()).unwrap();
+                    let gates = engine::nn::sigmoid(&up_out.to_dtype(DType::F32).unwrap()).unwrap();
+                    let want_m = (gates * normed.to_dtype(DType::F32).unwrap())
+                        .unwrap()
+                        .reshape((tokens, streams, hidden))
+                        .unwrap()
+                        .mean(1)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                    let (wm, rm) = super::common::gap(&got_m, &want_m);
+                    assert!(rm < tol, "stream_mix_verify_v mixed mismatch ({dtype:?} T={tokens} H={hidden} back={has_back}): worst={wm:.2e} rel={rm:.2e}");
+                    if has_back {
+                        let want_b = (engine::nn::sigmoid(&scaled.narrow(1, lowrank, streams).unwrap()).unwrap() * 2.0)
+                            .unwrap()
+                            .to_dtype(dtype)
+                            .unwrap();
+                        let (wb, rb) = super::common::gap(got_b.as_ref().unwrap(), &want_b);
+                        assert!(rb < tol, "stream_mix_verify_v back mismatch ({dtype:?} T={tokens} H={hidden}): worst={wb:.2e} rel={rb:.2e}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p27e_gemv_bf16_parity() {
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let shapes = [
+            (2048usize, 2048usize),
+            (257, 2048),
+            (259, 2048),
+            (2048, 4096),
+            (9856, 2048),
+            (12352, 2048),
+            (64, 60),
+        ];
+        for (n, k) in shapes {
+            let w = Tensor::randn(0f32, 0.05f32, (n, k), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+            for m in [1usize, 2, 3, 4, 5] {
+                let x = Tensor::randn(0f32, 0.5f32, (m, k), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+                let got = engine::cuda::gemv_bf16(&x, &w).unwrap();
+                let want = x.matmul(&w.t().unwrap()).unwrap();
+                let (worst, rel) = super::common::gap(&got, &want);
+                assert!(rel < 2e-2, "gemv_bf16 mismatch M={m} N={n} K={k}: worst={worst:.2e} rel={rel:.2e}");
+            }
+        }
+    }
+
+    #[test]
+    fn p27_bf16_mtp_dense_and_sparse_parity() {
+        use engine::ops::{CandleOps, CudaOps};
+        use engine::session::{Pick, Session};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        // Exercises ALL P2.7B-E kernels end-to-end in BF16 (MTP K=3, crossing tiny's budget=32 into sparse mode!).
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        let mut tensors: HashMap<String, Tensor> =
+            candle_core::safetensors::load(tiny_dir.join("model.safetensors"), &Device::Cpu).unwrap();
+        let hidden = cfg.text_config.hidden_size;
+        let wide = hidden * cfg.text_config.hc_count;
+        tensors.insert("mtp.pre_fc_norm_embedding.weight".into(), Tensor::zeros((hidden,), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("mtp.pre_fc_norm_hidden.weight".into(), Tensor::zeros((wide,), DType::F32, &Device::Cpu).unwrap());
+        let eye = Tensor::eye(hidden, DType::F32, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), (&eye * 0.5).unwrap());
+        tensors.insert("mtp.fc_hidden.weight".into(), (&eye * 0.5).unwrap());
+        let last_attn = cfg.text_config.layer_types.iter().rposition(|k| k != "linear_attention").unwrap();
+        let src_layer = format!("model.language_model.layers.{last_attn}.");
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.layers.0.{}", k.strip_prefix(&src_layer)?), v.clone())))
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    format!("mtp.hyper_connection_mixer.{}", k.strip_prefix("model.language_model.hyper_connection_mixer.")?),
+                    v.clone(),
+                ))
+            })
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("qwen4_p27_bf16_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::copy(tiny_dir.join("config.json"), tmp_dir.join("config.json")).unwrap();
+        candle_core::safetensors::save(&tensors, tmp_dir.join("model.safetensors")).unwrap();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
+            let weights = engine::weights::Weights::open(&tmp_dir, &dev, DType::BF16).unwrap();
+            let mtp_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CudaOps)).unwrap());
+            let ref_model = Arc::new(engine::model::Model::load(&tmp_cfg, &weights, Arc::new(CandleOps)).unwrap());
+
+            let mut ms = Session::new(mtp_model, None, tmp_cfg.image_token_id, 31).unwrap();
+            let mut rs = Session::new(ref_model, None, tmp_cfg.image_token_id, 31).unwrap();
+
+            // Prefill 12 tokens (dense regime: kv_len < budget=32), then decode 30 tokens crossing budget=32 into sparse regime!
+            ms.add_text(&ids[..12]).unwrap();
+            rs.add_text(&ids[..12]).unwrap();
+            let mut m_toks = Vec::new();
+            let mut r_toks = Vec::new();
+            for _ in 0..30 {
+                m_toks.push(ms.write(Pick::Best).unwrap());
+                r_toks.push(rs.write(Pick::Best).unwrap());
+            }
+            // Also verify logits parity after crossing sparse threshold.
+            let (ml, rl) = (ms.logits().unwrap(), rs.logits().unwrap());
+            let (w, rel) = super::common::gap(&ml, &rl);
+            assert!(rel < 5e-2, "BF16 MTP sparse logits drift: worst={w:.2e} rel={rel:.2e}");
+            assert_eq!(m_toks[..10], r_toks[..10], "BF16 MTP early greedy tokens must match CandleOps");
+        }));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 #[test]
