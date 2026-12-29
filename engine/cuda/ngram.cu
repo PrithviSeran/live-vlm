@@ -211,6 +211,88 @@ int launch_ngram(
     return static_cast<int>(cudaGetLastError());
 }
 
+// ---------------------------------------------------------------- GPU Ngram Table Gather (Stage P2.7F)
+
+__device__ __forceinline__ int64_t wrap_mul_i64(uint32_t a, int64_t b) {
+    return static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
+}
+
+__device__ __forceinline__ int64_t rem_euclid_i64(int64_t a, int64_t b) {
+    const int64_t r = a % b;
+    return (r < 0) ? (r + b) : r;
+}
+
+// Computes exact `Ngram::rows` hashes on GPU and gathers `tokens * num_heads` rows of width `width`
+// directly from GPU-resident shards (`shard_ptrs[r / part_rows]`) into `out[tokens, num_heads * width]`.
+// Grid = dim3(tokens, num_heads), Block = next_pow2_clamped(width, 128).
+template <typename T>
+__global__ void ngram_gather_gpu_kernel(
+    const uint32_t* __restrict__ tok_ids,
+    const uint32_t* __restrict__ last2,
+    const uint64_t* __restrict__ shard_ptrs,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ sizes,
+    const int64_t* __restrict__ offsets,
+    T* __restrict__ out,
+    int tokens,
+    int num_heads,
+    int per_ngram,
+    int width,
+    size_t part_rows,
+    uint32_t eos
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    if (t >= tokens || h >= num_heads) return;
+
+    const uint32_t cur = tok_ids[t];
+    const uint32_t one = (t == 0) ? last2[1] : tok_ids[t - 1];
+    const uint32_t prev2 = (t == 0) ? last2[0] : ((t == 1) ? last2[1] : tok_ids[t - 2]);
+    const uint32_t two = (one == eos) ? eos : prev2;
+
+    int64_t mix = wrap_mul_i64(cur, multipliers[0]) ^ wrap_mul_i64(one, multipliers[1]);
+    if (h >= per_ngram) {
+        mix ^= wrap_mul_i64(two, multipliers[2]);
+    }
+    const size_t row = static_cast<size_t>(rem_euclid_i64(mix, sizes[h]) + offsets[h]);
+    const size_t shard_idx = row / part_rows;
+    const size_t local_row = row % part_rows;
+
+    const T* src = reinterpret_cast<const T*>(static_cast<uintptr_t>(shard_ptrs[shard_idx]))
+        + local_row * static_cast<size_t>(width);
+    T* dst = out + (static_cast<size_t>(t) * static_cast<size_t>(num_heads) + static_cast<size_t>(h)) * static_cast<size_t>(width);
+
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        dst[j] = src[j];
+    }
+}
+
+template <typename T>
+int launch_ngram_gather_gpu(
+    const uint32_t* tok_ids,
+    const uint32_t* last2,
+    const uint64_t* shard_ptrs,
+    const int64_t* multipliers,
+    const int64_t* sizes,
+    const int64_t* offsets,
+    T* out,
+    int tokens,
+    int num_heads,
+    int per_ngram,
+    int width,
+    size_t part_rows,
+    uint32_t eos,
+    cudaStream_t stream
+) {
+    if (tokens <= 0 || num_heads <= 0 || width <= 0) return static_cast<int>(cudaSuccess);
+    const int threads = qwen4::next_pow2_clamped(width, 128);
+    ngram_gather_gpu_kernel<T><<<dim3(tokens, num_heads), threads, 0, stream>>>(
+        tok_ids, last2, shard_ptrs, multipliers, sizes, offsets, out,
+        tokens, num_heads, per_ngram, width, part_rows, eos
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace
 
 extern "C" {
@@ -240,6 +322,30 @@ int qwen4_ngram_bf16(
         x, k_raw, val, key_scale, query_scale, conv_scale, past_in, conv_w,
         scratch_gated, scratch_conv_in, out, past_out,
         tokens, hidden, streams, kernel_size, dilation, eps, stream
+    );
+}
+
+int qwen4_ngram_gather_gpu_f32(
+    const uint32_t* tok_ids, const uint32_t* last2, const uint64_t* shard_ptrs,
+    const int64_t* multipliers, const int64_t* sizes, const int64_t* offsets,
+    float* out, int tokens, int num_heads, int per_ngram, int width, size_t part_rows, uint32_t eos,
+    cudaStream_t stream
+) {
+    return launch_ngram_gather_gpu<float>(
+        tok_ids, last2, shard_ptrs, multipliers, sizes, offsets, out,
+        tokens, num_heads, per_ngram, width, part_rows, eos, stream
+    );
+}
+
+int qwen4_ngram_gather_gpu_bf16(
+    const uint32_t* tok_ids, const uint32_t* last2, const uint64_t* shard_ptrs,
+    const int64_t* multipliers, const int64_t* sizes, const int64_t* offsets,
+    __nv_bfloat16* out, int tokens, int num_heads, int per_ngram, int width, size_t part_rows, uint32_t eos,
+    cudaStream_t stream
+) {
+    return launch_ngram_gather_gpu<__nv_bfloat16>(
+        tok_ids, last2, shard_ptrs, multipliers, sizes, offsets, out,
+        tokens, num_heads, per_ngram, width, part_rows, eos, stream
     );
 }
 

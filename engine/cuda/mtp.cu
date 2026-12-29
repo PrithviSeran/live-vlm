@@ -15,6 +15,7 @@ constexpr int MTP_ARGMAX_BLOCKS = 64;
 struct MtpDraftParams {
     uint32_t base_pos[3];
     int32_t base_past_len;
+    uint32_t last2[2];
 };
 
 struct MtpVerifyParams {
@@ -2371,9 +2372,41 @@ int launch_commit_range(
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void mtp_draft_to_verify_params_kernel(
+    const MtpDraftParams* __restrict__ dp,
+    const uint32_t* __restrict__ draft_toks,
+    MtpVerifyParams* __restrict__ vp,
+    int v_tokens
+) {
+    const int tid = threadIdx.x;
+    if (tid < v_tokens) {
+        vp->tokens[tid] = draft_toks[tid];
+    } else if (tid < MTP_MAX_V) {
+        vp->tokens[tid] = 0u;
+    }
+    if (tid == 0) {
+        vp->base_pos[0] = dp->base_pos[0];
+        vp->base_pos[1] = dp->base_pos[1];
+        vp->base_pos[2] = dp->base_pos[2];
+        vp->past_len = dp->base_past_len;
+    }
+}
+
 }  // namespace
 
 extern "C" {
+
+int qwen4_mtp_draft_to_verify_params(
+    const void* draft_params, const uint32_t* draft_toks, void* verify_params, int v_tokens, cudaStream_t stream
+) {
+    mtp_draft_to_verify_params_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<const MtpDraftParams*>(draft_params),
+        draft_toks,
+        reinterpret_cast<MtpVerifyParams*>(verify_params),
+        v_tokens
+    );
+    return static_cast<int>(cudaGetLastError());
+}
 
 int qwen4_cublas_gemm(
     void* handle, int trans_w, const void* x, const void* w, void* y,

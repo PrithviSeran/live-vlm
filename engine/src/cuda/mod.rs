@@ -146,6 +146,13 @@ extern_typed! {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn qwen4_ngram_gather_gpu(qwen4_ngram_gather_gpu_f32, qwen4_ngram_gather_gpu_bf16)(
+        tok_ids: *const u32, last2: *const u32, shard_ptrs: *const u64,
+        multipliers: *const i64, sizes: *const i64, offsets: *const i64,
+        out: *mut c_void, tokens: c_int, num_heads: c_int, per_ngram: c_int, width: c_int,
+        part_rows: usize, eos: u32, stream: *mut c_void,
+    ) -> c_int;
+
     fn qwen4_gdn_decode_step(qwen4_gdn_decode_step_f32, qwen4_gdn_decode_step_bf16)(
         proj: *const c_void, past_in: *const c_void, conv_w: *const c_void, state_in: *const c_void,
         decay_w: *const c_void, dt_bias: *const c_void, norm_w: *const c_void,
@@ -318,6 +325,11 @@ unsafe extern "C" {
     fn qwen4_cuda_device_info(
         device_id: c_int, name_buf: *mut c_char, name_cap: c_int,
         sm_count: *mut c_int, cc_major: *mut c_int, cc_minor: *mut c_int, peak_bw_gb_s: *mut f64,
+    ) -> c_int;
+    fn qwen4_cuda_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> c_int;
+    fn qwen4_mtp_draft_to_verify_params(
+        draft_params: *const c_void, draft_toks: *const u32, verify_params: *mut c_void,
+        v_tokens: c_int, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_cublas_create(out_handle: *mut *mut c_void, workspace: *mut c_void, ws_bytes: usize, stream: *mut c_void) -> c_int;
@@ -1256,6 +1268,14 @@ pub fn stream_mix_verify_v(
         cuda_tensor(&dev, mixed, (tokens, hidden)),
         back.map(|b| cuda_tensor(&dev, b, (tokens, streams))),
     ))
+}
+
+/// Queries `(free_bytes, total_bytes)` of VRAM on `dev` via `cudaMemGetInfo`.
+pub fn mem_get_info(dev: &CudaDevice) -> Result<(usize, usize)> {
+    set_device(dev)?;
+    let (mut free_b, mut total_b) = (0usize, 0usize);
+    check_cuda(unsafe { qwen4_cuda_mem_get_info(&mut free_b, &mut total_b) }, "cudaMemGetInfo")?;
+    Ok((free_b, total_b))
 }
 
 /// Native `[N, K]` row-major BF16 GEMV (`y[M, N] = x[M, K] @ w[N, K]^T`, strict FP32 accumulation) (P2.7E).

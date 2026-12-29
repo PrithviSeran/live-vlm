@@ -1561,6 +1561,118 @@ mod gpu {
             std::panic::resume_unwind(payload);
         }
     }
+
+    #[test]
+    fn p27f_ngram_gpu_single_graph_matches_cpu_ngram() {
+        use engine::model::LoadOptions;
+        use engine::ops::CudaOps;
+        use engine::session::{Pick, Session};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required for --features cuda tests");
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        let mut tensors: HashMap<String, Tensor> =
+            candle_core::safetensors::load(tiny_dir.join("model.safetensors"), &Device::Cpu).unwrap();
+        let hidden = cfg.text_config.hidden_size;
+        let wide = hidden * cfg.text_config.hc_count;
+        tensors.insert("mtp.pre_fc_norm_embedding.weight".into(), Tensor::zeros((hidden,), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("mtp.pre_fc_norm_hidden.weight".into(), Tensor::zeros((wide,), DType::F32, &Device::Cpu).unwrap());
+        let eye = Tensor::eye(hidden, DType::F32, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), (&eye * 0.5).unwrap());
+        tensors.insert("mtp.fc_hidden.weight".into(), (&eye * 0.5).unwrap());
+        let last_attn = cfg.text_config.layer_types.iter().rposition(|k| k != "linear_attention").unwrap();
+        let src_layer = format!("model.language_model.layers.{last_attn}.");
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.layers.0.{}", k.strip_prefix(&src_layer)?), v.clone())))
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    format!("mtp.hyper_connection_mixer.{}", k.strip_prefix("model.language_model.hyper_connection_mixer.")?),
+                    v.clone(),
+                ))
+            })
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("qwen4_p27f_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::copy(tiny_dir.join("config.json"), tmp_dir.join("config.json")).unwrap();
+        candle_core::safetensors::save(&tensors, tmp_dir.join("model.safetensors")).unwrap();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
+            let eos = tmp_cfg.text_config.eos_token_id;
+            for dtype in [DType::F32, DType::BF16] {
+                let w_cpu = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
+                let w_gpu = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
+                let m_cpu = Arc::new(
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false }).unwrap(),
+                );
+                let m_gpu = Arc::new(
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true }).unwrap(),
+                );
+
+                // Include EOS inside prompt so `two = (one == eos) ? eos : prev2` branch is exercised!
+                let mut prompt = ids[..8].to_vec();
+                prompt.push(eos);
+                prompt.extend_from_slice(&ids[8..14]);
+
+                // 1. MTP fused single-graph `draft+ngram+verify` vs CPU-gather `draft + verify`.
+                let mut s_cpu = Session::new(m_cpu.clone(), None, tmp_cfg.image_token_id, 31).unwrap();
+                let mut s_gpu = Session::new(m_gpu.clone(), None, tmp_cfg.image_token_id, 31).unwrap();
+                s_cpu.add_text(&prompt).unwrap();
+                s_gpu.add_text(&prompt).unwrap();
+                for step in 0..24 {
+                    let tc = s_cpu.write(Pick::Best).unwrap();
+                    let tg = s_gpu.write(Pick::Best).unwrap();
+                    assert_eq!(tg, tc, "P2.7F MTP ngram_gpu token mismatch at step={step} {dtype:?}");
+                }
+                let (lc, lg) = (s_cpu.logits().unwrap(), s_gpu.logits().unwrap());
+                let (w, rel) = super::common::gap(&lg, &lc);
+                assert_eq!(w, 0.0, "P2.7F MTP ngram_gpu logits must be bit-identical ({dtype:?}): worst={w:.2e} rel={rel:.2e}");
+
+                // 2. T=1 CudaDecodePlan with GPU ngram gather vs CPU ngram gather (base tiny without MTP).
+                let wb_cpu = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
+                let wb_gpu = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
+                let mb_cpu = Arc::new(
+                    engine::model::Model::load_with_options(&cfg, &wb_cpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: false }).unwrap(),
+                );
+                let mb_gpu = Arc::new(
+                    engine::model::Model::load_with_options(&cfg, &wb_gpu, Arc::new(CudaOps), LoadOptions { ngram_gpu: true }).unwrap(),
+                );
+                let mut d_cpu = Session::new(mb_cpu, None, cfg.image_token_id, 31).unwrap();
+                let mut d_gpu = Session::new(mb_gpu, None, cfg.image_token_id, 31).unwrap();
+                d_cpu.add_text(&prompt).unwrap();
+                d_gpu.add_text(&prompt).unwrap();
+                for step in 0..16 {
+                    let tc = d_cpu.write(Pick::Best).unwrap();
+                    let tg = d_gpu.write(Pick::Best).unwrap();
+                    assert_eq!(tg, tc, "P2.7F T=1 ngram_gpu token mismatch at step={step} {dtype:?}");
+                }
+                let (lc1, lg1) = (d_cpu.logits().unwrap(), d_gpu.logits().unwrap());
+                let (w1, _) = super::common::gap(&lg1, &lc1);
+                assert_eq!(w1, 0.0, "P2.7F T=1 ngram_gpu logits must be bit-identical ({dtype:?})");
+            }
+        }));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 #[test]

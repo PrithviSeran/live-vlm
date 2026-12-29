@@ -593,9 +593,12 @@ impl Moe {
 }
 
 /// The n-gram table: looks up each token together with the one or two before it. The table is 41 GB in the real
-/// model, so it stays in ordinary memory (or on disk) and only the looked-up rows go to the GPU.
+/// model, so it stays in ordinary memory (or on disk) by default; with `--ngram-gpu` (Stage P2.7F, H200 141 GB),
+/// shards are uploaded to CUDA VRAM for zero-sync GPU gather inside the fused `draft+ngram+verify` graph.
 struct Ngram {
     parts: Vec<Tensor>,
+    #[cfg(feature = "cuda")]
+    gpu_parts: Option<Vec<Tensor>>,
     part_rows: usize,
     width: usize,
     multipliers: Vec<i64>,
@@ -614,7 +617,7 @@ struct Ngram {
 }
 
 impl Ngram {
-    fn load(w: &Weights, name: &str, c: &TextConfig) -> Result<Self> {
+    fn load(w: &Weights, name: &str, c: &TextConfig, ngram_gpu: bool) -> Result<Self> {
         let cpu = Device::Cpu;
         let table = format!("{name}.ple_embedding");
         let ints = |n: &str| -> Result<Vec<i64>> { Ok(w.raw(&format!("{table}.{n}"), &cpu)?.to_vec1()?) };
@@ -622,9 +625,34 @@ impl Ngram {
             (0..c.split_ngram_parts).map(|i| w.raw(&format!("{table}.ngram_embedding.shard_{i}.weight"), &cpu)).collect::<Result<_>>()?;
         let (part_rows, width) = parts[0].dims2()?;
         ensure!(parts.iter().all(|p| p.dims() == [part_rows, width]), "n-gram table parts differ in size");
+        #[cfg(not(feature = "cuda"))]
+        let _ = ngram_gpu;
+        #[cfg(feature = "cuda")]
+        let gpu_parts = if ngram_gpu && w.device.is_cuda() {
+            let cuda_dev = w.device.as_cuda_device()?;
+            let table_bytes = parts.len() * part_rows * width * w.dtype.size_in_bytes();
+            let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
+            const MIN_FREE_LARGE: usize = 46 * 1024 * 1024 * 1024;
+            if table_bytes > 1024 * 1024 * 1024 && free_bytes < MIN_FREE_LARGE {
+                anyhow::bail!(
+                    "--ngram-gpu requires at least 46 GiB free VRAM for the {:.1} GiB Ngram table (only {:.1} GiB free); omit --ngram-gpu on 80 GB GPUs",
+                    table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
+            let mut uploaded = Vec::with_capacity(parts.len());
+            for p in &parts {
+                uploaded.push(p.to_device(&w.device)?.to_dtype(w.dtype)?.contiguous()?);
+            }
+            Some(uploaded)
+        } else {
+            None
+        };
         let norm = |n: &str| RmsNorm::load(w, &format!("{name}.{n}"), c.hc_count, c.rms_norm_eps);
         Ok(Self {
             parts,
+            #[cfg(feature = "cuda")]
+            gpu_parts,
             part_rows,
             width,
             multipliers: ints("layer_multipliers")?,
@@ -950,6 +978,20 @@ impl MtpHead {
 
 // ---------------------------------------------------------------- model
 
+/// Optional runtime loading flags (defaults match `Model::load`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadOptions {
+    /// Keep the 41 GB PLE Ngram embedding table in CUDA VRAM (H200 141 GB) to enable zero-sync single-graph
+    /// `draft + ngram + verify` MTP cycles and zero-H2D `T = 1` decode (Stage P2.7F).
+    pub ngram_gpu: bool,
+}
+
+impl LoadOptions {
+    pub fn from_env() -> Self {
+        Self { ngram_gpu: std::env::var("QWEN4_NGRAM_GPU").as_deref() == Ok("1") }
+    }
+}
+
 pub struct Model {
     pub config: TextConfig,
     embed: Tensor,
@@ -971,13 +1013,21 @@ pub struct Model {
 
 impl Model {
     pub fn load(config: &Config, w: &Weights, ops: Arc<dyn Ops>) -> Result<Self> {
+        Self::load_with_options(config, w, ops, LoadOptions::from_env())
+    }
+
+    pub fn load_with_options(config: &Config, w: &Weights, ops: Arc<dyn Ops>, opts: LoadOptions) -> Result<Self> {
         let c = &config.text_config;
         let root = "model.language_model";
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (i, kind) in c.layer_types.iter().enumerate() {
             let name = format!("{root}.layers.{i}");
             layers.push(Layer {
-                ngram: if c.ple_layer_ids.contains(&(i + 1)) { Some(Ngram::load(w, &format!("{name}.ple"), c)?) } else { None },
+                ngram: if c.ple_layer_ids.contains(&(i + 1)) {
+                    Some(Ngram::load(w, &format!("{name}.ple"), c, opts.ngram_gpu)?)
+                } else {
+                    None
+                },
                 mix_in: StreamMix::load(w, &format!("{name}.attn_hyper_connection"), c, true)?,
                 mixer: match kind.as_str() {
                     "linear_attention" => Mixer::Recurrent(Recurrent::load(w, &format!("{name}.linear_attn"), c)?),
@@ -1244,6 +1294,16 @@ impl Model {
                 streams: n.streams,
                 dilation: n.dilation,
                 eps: n.key_norm.eps(),
+                gpu_table: n.gpu_parts.as_ref().map(|parts| NgramGpuSpec {
+                    gpu_parts: parts.clone(),
+                    part_rows: n.part_rows,
+                    width: n.width,
+                    per_ngram: n.per_ngram,
+                    eos: n.eos,
+                    multipliers: n.multipliers.clone(),
+                    sizes: n.sizes.clone(),
+                    offsets: n.offsets.clone(),
+                }),
             });
             let mixer = match &l.mixer {
                 Mixer::Recurrent(r) => MixerSpec::Recurrent(RecurrentSpec {
@@ -1386,21 +1446,26 @@ impl Model {
         &self,
         token_id: u32,
         state: &mut State,
-        launch: impl FnOnce(&mut crate::cuda::graph::CudaDecodePlan, usize, Option<&[u8]>) -> Result<R>,
+        launch: impl FnOnce(&mut crate::cuda::graph::CudaDecodePlan, usize, [u32; 2], Option<&[u8]>) -> Result<R>,
     ) -> Result<R> {
         let cs = state.cuda.as_mut().ok_or_else(|| anyhow::anyhow!("CUDA graph decode requires CudaState"))?;
         cs.check_capacity(1)?;
         self.ensure_decode_plan(cs)?;
         let past_len = cs.kv_len;
-        let has_ngram = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
-            n.gather_1tok_bytes(token_id, state.last, self.dtype, &mut cs.ngram_buf)?;
-            true
+        let last2 = state.last;
+        let has_cpu_ngram = if let Some(n) = self.layers.iter().find_map(|l| l.ngram.as_ref()) {
+            if n.gpu_parts.is_some() {
+                false
+            } else {
+                n.gather_1tok_bytes(token_id, last2, self.dtype, &mut cs.ngram_buf)?;
+                true
+            }
         } else {
             false
         };
-        let ngram_bytes = has_ngram.then_some(cs.ngram_buf.as_slice());
+        let ngram_bytes = has_cpu_ngram.then_some(cs.ngram_buf.as_slice());
         let plan = cs.decode_plan.as_mut().expect("decode_plan built");
-        let res = launch(plan, past_len, ngram_bytes)?;
+        let res = launch(plan, past_len, last2, ngram_bytes)?;
         cs.kv_len += 1;
         state.last = [state.last[1], token_id];
         state.tokens += 1;
@@ -1411,8 +1476,8 @@ impl Model {
     /// Reads `token_id` at text `pos`, updates `state` + `active_buf.last_hidden`, and returns the next greedy token.
     #[cfg(feature = "cuda")]
     pub(crate) fn decode_step_and_pick(&self, token_id: u32, pos: u32, state: &mut State) -> Result<u32> {
-        self.run_decode_graph_step(token_id, state, |plan, past_len, ng| {
-            plan.launch_step_and_pick(token_id, [pos, pos, pos], past_len, ng)
+        self.run_decode_graph_step(token_id, state, |plan, past_len, last2, ng| {
+            plan.launch_step_and_pick(token_id, [pos, pos, pos], past_len, last2, ng)
         })
     }
 
@@ -1436,8 +1501,8 @@ impl Model {
         if t == 1 && trace.is_none() && given.is_none() && spent.is_none() && self.can_use_cuda_graph() && state.cuda.is_some() {
             let pos_arr = [pos[0][0], pos[1][0], pos[2][0]];
             if !sync_mtp {
-                self.run_decode_graph_step(ids[0], state, |plan, past_len, ng| {
-                    plan.launch_step(x, pos_arr, past_len, ng)
+                self.run_decode_graph_step(ids[0], state, |plan, past_len, last2, ng| {
+                    plan.launch_step(x, ids[0], pos_arr, past_len, last2, ng)
                 })?;
                 return state.cuda.as_ref().unwrap().get_last_hidden();
             }
@@ -1449,8 +1514,8 @@ impl Model {
             } else {
                 None
             };
-            self.run_decode_graph_step(ids[0], state, |plan, past_len, ng| {
-                plan.launch_step(x, pos_arr, past_len, ng)
+            self.run_decode_graph_step(ids[0], state, |plan, past_len, last2, ng| {
+                plan.launch_step(x, ids[0], pos_arr, past_len, last2, ng)
             })?;
             if let (Some(prev_h), Some(mtp)) = (prev_h, self.mtp.as_ref()) {
                 let (cos, sin) = self.rotation(pos)?;

@@ -22,7 +22,9 @@ pub(super) struct DecodeStepParams {
     pub token_id: u32,
     pub pos: [u32; 3],
     pub past_len: i32,
+    pub last2: [u32; 2],
 }
+pub(super) const DECODE_PARAMS_LAST2_OFFSET: u64 = 20;
 
 // ---------------------------------------------------------------- Public Plan Specs
 
@@ -36,6 +38,17 @@ pub struct StreamMixSpec {
     pub eps: f64,
 }
 
+pub struct NgramGpuSpec {
+    pub gpu_parts: Vec<Tensor>,
+    pub part_rows: usize,
+    pub width: usize,
+    pub per_ngram: usize,
+    pub eos: u32,
+    pub multipliers: Vec<i64>,
+    pub sizes: Vec<i64>,
+    pub offsets: Vec<i64>,
+}
+
 pub struct NgramSpec {
     pub key_w: Tensor,
     pub val_w: Tensor,
@@ -47,6 +60,7 @@ pub struct NgramSpec {
     pub streams: usize,
     pub dilation: usize,
     pub eps: f64,
+    pub gpu_table: Option<NgramGpuSpec>,
 }
 
 pub struct RecurrentSpec {
@@ -365,6 +379,22 @@ pub(super) struct SmPtrs {
     pub eps: f32,
 }
 
+pub(super) struct NgramGpuPtrs {
+    pub shard_ptrs: u64,
+    pub multipliers: u64,
+    pub sizes: u64,
+    pub offsets: u64,
+    pub num_heads: usize,
+    pub per_ngram: usize,
+    pub width: usize,
+    pub part_rows: usize,
+    pub eos: u32,
+    _d_shard_ptrs: CudaSlice<u64>,
+    _d_multipliers: CudaSlice<i64>,
+    _d_sizes: CudaSlice<i64>,
+    _d_offsets: CudaSlice<i64>,
+}
+
 pub(super) struct NgramPtrs {
     pub key_w: u64,
     pub val_w: u64,
@@ -377,6 +407,7 @@ pub(super) struct NgramPtrs {
     pub streams: usize,
     pub dilation: usize,
     pub eps: f32,
+    pub gpu: Option<NgramGpuPtrs>,
 }
 
 pub(super) struct RecPtrs {
@@ -574,6 +605,41 @@ impl PinnedDecodeModel {
                         keep.push(kept);
                         Ok(addr)
                     };
+                    let gpu = match &n.gpu_table {
+                        Some(gt) => {
+                            let mut ptrs = Vec::with_capacity(gt.gpu_parts.len());
+                            for p in &gt.gpu_parts {
+                                ptrs.push(pin(p, dtype)?);
+                            }
+                            let d_shard_ptrs = dev.clone_htod(&ptrs)?;
+                            let d_multipliers = dev.clone_htod(&gt.multipliers)?;
+                            let d_sizes = dev.clone_htod(&gt.sizes)?;
+                            let d_offsets = dev.clone_htod(&gt.offsets)?;
+                            let st = dev.cuda_stream();
+                            let (sp, mp, szp, op) = (
+                                d_shard_ptrs.device_ptr(&st).0,
+                                d_multipliers.device_ptr(&st).0,
+                                d_sizes.device_ptr(&st).0,
+                                d_offsets.device_ptr(&st).0,
+                            );
+                            Some(NgramGpuPtrs {
+                                shard_ptrs: sp,
+                                multipliers: mp,
+                                sizes: szp,
+                                offsets: op,
+                                num_heads: gt.sizes.len(),
+                                per_ngram: gt.per_ngram,
+                                width: gt.width,
+                                part_rows: gt.part_rows,
+                                eos: gt.eos,
+                                _d_shard_ptrs: d_shard_ptrs,
+                                _d_multipliers: d_multipliers,
+                                _d_sizes: d_sizes,
+                                _d_offsets: d_offsets,
+                            })
+                        }
+                        None => None,
+                    };
                     Some(NgramPtrs {
                         key_w: pin(&n.key_w, dtype)?,
                         val_w: pin(&n.val_w, dtype)?,
@@ -586,6 +652,7 @@ impl PinnedDecodeModel {
                         streams: n.streams,
                         dilation: n.dilation,
                         eps: n.eps as f32,
+                        gpu,
                     })
                 }
                 None => None,
@@ -677,6 +744,7 @@ pub struct CudaDecodePlan {
     // Kept alive for the lifetime of the captured graphs
     _arena: ScratchArena,
     _keep_alive: Vec<Tensor>,
+    _keep_ngram_gpu: Vec<NgramGpuPtrs>,
 }
 
 // Exclusive ownership of CUDA graph/cuBLAS handles and pinned memory; `set_device` is called before every use.
@@ -874,6 +942,18 @@ impl CudaDecodePlan {
 
                 for (layer_idx, l) in pinned.layers.iter().enumerate() {
                     if let Some(n) = &l.ngram {
+                        if let Some(ng) = &n.gpu {
+                            let rc_g = unsafe {
+                                super::qwen4_ngram_gather_gpu(
+                                    dtype, p_params as *const u32, (p_params + DECODE_PARAMS_LAST2_OFFSET) as *const u32,
+                                    ng.shard_ptrs as *const u64, ng.multipliers as *const i64,
+                                    ng.sizes as *const i64, ng.offsets as *const i64,
+                                    p_ngram_e as *mut c_void, 1, ng.num_heads as c_int,
+                                    ng.per_ngram as c_int, ng.width as c_int, ng.part_rows, ng.eos, raw_stream,
+                                )
+                            };
+                            check_cuda(rc_g, "graph_ngram_gather_gpu")?;
+                        }
                         gemm1(0, p_ngram_e, n.key_w, p_ngram_k, wide, n.ngram_in)?;
                         gemm1(0, p_ngram_e, n.val_w, p_ngram_v, hidden, n.ngram_in)?;
                         let keep = (n.kernel_size - 1) * n.dilation;
@@ -1024,6 +1104,7 @@ impl CudaDecodePlan {
         };
         drop(cap_stream);
 
+        let keep_ngram_gpu: Vec<NgramGpuPtrs> = pinned.layers.into_iter().filter_map(|l| l.ngram.and_then(|n| n.gpu)).collect();
         Ok(Self {
             dev,
             dtype,
@@ -1044,6 +1125,7 @@ impl CudaDecodePlan {
             d_next_token,
             _arena: arena,
             _keep_alive: pinned.keep_alive,
+            _keep_ngram_gpu: keep_ngram_gpu,
         })
     }
 
@@ -1051,7 +1133,9 @@ impl CudaDecodePlan {
         state.active_buf_device_addr() == self.active_buf_addr
     }
 
-    fn upload_step_inputs(&mut self, token_id: u32, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<()> {
+    fn upload_step_inputs(
+        &mut self, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         set_device(&self.dev)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
@@ -1061,7 +1145,7 @@ impl CudaDecodePlan {
         self.slot_events[slot].sync()?;
         let slot_base = unsafe { self.host_pinned.as_ptr().add(slot * self.host_slot_stride) };
 
-        let params = DecodeStepParams { token_id, pos, past_len: past_len as i32 };
+        let params = DecodeStepParams { token_id, pos, past_len: past_len as i32, last2 };
         unsafe { std::ptr::write(slot_base as *mut DecodeStepParams, params); }
         {
             let (dst_p, _g) = self.d_params.device_ptr_mut(&stream);
@@ -1082,10 +1166,12 @@ impl CudaDecodePlan {
     }
 
     /// Launches `step_graph` for `Model::read` (`T = 1`, untraced, arbitrary embedding `x_in[1, hidden]`).
-    pub fn launch_step(&mut self, x_in: &Tensor, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<()> {
+    pub fn launch_step(
+        &mut self, x_in: &Tensor, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         let x_in = contig(x_in)?;
         ensure!(x_in.dtype() == self.dtype && x_in.dims() == [1, self.hidden], "graph launch_step x_in shape/dtype mismatch");
-        self.upload_step_inputs(0, pos, past_len, ngram_bytes)?;
+        self.upload_step_inputs(token_id, pos, past_len, last2, ngram_bytes)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
         {
@@ -1100,9 +1186,11 @@ impl CudaDecodePlan {
     }
 
     /// Launches `step_and_pick_graph` for `Session::write(Pick::Best)`: 1 graph launch + 4-byte D2H readback.
-    pub fn launch_step_and_pick(&mut self, token_id: u32, pos: [u32; 3], past_len: usize, ngram_bytes: Option<&[u8]>) -> Result<u32> {
+    pub fn launch_step_and_pick(
+        &mut self, token_id: u32, pos: [u32; 3], past_len: usize, last2: [u32; 2], ngram_bytes: Option<&[u8]>,
+    ) -> Result<u32> {
         ensure!((token_id as usize) < self.vocab_size, "token_id {token_id} >= vocab_size {}", self.vocab_size);
-        self.upload_step_inputs(token_id, pos, past_len, ngram_bytes)?;
+        self.upload_step_inputs(token_id, pos, past_len, last2, ngram_bytes)?;
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
         self.step_pick_exec.launch(raw_stream, "cudaGraphLaunch(step_pick)")?;

@@ -20,6 +20,7 @@ struct DecodeStepParams {
     uint32_t token_id;
     uint32_t pos[3];
     int32_t past_len;
+    uint32_t last2[2];
 };
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
