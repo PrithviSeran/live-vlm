@@ -306,6 +306,17 @@ impl Session {
         Ok(Encoded { tokens: vision.encode(p)?, rows: p.rows / 2, cols: p.cols / 2, only: p.only.clone() })
     }
 
+    pub fn encode_image(&self, img: &crate::vision::Image, only: Option<&[usize]>) -> Result<Encoded> {
+        let vision = self.vision.as_ref().context("this session has no vision encoder")?;
+        let unit = vision.unit();
+        Ok(Encoded {
+            tokens: vision.encode_image(img, only)?,
+            rows: img.height / unit,
+            cols: img.width / unit,
+            only: only.map(|s| s.to_vec()),
+        })
+    }
+
     /// What `add` would read: the values, token ids and positions of these pieces after what is already held, and
     /// where the token after them would sit. Nothing, if there is nothing to read.
     pub fn laid(&self, pieces: &[Piece]) -> Result<Option<Laid>> {

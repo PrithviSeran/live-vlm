@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <mma.h>
 #include <stddef.h>
 
 namespace {
@@ -374,6 +375,191 @@ __global__ void attn_sparse_prefill_kernel(
     }
 }
 
+// Stage P2.7G (G2): Q-tiled BF16 WMMA dense causal FlashAttention prefill (BQ=16, BKV=16, 4 warps = 128 threads).
+// Cuts K/V HBM traffic 16x and runs Q@K^T and P@V on BF16 Tensor Cores with FP32 online softmax and fused gate.
+// Dynamic SMEM: 128 * dim + 4800 bytes (36.7 KB at dim=256, <= 48 KB).
+__global__ void attn_dense_prefill_wmma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_slab,
+    const __nv_bfloat16* __restrict__ v_slab,
+    const __nv_bfloat16* __restrict__ proj,
+    __nv_bfloat16* __restrict__ out,
+    int tokens,
+    int past_len,
+    int heads,
+    int kv_heads,
+    int dim,
+    int proj_cols,
+    float scale,
+    bool q_is_htd
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    const int q_start = blockIdx.x * 16;
+    const int qh = blockIdx.y;
+    if (q_start >= tokens || qh >= heads) return;
+
+    const int q_count = (tokens - q_start < 16) ? (tokens - q_start) : 16;
+    const int share = heads / kv_heads;
+    const int kv_h = qh / share;
+    const int kv_limit = past_len + q_start + q_count;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    extern __shared__ unsigned char smem_raw[];
+    __nv_bfloat16* s_q = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+    __nv_bfloat16* s_kv = s_q + static_cast<size_t>(16) * dim;
+    float* s_o = reinterpret_cast<float*>(s_kv + static_cast<size_t>(16) * dim);
+    float* s_pv = s_o + static_cast<size_t>(16) * dim;
+    __nv_bfloat16* s_p = reinterpret_cast<__nv_bfloat16*>(s_pv + 4 * 256);
+    float* s_m = reinterpret_cast<float*>(s_p + 256);
+    float* s_l = s_m + 16;
+    float* s_alpha = s_l + 16;
+
+    const int dim8 = dim >> 3;
+    const int total_q8 = 16 * dim8;
+    for (int idx = tid; idx < total_q8; idx += 128) {
+        const int r = idx / dim8;
+        const int c8 = idx - r * dim8;
+        if (r < q_count) {
+            const int t = q_start + r;
+            const __nv_bfloat16* q_row = q_is_htd
+                ? (q + (static_cast<size_t>(qh) * tokens + t) * dim)
+                : (q + (static_cast<size_t>(t) * heads + qh) * dim);
+            reinterpret_cast<uint4*>(s_q + r * dim)[c8] = reinterpret_cast<const uint4*>(q_row)[c8];
+        } else {
+            reinterpret_cast<uint4*>(s_q + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    const int total_o = 16 * dim;
+    for (int idx = tid; idx < total_o; idx += 128) {
+        s_o[idx] = 0.0f;
+    }
+    if (tid < 16) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int kv0 = 0; kv0 < kv_limit; kv0 += 16) {
+        const int kv_count = (kv_limit - kv0 < 16) ? (kv_limit - kv0) : 16;
+
+        // 1. Load K tile [kv_count, dim] into s_kv (zero-padded to 16 rows).
+        for (int idx = tid; idx < total_q8; idx += 128) {
+            const int r = idx / dim8;
+            const int c8 = idx - r * dim8;
+            if (r < kv_count) {
+                const size_t k_off = (static_cast<size_t>(kv0 + r) * kv_heads + kv_h) * dim;
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = reinterpret_cast<const uint4*>(k_slab + k_off)[c8];
+            } else {
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 2. Compute S = Q @ K^T by splitting dim across the 4 warps.
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+        wmma::fill_fragment(s_frag, 0.0f);
+        for (int d0 = warp * 16; d0 < dim; d0 += 64) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fq;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fk;
+            wmma::load_matrix_sync(fq, s_q + d0, dim);
+            wmma::load_matrix_sync(fk, s_kv + d0, dim);
+            wmma::mma_sync(s_frag, fq, fk, s_frag);
+        }
+        wmma::store_matrix_sync(s_pv + warp * 256, s_frag, 16, wmma::mem_row_major);
+        __syncthreads();
+
+        // 3. Simultaneously: (a) threads 0..15 reduce warp partials + causal mask + online softmax into s_p/s_alpha,
+        //    (b) all 128 threads load V tile [kv_count, dim] into s_kv (disjoint SMEM from s_pv/s_p/s_m/s_l/s_alpha).
+        if (tid < 16) {
+            const int r = tid;
+            const int q_pos = past_len + q_start + r;
+            float row_s[16];
+            float tile_max = -INFINITY;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const int k_pos = kv0 + c;
+                if (r < q_count && c < kv_count && k_pos <= q_pos) {
+                    const int cell = r * 16 + c;
+                    const float v = (s_pv[cell] + s_pv[256 + cell] + s_pv[512 + cell] + s_pv[768 + cell]) * scale;
+                    row_s[c] = v;
+                    tile_max = fmaxf(tile_max, v);
+                } else {
+                    row_s[c] = -INFINITY;
+                }
+            }
+            const float old_m = s_m[r];
+            const float new_m = fmaxf(old_m, tile_max);
+            const float alpha = (old_m == -INFINITY) ? 0.0f : expf(old_m - new_m);
+            float tile_l = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const float p = (row_s[c] == -INFINITY) ? 0.0f : expf(row_s[c] - new_m);
+                s_p[r * 16 + c] = qwen4::from_f32<__nv_bfloat16>(p);
+                tile_l += p;
+            }
+            s_m[r] = new_m;
+            s_l[r] = s_l[r] * alpha + tile_l;
+            s_alpha[r] = alpha;
+        }
+        for (int idx = tid; idx < total_q8; idx += 128) {
+            const int r = idx / dim8;
+            const int c8 = idx - r * dim8;
+            if (r < kv_count) {
+                const size_t v_off = (static_cast<size_t>(kv0 + r) * kv_heads + kv_h) * dim;
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = reinterpret_cast<const uint4*>(v_slab + v_off)[c8];
+            } else {
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 4. Accumulate O = alpha * O + P @ V across the 4 warps (disjoint d0 columns per warp).
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fp;
+        wmma::load_matrix_sync(fp, s_p, 16);
+        for (int d0 = warp * 16; d0 < dim; d0 += 64) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> fv;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
+            wmma::fill_fragment(pv_frag, 0.0f);
+            wmma::load_matrix_sync(fv, s_kv + d0, dim);
+            wmma::mma_sync(pv_frag, fp, fv, pv_frag);
+            float* wpv = s_pv + warp * 256;
+            wmma::store_matrix_sync(wpv, pv_frag, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int idx = lane; idx < 256; idx += 32) {
+                const int r = idx >> 4;
+                const int c = idx & 15;
+                float& dst_o = s_o[r * dim + d0 + c];
+                dst_o = fmaf(dst_o, s_alpha[r], wpv[idx]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: normalize by l and apply optional sigmoid(gate).
+    const int out_elems = q_count * dim;
+    for (int idx = tid; idx < out_elems; idx += 128) {
+        const int r = idx / dim;
+        const int d = idx - r * dim;
+        const int t = q_start + r;
+        const float l_val = s_l[r];
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float val = s_o[r * dim + d] * inv_l;
+        if (proj != nullptr) {
+            const __nv_bfloat16* gate_row = proj + static_cast<size_t>(t) * proj_cols + static_cast<size_t>(qh) * (2 * dim) + dim;
+            val *= qwen4::sigmoid_f32(qwen4::to_f32(gate_row[d]));
+            out[(static_cast<size_t>(t) * heads + qh) * dim + d] = qwen4::from_f32<__nv_bfloat16>(val);
+        } else {
+            out[(static_cast<size_t>(qh) * tokens + t) * dim + d] = qwen4::from_f32<__nv_bfloat16>(val);
+        }
+    }
+#endif
+}
+
 // ---------------------------------------------------------------- Host launchers
 
 template <typename T>
@@ -503,6 +689,27 @@ int launch_attn_sparse_forward(
             scratch_lse, scratch_part_out, proj, out, heads, dim
         );
         return static_cast<int>(cudaGetLastError());
+    }
+
+    if constexpr (sizeof(T) == 2) {
+        const bool can_wmma_dense = (complete_total <= max_groups) && (tokens >= 16)
+            && ((dim & 15) == 0) && (dim > 0) && (dim <= 256)
+            && ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(k_slab) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(v_slab) & 15u) == 0u);
+        if (can_wmma_dense) {
+            const size_t smem = static_cast<size_t>(128) * static_cast<size_t>(dim) + 4800u;
+            const dim3 grid((tokens + 15) / 16, heads);
+            attn_dense_prefill_wmma_bf16_kernel<<<grid, 128, smem, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(q),
+                reinterpret_cast<const __nv_bfloat16*>(k_slab),
+                reinterpret_cast<const __nv_bfloat16*>(v_slab),
+                reinterpret_cast<const __nv_bfloat16*>(proj),
+                reinterpret_cast<__nv_bfloat16*>(out),
+                tokens, past_len, heads, kv_heads, dim, proj_cols, scale, q_is_htd
+            );
+            return static_cast<int>(cudaGetLastError());
+        }
     }
 
     attn_sparse_prefill_kernel<T><<<dim3(tokens, kv_heads), block_threads, 0, stream>>>(

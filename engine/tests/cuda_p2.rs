@@ -1673,6 +1673,168 @@ mod gpu {
             std::panic::resume_unwind(payload);
         }
     }
+
+    #[test]
+    fn p27g_moe_prefill_wmma_bf16_parity() {
+        use engine::ops::{CandleOps, CudaOps, Ops};
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        for (hidden, inner, num_experts, top_k) in [(64usize, 32usize, 8usize, 3usize), (256, 128, 16, 4)] {
+            let gate_up = Tensor::randn(0f32, 0.1f32, (num_experts, 2 * inner, hidden), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap();
+            let down = Tensor::randn(0f32, 0.1f32, (num_experts, hidden, inner), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap();
+            for tokens in [17usize, 64, 128] {
+                let x = Tensor::randn(0f32, 0.5f32, (tokens, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+                let logits = Tensor::randn(0f32, 1.0f32, (tokens, num_experts), &dev).unwrap();
+                let probs = candle_nn::ops::softmax_last_dim(&logits).unwrap();
+                let got = CudaOps.experts(&x, &probs, &gate_up, &down, top_k).unwrap();
+                let want = CandleOps.experts(&x, &probs, &gate_up, &down, top_k).unwrap();
+                let (w, rel) = super::common::gap(&got, &want);
+                assert!(
+                    rel < 2e-2,
+                    "P2.7G WMMA MoE prefill BF16 mismatch (T={tokens}, H={hidden}, I={inner}): worst={w:.2e} rel={rel:.2e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p27g_attn_dense_prefill_wmma_bf16_parity() {
+        use engine::ops::{CandleOps, CudaOps, Ops};
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        let group = 4usize;
+        let limit = 2048usize;
+        for (heads, kv_heads, dim) in [(4usize, 2usize, 32usize), (16, 2, 256)] {
+            for past_len in [0usize, 37] {
+                for tokens in [16usize, 64, 128] {
+                    let total = past_len + tokens;
+                    let q = Tensor::randn(0f32, 0.3f32, (heads, tokens, dim), &dev)
+                        .unwrap()
+                        .to_dtype(DType::BF16)
+                        .unwrap();
+                    let k = Tensor::randn(0f32, 0.3f32, (total, kv_heads, dim), &dev)
+                        .unwrap()
+                        .to_dtype(DType::BF16)
+                        .unwrap();
+                    let v = Tensor::randn(0f32, 0.3f32, (total, kv_heads, dim), &dev)
+                        .unwrap()
+                        .to_dtype(DType::BF16)
+                        .unwrap();
+                    let scores = Tensor::zeros((tokens, total / group), DType::F32, &dev).unwrap();
+                    let got = CudaOps.sparse_attention(&q, &k, &v, &scores, limit, group).unwrap();
+                    let want = CandleOps.sparse_attention(&q, &k, &v, &scores, limit, group).unwrap();
+                    let (w, rel) = super::common::gap(&got, &want);
+                    assert!(
+                        rel < 2e-2,
+                        "P2.7G WMMA dense attn prefill BF16 mismatch (T={tokens}, past={past_len}, H={heads}, D={dim}): worst={w:.2e} rel={rel:.2e}"
+                    );
+                }
+            }
+        }
+
+        // Also exercise the `q_is_htd=false, proj!=nullptr` fused-gate path via full tiny BF16 prefill (`T >= 16`).
+        let tiny_dir = super::common::tiny_dir();
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let mut ids = super::common::ids(&gold["text.ids"]);
+        while ids.len() < 24 {
+            ids.extend_from_within(..ids.len().min(24 - ids.len()));
+        }
+        let w_cu = engine::weights::Weights::open(&tiny_dir, &dev, DType::BF16).unwrap();
+        let w_ref = engine::weights::Weights::open(&tiny_dir, &dev, DType::BF16).unwrap();
+        let m_cu = engine::model::Model::load(&cfg, &w_cu, std::sync::Arc::new(CudaOps)).unwrap();
+        let m_ref = engine::model::Model::load(&cfg, &w_ref, std::sync::Arc::new(CandleOps)).unwrap();
+        let mut st_cu = m_cu.start().unwrap();
+        let mut st_ref = m_ref.start().unwrap();
+        let pos = engine::model::text_positions(0, ids.len());
+        let h_cu = m_cu.read(&m_cu.embed(&ids).unwrap(), &ids, &pos, &mut st_cu, None).unwrap();
+        let h_ref = m_ref.read(&m_ref.embed(&ids).unwrap(), &ids, &pos, &mut st_ref, None).unwrap();
+        let (w, rel) = super::common::gap(&h_cu, &h_ref);
+        assert!(rel < 3e-2, "P2.7G full tiny BF16 prefill (T=24, WMMA MoE + WMMA Attn) mismatch: worst={w:.2e} rel={rel:.2e}");
+    }
+
+    #[test]
+    fn p27g_vit_patchify_u8_and_flash_attn_bf16_parity() {
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+
+        // 1. Direct GPU u8 RGB patchify vs CPU Vision::prepare / prepare_only on tiny Vision config.
+        let tiny_dir = super::common::tiny_dir();
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let (p, frames, m) = (
+            cfg.vision_config.patch_size,
+            cfg.vision_config.temporal_patch_size,
+            cfg.vision_config.spatial_merge_size,
+        );
+        let unit = p * m;
+        let (w_px, h_px) = (unit * 4, unit * 3);
+        let rgb: Vec<u8> = (0..w_px * h_px * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+        let img = engine::vision::Image::new(w_px, h_px, rgb).unwrap();
+
+        for dtype in [DType::F32, DType::BF16] {
+            let weights = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
+            let vision = engine::vision::Vision::load(&cfg, &weights).unwrap();
+
+            // Direct patchify kernel parity vs CPU Vision::prepare.
+            let ref_patches = vision.prepare(&img).unwrap();
+            let (rows, cols) = (ref_patches.rows, ref_patches.cols);
+            let mut coords = Vec::with_capacity(rows * cols * 2);
+            for r in (0..rows).step_by(m) {
+                for c in (0..cols).step_by(m) {
+                    for i in 0..m * m {
+                        coords.push((r + i / m) as u32);
+                        coords.push((c + i % m) as u32);
+                    }
+                }
+            }
+            let n_p = coords.len() / 2;
+            let want_p = Tensor::from_slice(&ref_patches.values, (n_p, ref_patches.values.len() / n_p), &dev)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let got_p = engine::cuda::vit_patchify_u8(&img.rgb, &coords, img.width, p, frames, &dev, dtype).unwrap();
+            let (wp, rp) = super::common::gap(&got_p, &want_p);
+            assert!(wp <= 1e-6, "P2.7G vit_patchify_u8 mismatch ({dtype:?}): worst={wp:.2e} rel={rp:.2e}");
+
+            // Full image parity: encode_image (GPU u8 patchify + FlashAttn on BF16) vs prepare + encode.
+            let ref_enc = vision.encode(&ref_patches).unwrap();
+            let fast_enc = vision.encode_image(&img, None).unwrap();
+            let (worst, rel) = super::common::gap(&fast_enc, &ref_enc);
+            assert!(rel < 1e-4, "P2.7G encode_image full must match prepare+encode ({dtype:?}): worst={worst:.2e} rel={rel:.2e}");
+
+            // Subset (`only`) parity.
+            let only = vec![0usize, 3, 5, 11];
+            let ref_sub = vision.encode(&vision.prepare_only(&img, &only).unwrap()).unwrap();
+            let fast_sub = vision.encode_image(&img, Some(&only)).unwrap();
+            let (ws, rs) = super::common::gap(&fast_sub, &ref_sub);
+            assert!(rs < 1e-4, "P2.7G encode_image only must match prepare_only+encode ({dtype:?}): worst={ws:.2e} rel={rs:.2e}");
+        }
+
+        // 2. ViT FlashAttention BF16 (including Qwen4 head_dim=72 padded to 80) vs batched matmul + softmax_scale_inplace.
+        for (heads, dim) in [(4usize, 16usize), (16, 72)] {
+            let scale = (dim as f64).powf(-0.5);
+            for n in [17usize, 64, 256, 512] {
+                let q = Tensor::randn(0f32, 0.3f32, (heads, n, dim), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+                let k = Tensor::randn(0f32, 0.3f32, (heads, n, dim), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+                let v = Tensor::randn(0f32, 0.3f32, (heads, n, dim), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+
+                let got = engine::cuda::vit_flash_attn_bf16(&q, &k, &v, scale).unwrap();
+                let w_ref = q.matmul(&k.transpose(1, 2).unwrap()).unwrap();
+                engine::cuda::softmax_scale_inplace(&w_ref, scale).unwrap();
+                let y_ref = w_ref.matmul(&v).unwrap();
+                let want = engine::cuda::vit_heads_to_tokens(&y_ref).unwrap();
+
+                let (w, rel) = super::common::gap(&got, &want);
+                assert!(
+                    rel < 2e-2,
+                    "P2.7G ViT FlashAttn BF16 mismatch (H={heads}, D={dim}, N={n}): worst={w:.2e} rel={rel:.2e}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

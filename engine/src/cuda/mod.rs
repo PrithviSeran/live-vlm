@@ -12,7 +12,7 @@ use candle_core::cuda_backend::cudarc::driver::{
 };
 use candle_core::cuda_backend::{CudaStorageSlice, DeviceId};
 use candle_core::op::BackpropOp;
-use candle_core::{CpuStorage, CudaDevice, CudaStorage, DType, DeviceLocation, InplaceOp1, Layout, Shape, Storage, Tensor};
+use candle_core::{CpuStorage, CudaDevice, CudaStorage, DType, Device, DeviceLocation, InplaceOp1, Layout, Shape, Storage, Tensor};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,6 +68,11 @@ extern_typed! {
 
     fn qwen4_vit_heads_to_tokens(qwen4_vit_heads_to_tokens_f32, qwen4_vit_heads_to_tokens_bf16)(
         src: *const c_void, dst: *mut c_void, heads: c_int, n_tokens: c_int, dim: c_int, stream: *mut c_void,
+    ) -> c_int;
+
+    fn qwen4_vit_patchify_u8(qwen4_vit_patchify_u8_f32, qwen4_vit_patchify_u8_bf16)(
+        rgb: *const u8, coords: *const u32, out: *mut c_void,
+        n_patches: c_int, img_width: c_int, p: c_int, frames: c_int, stream: *mut c_void,
     ) -> c_int;
 
     fn qwen4_moe_decode_probs(qwen4_moe_decode_probs_f32, qwen4_moe_decode_probs_bf16)(
@@ -306,6 +311,10 @@ extern_typed! {
 
 unsafe extern "C" {
     fn qwen4_cuda_set_device(device_id: c_int) -> c_int;
+    fn qwen4_vit_flash_attn_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void,
+        heads: c_int, n_tokens: c_int, dim: c_int, scale: f32, stream: *mut c_void,
+    ) -> c_int;
     fn qwen4_cuda_error_string(code: c_int) -> *const c_char;
     fn qwen4_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
     fn qwen4_cuda_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> c_int;
@@ -724,6 +733,112 @@ pub fn vit_heads_to_tokens(x: &Tensor) -> Result<Tensor> {
         let (dp, _gd) = slice_mut_ptr(&mut out_slice, &stream);
         let rc = unsafe { qwen4_vit_heads_to_tokens(dtype, sp, dp, heads as c_int, n as c_int, dim as c_int, stream_ptr(&stream)) };
         check_cuda(rc, "qwen4_vit_heads_to_tokens")?;
+    }
+    Ok(cuda_tensor(&dev, out_slice, (n, heads * dim)))
+}
+
+/// Direct GPU `u8` RGB patchify into `[n_patches, 3 * frames * p * p]` in `dtype` (`F32` or `BF16`).
+/// Cuts H2D upload by 8x vs CPU `Vec<f32>` patchification while matching `Vision::cut` bit-for-bit.
+pub fn vit_patchify_u8(
+    rgb: &[u8],
+    coords: &[u32],
+    img_width: usize,
+    p: usize,
+    frames: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "vit_patchify_u8 supports F32/BF16, got {dtype:?}");
+    ensure!(coords.len().is_multiple_of(2), "vit_patchify_u8 coords length must be even");
+    ensure!(img_width > 0 && p > 0 && frames > 0, "vit_patchify_u8 requires positive width/patch/frames");
+    ensure!(rgb.len().is_multiple_of(img_width * 3), "vit_patchify_u8 rgb len must be multiple of width*3");
+    let img_height = rgb.len() / (img_width * 3);
+    let n_patches = coords.len() / 2;
+    let patch_elems = 3 * frames * p * p;
+    if n_patches == 0 {
+        return Ok(Tensor::zeros((0, patch_elems), dtype, device)?);
+    }
+    for rc in coords.chunks_exact(2) {
+        let (r, c) = (rc[0] as usize, rc[1] as usize);
+        ensure!(
+            r.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|y| y <= img_height)
+                && c.checked_add(1).and_then(|v| v.checked_mul(p)).is_some_and(|x| x <= img_width),
+            "vit_patchify_u8 patch ({r}, {c}) out of bounds for {img_width}x{img_height}"
+        );
+    }
+    ensure!(
+        i32::try_from(n_patches).is_ok()
+            && i32::try_from(img_width).is_ok()
+            && i32::try_from(p).is_ok()
+            && i32::try_from(frames).is_ok(),
+        "vit_patchify_u8 dims overflow i32"
+    );
+    let dev = match device {
+        Device::Cuda(d) => d,
+        _ => bail!("vit_patchify_u8 requires CUDA device"),
+    };
+    set_device(dev)?;
+    let stream = dev.cuda_stream();
+    let d_rgb = dev.clone_htod(rgb)?;
+    let d_coords = dev.clone_htod(coords)?;
+    let mut out_slice = alloc_slice(dev, dtype, n_patches * patch_elems)?;
+    {
+        let (rp, _gr) = d_rgb.device_ptr(&stream);
+        let (cp, _gc) = d_coords.device_ptr(&stream);
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_vit_patchify_u8(
+                dtype,
+                rp as *const u8,
+                cp as *const u32,
+                op,
+                n_patches as c_int,
+                img_width as c_int,
+                p as c_int,
+                frames as c_int,
+                stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_vit_patchify_u8")?;
+    }
+    Ok(cuda_tensor(dev, out_slice, (n_patches, patch_elems)))
+}
+
+/// Non-causal tiled BF16 WMMA ViT FlashAttention: `[H, N, D]` Q/K/V -> `[N, H * D]` BF16 (fuses `vit_heads_to_tokens`).
+pub fn vit_flash_attn_bf16(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+    let (q, k, v) = (contig(q)?, contig(k)?, contig(v)?);
+    ensure!(
+        q.dtype() == DType::BF16 && k.dtype() == DType::BF16 && v.dtype() == DType::BF16,
+        "vit_flash_attn_bf16 requires BF16 Q/K/V"
+    );
+    let (heads, n, dim) = q.dims3()?;
+    ensure!(
+        k.dims() == [heads, n, dim] && v.dims() == [heads, n, dim]
+            && dim > 0 && dim <= 128 && heads > 0 && heads <= 65535 && n.div_ceil(32) <= 65535
+            && i32::try_from(n).is_ok(),
+        "vit_flash_attn_bf16 shape/bounds mismatch"
+    );
+    let ((qs, ql), (ks, kl), (vs, vl)) = (q.storage_and_layout(), k.storage_and_layout(), v.storage_and_layout());
+    let (qc, kc, vc) = (as_cuda(&qs, "vit_flash_attn_bf16")?, as_cuda(&ks, "vit_flash_attn_bf16")?, as_cuda(&vs, "vit_flash_attn_bf16")?);
+    let dev = qc.device.clone();
+    check_same_device(&dev, &[kc, vc], "vit_flash_attn_bf16")?;
+    if n == 0 {
+        return Ok(Tensor::zeros((0, heads * dim), DType::BF16, &Device::Cuda(dev))?);
+    }
+    set_device(&dev)?;
+    let stream = dev.cuda_stream();
+    let mut out_slice = alloc_slice(&dev, DType::BF16, n * heads * dim)?;
+    {
+        let (qp, _gq) = storage_const_ptr(qc, ql, &stream, DType::BF16)?;
+        let (kp, _gk) = storage_const_ptr(kc, kl, &stream, DType::BF16)?;
+        let (vp, _gv) = storage_const_ptr(vc, vl, &stream, DType::BF16)?;
+        let (op, _go) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_vit_flash_attn_bf16(
+                qp, kp, vp, op, heads as c_int, n as c_int, dim as c_int, scale as f32, stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_vit_flash_attn_bf16")?;
     }
     Ok(cuda_tensor(&dev, out_slice, (n, heads * dim)))
 }

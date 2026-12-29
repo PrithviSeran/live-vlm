@@ -1201,20 +1201,20 @@ fn pieces_of(l: &Loaded, session: &Session, items: &[Item], screens: &[Arc<Image
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
-                out.push(Own::Image(session.encode(&l.vision.prepare_only(&screens[*screen], squares)?)?));
+                out.push(Own::Image(session.encode_image(&screens[*screen], Some(squares))?));
             }
             Item::Crop { screen, cols, rows } => {
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
                 let crop = screens[*screen].crop(cols.clone(), rows.clone(), engine::patches::UNIT)?;
-                out.push(Own::Image(session.encode(&l.vision.prepare(&crop)?)?));
+                out.push(Own::Image(session.encode_image(&crop, None)?));
             }
             Item::Zoom { image, .. } => {
                 if !ids.is_empty() {
                     out.push(Own::Text(fold(std::mem::take(&mut ids), &l.config)));
                 }
-                out.push(Own::Image(session.encode(&l.vision.prepare(image)?)?));
+                out.push(Own::Image(session.encode_image(image, None)?));
             }
         }
     }
@@ -1731,12 +1731,12 @@ fn rollout(
                         let x1 = rect[2].as_u64().unwrap_or(0) as usize / unit;
                         let y1 = rect[3].as_u64().unwrap_or(0) as usize / unit;
                         let crop = img.crop(x0..x1, y0..y1, unit)?;
-                        session.encode(&l.vision.prepare(&crop)?)?
+                        session.encode_image(&crop, None)?
                     } else if let Some(sq) = p.get("s").and_then(Value::as_array) {
                         let squares: Vec<usize> = sq.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
-                        session.encode(&l.vision.prepare_only(img, &squares)?)?
+                        session.encode_image(img, Some(&squares))?
                     } else {
-                        session.encode(&l.vision.prepare(img)?)?
+                        session.encode_image(img, None)?
                     };
                     session.add(&[Piece::Image(&enc)])?;
                 }
@@ -1980,7 +1980,7 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
     let scale = (dim as f64).powf(-0.5);
 
     let qkv_sample = vit_x.matmul(&qkv_w)?;
-    let (q_s, k_s, _v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
+    let (q_s, k_s, v_s) = engine::cuda::vit_qkv_rope_split(&qkv_sample, &cos, &sin, heads, dim)?;
     let w_sample = q_s.matmul(&k_s.transpose(1, 2)?)?;
     time_op(
         &mut flusher,
@@ -1997,6 +1997,14 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
             Ok(vec![q, k, v])
         },
     )?;
+    if dt == DType::BF16 {
+        time_op(
+            &mut flusher,
+            "vit flash_attn_bf16 [16, 3680, 72]",
+            (4 * heads * n * dim * dt.size_in_bytes()) as f64,
+            &|| Ok(vec![engine::cuda::vit_flash_attn_bf16(&q_s, &k_s, &v_s, scale)?]),
+        )?;
+    }
     time_op(
         &mut flusher,
         "vit softmax_scale [16x3680, 3680]",
@@ -2013,15 +2021,19 @@ fn bench_kernels(device: &str, dtype: &str, iters: usize) -> Result<()> {
         &|| Ok(vec![engine::cuda::vit_heads_to_tokens(&q_s)?]),
     )?;
 
-    // Compare 1 full ViT block (scaled x27 for full 1280 encode): CUDA batched path vs Candle 1-head loop.
+    // Compare 1 full ViT block (scaled x27 for full 1280 encode): CUDA FlashAttn/batched path vs Candle 1-head loop.
     let run_vit_block_cuda = || -> Result<Tensor> {
         let h = engine::cuda::layernorm(&vit_x, &ln_w, &ln_b, 1e-6)?;
         let qkv = h.matmul(&qkv_w)?;
         let (q, k, v) = engine::cuda::vit_qkv_rope_split(&qkv, &cos, &sin, heads, dim)?;
-        let w = q.matmul(&k.transpose(1, 2)?)?;
-        engine::cuda::softmax_scale_inplace(&w, scale)?;
-        let y = w.matmul(&v)?;
-        let attn = engine::cuda::vit_heads_to_tokens(&y)?;
+        let attn = if dt == DType::BF16 {
+            engine::cuda::vit_flash_attn_bf16(&q, &k, &v, scale)?
+        } else {
+            let w = q.matmul(&k.transpose(1, 2)?)?;
+            engine::cuda::softmax_scale_inplace(&w, scale)?;
+            let y = w.matmul(&v)?;
+            engine::cuda::vit_heads_to_tokens(&y)?
+        };
         let x1 = (&vit_x + attn.matmul(&proj_w)?)?;
         let n2 = engine::cuda::layernorm(&x1, &ln_w, &ln_b, 1e-6)?;
         let mlp = n2.matmul(&fc1_w)?.gelu()?.matmul(&fc2_w)?;

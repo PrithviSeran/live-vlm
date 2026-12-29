@@ -548,6 +548,9 @@ impl Vision {
         #[cfg(feature = "cuda")]
         if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
             let (q, k, v) = crate::cuda::vit_qkv_rope_split(&qkv, cos, sin, heads, dim)?;
+            if self.dtype == DType::BF16 && dim <= 128 {
+                return crate::cuda::vit_flash_attn_bf16(&q, &k, &v, scale);
+            }
             let run_chunk = |qh: &Tensor, kh: &Tensor, vh: &Tensor| -> Result<Tensor> {
                 let w = qh.matmul(&kh.transpose(1, 2)?)?;
                 crate::cuda::softmax_scale_inplace(&w, scale)?;
@@ -592,11 +595,47 @@ impl Vision {
     pub fn encode(&self, p: &Patches) -> Result<Tensor> {
         let order = self.order(p.rows, p.cols, p.only.as_deref());
         let n = order.len();
+        let x = Tensor::from_slice(&p.values, (n, p.values.len() / n), &self.device)?.to_dtype(self.dtype)?;
+        self.encode_patches_tensor(x, p.rows, p.cols, &order)
+    }
+
+    /// Directly encodes an `Image` (or a subset of its squares `only`). On CUDA, uploads raw `u8` RGB (8x smaller
+    /// H2D) and patchifies directly on GPU in the model dtype, matching `prepare` + `encode` bit-for-bit.
+    pub fn encode_image(&self, img: &Image, only: Option<&[usize]>) -> Result<Tensor> {
+        ensure!(
+            img.width.is_multiple_of(self.unit()) && img.height.is_multiple_of(self.unit()),
+            "{} x {} is not a multiple of {}",
+            img.width,
+            img.height,
+            self.unit()
+        );
+        if let Some(tokens) = only {
+            let all = (img.width / self.unit()) * (img.height / self.unit());
+            ensure!(tokens.iter().all(|t| *t < all), "a square is outside the image");
+        }
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() && matches!(self.dtype, DType::F32 | DType::BF16) {
+            let (p, frames) = (self.config.patch_size, self.config.temporal_patch_size);
+            let (rows, cols) = (img.height / p, img.width / p);
+            let order = self.order(rows, cols, only);
+            let mut coords = Vec::with_capacity(order.len() * 2);
+            for &(r, c) in &order {
+                coords.push(r as u32);
+                coords.push(c as u32);
+            }
+            let x = crate::cuda::vit_patchify_u8(&img.rgb, &coords, img.width, p, frames, &self.device, self.dtype)?;
+            return self.encode_patches_tensor(x, rows, cols, &order);
+        }
+        let patches = self.cut(img, only.map(|s| s.to_vec()))?;
+        self.encode(&patches)
+    }
+
+    fn encode_patches_tensor(&self, x: Tensor, rows: usize, cols: usize, order: &[(usize, usize)]) -> Result<Tensor> {
+        let n = order.len();
         let (heads, hidden) = (self.config.num_heads, self.config.hidden_size);
         let dim = hidden / heads;
-        let x = Tensor::from_slice(&p.values, (n, p.values.len() / n), &self.device)?.to_dtype(self.dtype)?;
-        let mut x = (self.embed.forward(&x)? + self.place(p.rows, p.cols, &order)?)?;
-        let (cos, sin) = self.rotation(&order)?;
+        let mut x = (self.embed.forward(&x)? + self.place(rows, cols, order)?)?;
+        let (cos, sin) = self.rotation(order)?;
         let scale = (dim as f64).powf(-0.5);
         for b in &self.blocks {
             let attn_out = self.block_attn(b, &x, &cos, &sin, scale)?;
