@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
@@ -28,11 +28,17 @@ const MAX_QUEUED: usize = RATE * 30;
 pub struct PlaybackQueue {
     epoch: AtomicU64,
     inner: Mutex<QueueInner>,
+    /// Lock-free 3-band live speaker output levels (`0.0..=1.0`, stored as `f32::to_bits`) for 3D orb reactivity.
+    voice_low_bits: AtomicU32,
+    voice_mid_bits: AtomicU32,
+    voice_high_bits: AtomicU32,
 }
 
 struct QueueInner {
     samples: VecDeque<f32>,
     fade: VecDeque<f32>,
+    lp_low: f32,
+    lp_mid: f32,
 }
 
 impl PlaybackQueue {
@@ -42,8 +48,22 @@ impl PlaybackQueue {
             inner: Mutex::new(QueueInner {
                 samples: VecDeque::with_capacity(RATE),
                 fade: VecDeque::with_capacity(FADE_SAMPLES),
+                lp_low: 0.0,
+                lp_mid: 0.0,
             }),
+            voice_low_bits: AtomicU32::new(0),
+            voice_mid_bits: AtomicU32::new(0),
+            voice_high_bits: AtomicU32::new(0),
         }
+    }
+
+    /// Returns the latest live speaker output `(low, mid, high)` band energies in `0.0..=1.0`.
+    pub fn voice_levels(&self) -> (f32, f32, f32) {
+        (
+            f32::from_bits(self.voice_low_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.voice_mid_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.voice_high_bits.load(Ordering::Relaxed)),
+        )
     }
 
     /// Enqueues 24 kHz mono samples tagged with `epoch`. Stale epochs (`< current`) are dropped.
@@ -79,21 +99,34 @@ impl PlaybackQueue {
         q.samples.clear();
     }
 
-    /// Pulls `out.len()` samples into the CoreAudio output buffer, filling underruns with silence.
+    /// Pulls `out.len()` samples into the CoreAudio output buffer, filling underruns with silence,
+    /// and updates the lock-free 3-band live voice level meters (zero allocations, real-time safe).
     pub fn drain_into(&self, out: &mut [f32]) {
         let Ok(mut q) = self.inner.try_lock() else {
             out.fill(0.0);
             return;
         };
+        let (mut sum_lo, mut sum_mi, mut sum_hi) = (0.0f32, 0.0f32, 0.0f32);
         for slot in out.iter_mut() {
-            if let Some(s) = q.fade.pop_front() {
-                *slot = s;
-            } else if let Some(s) = q.samples.pop_front() {
-                *slot = s;
-            } else {
-                *slot = 0.0;
-            }
+            let s = q.fade.pop_front().or_else(|| q.samples.pop_front()).unwrap_or(0.0);
+            *slot = s;
+            // Lightweight 1-pole crossover at 24 kHz (~320 Hz low, ~320-2400 Hz mid, >2400 Hz high)
+            q.lp_low += 0.08 * (s - q.lp_low);
+            q.lp_mid += 0.45 * (s - q.lp_mid);
+            let lo = q.lp_low;
+            let mi = q.lp_mid - q.lp_low;
+            let hi = s - q.lp_mid;
+            sum_lo += lo * lo;
+            sum_mi += mi * mi;
+            sum_hi += hi * hi;
         }
+        let n = out.len().max(1) as f32;
+        let low = ((sum_lo / n).sqrt() * 5.2).clamp(0.0, 1.0);
+        let mid = ((sum_mi / n).sqrt() * 6.0).clamp(0.0, 1.0);
+        let high = ((sum_hi / n).sqrt() * 9.5).clamp(0.0, 1.0);
+        self.voice_low_bits.store(low.to_bits(), Ordering::Relaxed);
+        self.voice_mid_bits.store(mid.to_bits(), Ordering::Relaxed);
+        self.voice_high_bits.store(high.to_bits(), Ordering::Relaxed);
     }
 
     #[cfg(test)]

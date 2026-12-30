@@ -122,9 +122,15 @@ impl CanvasOverlay {
             }
         });
 
-        ready_rx
+        if let Err(e) = ready_rx
             .recv_timeout(Duration::from_secs(10))
-            .context("timed out waiting for canvas-overlay ready")??;
+            .context("timed out waiting for canvas-overlay ready")
+            .and_then(|r| r)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
 
         Ok(Self {
             stdin: Mutex::new(stdin),
@@ -204,18 +210,20 @@ impl Drop for CanvasOverlay {
 }
 
 fn find_binary() -> Result<PathBuf> {
-    if let Some(p) = option_env!("CANVAS_OVERLAY_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Ok(pb);
-        }
-    }
+    // Prefer sibling binary next to `mac-client` first so signed `.app` bundles (`Helpers/canvas-overlay`)
+    // always execute their own signed sidecar rather than a developer build-dir path.
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("canvas-overlay");
         if sibling.exists() {
             return Ok(sibling);
+        }
+    }
+    if let Some(p) = option_env!("CANVAS_OVERLAY_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
         }
     }
     bail!("canvas-overlay binary not found (rebuild mac-client with cargo build)");

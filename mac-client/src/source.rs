@@ -54,8 +54,63 @@ pub struct Screen {
     slot: Arc<Slot>,
     size: (usize, usize),
     capture: (usize, usize),
-    filter: SCContentFilter,
+    display_index: usize,
+    filter: Mutex<SCContentFilter>,
     stream: SCStream,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DisplayInfo {
+    pub index: usize,
+    pub display_id: u32,
+    pub name: String,
+    pub w: usize,
+    pub h: usize,
+    pub scale: f32,
+}
+
+/// Non-prompting check for macOS Screen Recording permission.
+pub fn has_screen_permission() -> bool {
+    // Safety: read-only TCC preflight query; does not trigger a system dialog.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Lists available displays via ScreenCaptureKit (returns empty vec if Screen Recording is not granted).
+pub fn list_displays() -> Vec<DisplayInfo> {
+    if !has_screen_permission() {
+        return Vec::new();
+    }
+    let Ok(content) = SCShareableContent::get() else {
+        return Vec::new();
+    };
+    content
+        .displays()
+        .into_iter()
+        .enumerate()
+        .map(|(index, d)| {
+            let w = d.width() as usize;
+            let h = d.height() as usize;
+            let scale = SCContentFilter::create()
+                .with_display(&d)
+                .with_excluding_windows(&[])
+                .build()
+                .ok()
+                .and_then(|f| screencapturekit::shareable_content::SCShareableContentInfo::for_filter(&f))
+                .map_or(2.0, |info| info.point_pixel_scale());
+            DisplayInfo {
+                index,
+                display_id: d.display_id(),
+                name: if index == 0 {
+                    format!("Primary Display ({w}×{h})")
+                } else {
+                    format!("Display {} ({w}×{h})", index + 1)
+                },
+                w,
+                h,
+                scale,
+            }
+        })
+        .collect()
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -192,8 +247,19 @@ impl Screen {
     /// captured too, and what it picks up is sent there. When `max_width > 0`, ScreenCaptureKit downscales frames on
     /// the Apple GPU while preserving aspect ratio.
     pub fn start(start: Instant, index: usize, max_width: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
-        // Safety: takes no arguments and only reports a setting. It does not show a prompt.
-        if !unsafe { CGPreflightScreenCaptureAccess() } {
+        Self::start_with_excluded(start, index, max_width, sound, &[])
+    }
+
+    /// Starts screen capture while explicitly excluding `excluded_window_ids` (e.g. `LiveVLM.app`'s floating
+    /// Control Panel and Activity Drawer) from `SCContentFilter` so the UI never creates visual self-feedback.
+    pub fn start_with_excluded(
+        start: Instant,
+        index: usize,
+        max_width: usize,
+        sound: Option<mpsc::Sender<Vec<f32>>>,
+        excluded_window_ids: &[u32],
+    ) -> Result<Self> {
+        if !has_screen_permission() {
             bail!("no Screen Recording permission. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, for the app this was started from");
         }
         let content = SCShareableContent::get()?;
@@ -207,7 +273,15 @@ impl Screen {
         } else {
             size
         };
-        let filter = SCContentFilter::create().with_display(&display).with_excluding_windows(&[]).build()?;
+        let all_windows = content.windows();
+        let excl_refs: Vec<_> = all_windows
+            .iter()
+            .filter(|w| excluded_window_ids.contains(&w.window_id()))
+            .collect();
+        let filter = SCContentFilter::create()
+            .with_display(&display)
+            .with_excluding_windows(&excl_refs)
+            .build()?;
         let slot = Arc::new(Slot::default());
         let settings = settings(cap)?.with_fps(30).with_captures_microphone(sound.is_some())?;
         let mut stream = SCStream::new(&filter, &settings)?;
@@ -216,7 +290,29 @@ impl Screen {
             stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
         }
         stream.start_capture()?;
-        Ok(Self { slot, size, capture: cap, filter, stream })
+        Ok(Self { slot, size, capture: cap, display_index: index, filter: Mutex::new(filter), stream })
+    }
+
+    /// Dynamically updates excluded window IDs (e.g. when `LiveVLM.app` opens/closes its Activity Drawer)
+    /// without restarting the ScreenCaptureKit stream.
+    pub fn update_excluded_windows(&self, excluded_window_ids: &[u32]) -> Result<()> {
+        let content = SCShareableContent::get()?;
+        let displays = content.displays();
+        let Some(display) = displays.into_iter().nth(self.display_index) else {
+            return Ok(());
+        };
+        let all_windows = content.windows();
+        let excl_refs: Vec<_> = all_windows
+            .iter()
+            .filter(|w| excluded_window_ids.contains(&w.window_id()))
+            .collect();
+        let new_filter = SCContentFilter::create()
+            .with_display(&display)
+            .with_excluding_windows(&excl_refs)
+            .build()?;
+        self.stream.update_content_filter(&new_filter)?;
+        *self.filter.lock().unwrap() = new_filter;
+        Ok(())
     }
 
     /// Captures a sharp native Retina sub-rectangle via `SCScreenshotManager::capture_sample_buffer` for an
@@ -290,8 +386,10 @@ impl Screen {
             .with_pixel_format(PixelFormat::BGRA)
             .with_shows_cursor(false);
 
-        let sample = SCScreenshotManager::capture_sample_buffer(&self.filter, &cfg)
+        let filter = self.filter.lock().unwrap();
+        let sample = SCScreenshotManager::capture_sample_buffer(&filter, &cfg)
             .map_err(|e| anyhow::anyhow!("SCScreenshotManager zoom capture failed: {e}"))?;
+        drop(filter);
         let buffer = sample.pixel_buffer().context("zoom capture returned no pixel buffer")?;
         let pixels = buffer.lock(CVPixelBufferLockFlags::READ_ONLY).map_err(|e| anyhow::anyhow!("lock zoom buffer: {e:?}"))?;
         let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());

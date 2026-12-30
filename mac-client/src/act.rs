@@ -59,8 +59,22 @@ const KEY_CTRL: u16 = 0x3B;
 
 static DRAG_EVENT_NUM: AtomicI64 = AtomicI64::new(1);
 static ACTING: AtomicBool = AtomicBool::new(false);
+static EMERGENCY_ABORT: AtomicBool = AtomicBool::new(false);
 static LAST_ACT_END_MS: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Sets or clears the process-wide emergency-stop abort flag checked inside `apply_set_keys`
+/// (under `HELD_KEYS`) and inside multi-step `perform` loops (`Drag`, `Type`, `HoldKey`).
+pub fn set_emergency_abort(aborted: bool) {
+    EMERGENCY_ABORT.store(aborted, Ordering::SeqCst);
+    if aborted {
+        release_all_held_keys();
+    }
+}
+
+pub fn is_emergency_aborted() -> bool {
+    EMERGENCY_ABORT.load(Ordering::SeqCst)
+}
 
 #[derive(Default)]
 struct HeldKeyState {
@@ -88,6 +102,12 @@ fn diff_keycodes(current: &[u16], desired: &[u16]) -> (Vec<u16>, Vec<u16>) {
 /// Immediately releases any keys currently held by `Action::SetKeys`. Safe and fast no-op if none are held.
 pub fn release_all_held_keys() {
     let _ = apply_set_keys(&[]);
+}
+
+/// Returns the number of currently held non-modifier + modifier keys (for UI telemetry).
+pub fn held_key_count() -> usize {
+    let st = held_keys_lock().lock().unwrap();
+    st.main.len() + st.modifiers.len()
 }
 
 /// Auto-releases held keys if no `set_keys` update has arrived within `max_idle` (prevents stuck keys on stalls).
@@ -140,6 +160,9 @@ fn apply_set_keys(keys: &[String]) -> Result<()> {
     }
 
     let mut st = held_keys_lock().lock().unwrap();
+    if !keys.is_empty() && is_emergency_aborted() {
+        bail!("paused by user (emergency stop)");
+    }
     if st.main == target_main && st.flags == target_flags {
         if !st.main.is_empty() || !st.modifiers.is_empty() {
             st.last_updated = Some(Instant::now());
@@ -325,10 +348,15 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+/// Non-prompting check for macOS Accessibility permission.
+pub fn has_access() -> bool {
+    // Safety: read-only system trust query.
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// Verifies macOS Accessibility permission so `CGEventPost` is allowed to drive mouse & keyboard.
 pub fn check_access() -> Result<()> {
-    // Safety: read-only system trust query.
-    if !unsafe { AXIsProcessTrusted() } {
+    if !has_access() {
         bail!("no Accessibility permission. Allow it in System Settings > Privacy & Security > Accessibility, for the app/terminal this was started from");
     }
     Ok(())
@@ -503,6 +531,29 @@ unsafe extern "C" fn takeover_callback(_proxy: *mut c_void, kind: u32, event: CG
     event
 }
 
+type TakeoverHandler = Box<dyn Fn(f64, &'static str) + Send + 'static>;
+static TAKEOVER_HANDLER: OnceLock<Mutex<Option<(Instant, TakeoverHandler)>>> = OnceLock::new();
+static TAKEOVER_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Registers (or clears when `None`) the active passive human-takeover callback on a single shared
+/// background `CGEventTap` thread (avoids spawning duplicate `CFRunLoop` threads across reconnects).
+pub fn set_takeover_handler(handler: Option<(Instant, TakeoverHandler)>) {
+    let slot = TAKEOVER_HANDLER.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = handler;
+    if slot.lock().unwrap().is_some() {
+        TAKEOVER_STARTED.get_or_init(|| {
+            spawn_takeover_monitor(Instant::now(), |_at, label| {
+                if let Some(m) = TAKEOVER_HANDLER.get()
+                    && let Ok(guard) = m.lock()
+                    && let Some((start, cb)) = guard.as_ref()
+                {
+                    cb(start.elapsed().as_secs_f64(), label);
+                }
+            });
+        });
+    }
+}
+
 /// Starts a best-effort passive `CGEventTap` thread that reports physical user mouse/keyboard input for trace
 /// debugging. Silently no-ops if Accessibility permission is not granted.
 pub fn spawn_takeover_monitor(start: Instant, on_input: impl Fn(f64, &'static str) + Send + 'static) {
@@ -620,6 +671,10 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
             let steps = 20;
             let mut prev = pa;
             for i in 1..=steps {
+                if is_emergency_aborted() {
+                    let _ = post_mouse_ext(LEFT_UP, prev, BTN_LEFT, Some(1), Some(ev_num), None);
+                    bail!("drag aborted by emergency stop");
+                }
                 let t = i as f64 / steps as f64;
                 let pt = CGPoint { x: pa.x + (pb.x - pa.x) * t, y: pa.y + (pb.y - pa.y) * t };
                 let dx = (pt.x - prev.x).round() as i64;
@@ -643,6 +698,9 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
         Action::Type(text) => {
             release_all_held_keys();
             for ch in text.chars() {
+                if is_emergency_aborted() {
+                    bail!("typing aborted by emergency stop");
+                }
                 if let Some((code, flags)) = ascii_key(ch) {
                     post_key(code, true, flags)?;
                     sleep(Duration::from_millis(8));
@@ -707,19 +765,31 @@ pub fn perform(action: &Action, picture: (usize, usize), capture: (usize, usize)
                 sleep(Duration::from_millis(15));
             }
             // Press all main keys down together (supports simultaneous movement like `["w", "d"]` in games),
-            // hold for `duration_ms` (or 35 ms for a crisp tap), then release all in reverse order.
+            // hold for `duration_ms` (or 35 ms for a crisp tap) in 20 ms chunks so Emergency Stop aborts immediately.
             for &code in &main_keys {
                 post_key(code, true, flags)?;
             }
-            sleep(Duration::from_millis(hold_ms.unwrap_or(35)));
+            let total_ms = hold_ms.unwrap_or(35);
+            let mut waited = 0u64;
+            while waited < total_ms {
+                if is_emergency_aborted() {
+                    break;
+                }
+                let step = (total_ms - waited).min(20);
+                sleep(Duration::from_millis(step));
+                waited += step;
+            }
             for &code in main_keys.iter().rev() {
-                post_key(code, false, flags)?;
+                let _ = post_key(code, false, flags);
             }
             sleep(Duration::from_millis(15));
             for &(mod_code, bit) in modifiers.iter().rev() {
                 active &= !bit;
-                post_flags(mod_code, active)?;
+                let _ = post_flags(mod_code, active);
                 sleep(Duration::from_millis(15));
+            }
+            if is_emergency_aborted() {
+                bail!("key hold aborted by emergency stop");
             }
             // Spotlight (Cmd+Space) and App Switcher (Cmd+Tab) need extra settle time before next capture.
             let settle_ms = if hold_ms.is_some() {

@@ -78,7 +78,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
 
         let cfg = WKWebViewConfiguration()
         cfg.userContentController = ucc
-        cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        if CommandLine.arguments.contains("--debug-inspector") {
+            cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
 
         webView = WKWebView(frame: NSRect(origin: .zero, size: frame.size), configuration: cfg)
         webView.autoresizingMask = [.width, .height]
@@ -96,9 +98,21 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
             hitTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
                 self?.updateHitTesting()
             }
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleScreenParametersChanged),
+                name: NSApplication.didChangeScreenParametersNotification,
+                object: nil
+            )
         }
 
         startStdinLoop()
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        let screen = targetScreen()
+        panel.setFrame(screen.frame, display: true)
+        webView.frame = NSRect(origin: .zero, size: screen.frame.size)
     }
 
     private func updateHitTesting() {
@@ -238,6 +252,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
 <!DOCTYPE html>
 <html>
 <head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; img-src data: blob:;">
 <meta charset="utf-8">
 <style>
   :root {

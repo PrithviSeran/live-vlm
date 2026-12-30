@@ -26,10 +26,12 @@
 
 mod act;
 mod canvas;
+mod control;
 mod local_tts;
 mod measure;
 mod play;
 mod source;
+mod transport;
 
 use anyhow::{Context, Result, bail};
 use canvas::CanvasOverlay;
@@ -38,16 +40,16 @@ use engine::patches::UNIT;
 use engine::recorder::encode_png;
 use engine::stream::Out;
 use engine::hear::{CHUNK, RATE, to_bytes, wav};
-use engine::wire::{Sender, ToEngine, receive, send};
+use engine::wire::{Sender, ToEngine};
 use local_tts::LocalVoice;
 use play::{AudioIo, PlaybackQueue};
 use source::{Made, Screen, Source, TestScreen};
 use std::io::{BufRead, Write};
-use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use transport::{ConnectOptions, TransportWriter};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -67,7 +69,15 @@ fn main() -> Result<()> {
     let mut local_voice_spec: Option<String> = None;
     let mut speaker = "fantine".to_string();
     let mut record_audio: Option<PathBuf> = None;
+    let mut control_stdio = false;
+    let mut url: Option<String> = None;
+    let mut jwt: Option<String> = None;
+    let mut spki_sha256: Option<String> = None;
     while let Some(a) = args.next() {
+        if a == "--control-stdio" {
+            control_stdio = true;
+            continue;
+        }
         if a == "--act" {
             execute = true;
             continue;
@@ -109,8 +119,14 @@ fn main() -> Result<()> {
             }
             "--speaker" => speaker = value,
             "--record-audio" => record_audio = Some(PathBuf::from(value)),
+            "--url" => url = Some(value),
+            "--jwt" => jwt = Some(value),
+            "--spki-sha256" => spki_sha256 = Some(value),
             _ => bail!("unknown option {a}"),
         }
+    }
+    if control_stdio {
+        return control::run();
     }
     let start = Instant::now();
     let (to_engine, sounds) = mpsc::channel::<Vec<f32>>();
@@ -169,8 +185,13 @@ fn main() -> Result<()> {
         }
     }
     let _held_keys_guard = HeldKeysGuard;
-    let stream = TcpStream::connect(("127.0.0.1", port)).context("the engine is not running")?;
-    stream.set_nodelay(true)?;
+    let connect_opts = ConnectOptions {
+        url: url.unwrap_or_else(|| format!("tcp://127.0.0.1:{port}")),
+        jwt,
+        spki_sha256,
+        connect_timeout: Duration::from_secs(15),
+    };
+    let (writer, mut incoming) = transport::connect(&connect_opts).context("the engine is not running")?;
     let (width, height) = source.size();
     let cap_init = source.capture_size();
     println!(
@@ -181,7 +202,7 @@ fn main() -> Result<()> {
     );
 
     let line = Line {
-        stream: Arc::new(Mutex::new(stream.try_clone()?)),
+        writer: writer.clone(),
         open: Mutex::new(""),
         start,
         dims: Mutex::new(((cap_init.0.next_multiple_of(UNIT), cap_init.1.next_multiple_of(UNIT)), cap_init)),
@@ -201,7 +222,7 @@ fn main() -> Result<()> {
             if let Some(lv) = &l.local_voice {
                 lv.clear_dup_guard();
             }
-            let _ = send(&mut *l.stream.lock().unwrap(), &ToEngine::CanvasEvent { at, id, event, data }, &[]);
+            let _ = l.writer.send_msg(&ToEngine::CanvasEvent { at, id, event, data }, &[]);
         })?;
         let (pic, cap) = *line.dims.lock().unwrap();
         let _ = overlay.update_dims(pic, cap, (width, height));
@@ -210,26 +231,25 @@ fn main() -> Result<()> {
     }
     // The engine says when it is ready, which may be a while if it is busy with someone else. It keeps its own clock:
     // this says what ours shows, so that it can tell when our pictures were taken.
-    let mut incoming = std::io::BufReader::new(stream.try_clone()?);
-    if receive::<Out>(&mut incoming)?.0 != Out::Hello {
+    if incoming.recv_msg::<Out>()?.0 != Out::Hello {
         bail!("the engine did not start by saying it is ready");
     }
     if line.local_voice.is_some() {
-        send(&mut *line.stream.lock().unwrap(), &ToEngine::VoiceMode { enabled: true }, &[])?;
+        line.writer.send_msg(&ToEngine::VoiceMode { enabled: true }, &[])?;
     }
     if enable_canvas {
-        send(&mut *line.stream.lock().unwrap(), &ToEngine::CanvasMode { enabled: true }, &[])?;
+        line.writer.send_msg(&ToEngine::CanvasMode { enabled: true }, &[])?;
     }
     if line.is_screen {
-        send(&mut *line.stream.lock().unwrap(), &ToEngine::NativeZoom { enabled: true }, &[])?;
+        line.writer.send_msg(&ToEngine::NativeZoom { enabled: true }, &[])?;
     }
-    send(&mut *line.stream.lock().unwrap(), &ToEngine::Clock { at: line.now() }, &[])?;
+    line.writer.send_msg(&ToEngine::Clock { at: line.now() }, &[])?;
 
     let disconnected = Arc::new(AtomicBool::new(false));
     let l = line.clone();
     let disc = disconnected.clone();
     std::thread::spawn(move || {
-        while let Ok((out, _payload)) = receive::<Out>(&mut incoming) {
+        while let Ok((out, _payload)) = incoming.recv_msg::<Out>() {
             if l.act(out, width, height).is_err() {
                 break;
             }
@@ -257,14 +277,14 @@ fn main() -> Result<()> {
     if kind == "screen" {
         let l = line.clone();
         act::spawn_takeover_monitor(start, move |at, input_kind| {
-            let _ = send(&mut *l.stream.lock().unwrap(), &ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
+            let _ = l.writer.send_msg(&ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
         });
     }
     // Sound goes out as it comes in, 80 ms at a time or less, on the same connection as the screen.
     let l = line.clone();
     std::thread::spawn(move || {
         for piece in sounds {
-            if send(&mut *l.stream.lock().unwrap(), &ToEngine::Sound, &to_bytes(&piece)).is_err() {
+            if l.writer.send_msg(&ToEngine::Sound, &to_bytes(&piece)).is_err() {
                 break;
             }
         }
@@ -319,7 +339,7 @@ fn main() -> Result<()> {
         let app = if kind == "screen" { act::active_app() } else { None };
         let Some((message, pixels, update)) = sender.prepare_frame(at, &image, false, app)? else { continue };
         let size = pixels.len();
-        send(&mut *line.stream.lock().unwrap(), &message, &pixels)?;
+        line.writer.send_msg(&message, &pixels)?;
         next = start.elapsed().as_secs_f64() + 1.0 / fps;
         // The first frame is the whole screen, and is reported by itself.
         if first.is_none() {
@@ -335,7 +355,7 @@ fn main() -> Result<()> {
             writeln!(log, "{:.3} frame {} {},{}", began + at, update.squares.len(), by.0, by.1)?;
         }
     }
-    stream.shutdown(Shutdown::Both)?;
+    writer.shutdown();
     let Some((whole, size, began)) = first else {
         println!("no picture of the screen arrived");
         return Ok(());
@@ -361,7 +381,7 @@ fn main() -> Result<()> {
 
 /// The connection, and what is being shown of the model's turn.
 struct Line {
-    stream: Arc<Mutex<TcpStream>>,
+    writer: TransportWriter,
     /// The line being printed as the model writes it: its words, its thinking, or none.
     open: Mutex<&'static str>,
     start: Instant,
@@ -392,7 +412,7 @@ impl Line {
             Some(w) => ToEngine::Heard(w.into()),
             None => ToEngine::Typed(text.into()),
         };
-        send(&mut *self.stream.lock().unwrap(), &message, &[])
+        self.writer.send_msg(&message, &[])
     }
 
     /// Shows what the model writes as it writes it, and answers for each action. Nothing here judges anything: what
@@ -442,11 +462,10 @@ impl Line {
         }
         match out {
             Out::Zoom { id, box_1000 } => {
-                // Run SCScreenshotManager off the TCP reader thread so barge-in `Out::StopSound` / `Out::Word` never stall,
-                // while locking the shared `Arc<Mutex<TcpStream>>` when writing the reply so wire frames never interleave.
+                // Run SCScreenshotManager off the reader thread so barge-in `Out::StopSound` / `Out::Word` never stall.
                 let (picture, capture) = *self.dims.lock().unwrap();
                 let source = self.source.clone();
-                let stream = self.stream.clone();
+                let writer = self.writer.clone();
                 std::thread::spawn(move || {
                     match source.capture_native_zoom(box_1000, picture, capture) {
                         Some(Ok((img, exact_box))) => match encode_png(&img) {
@@ -455,22 +474,21 @@ impl Line {
                                     "[{now:7.2}] ZOOM (native Retina): {}x{} for {:?}",
                                     img.width, img.height, exact_box
                                 );
-                                let _ = send(
-                                    &mut *stream.lock().unwrap(),
+                                let _ = writer.send_msg(
                                     &ToEngine::ZoomImage { id, width: img.width, height: img.height, box_1000: exact_box },
                                     &png,
                                 );
                             }
                             Err(e) => {
-                                let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("encode zoom PNG: {e:#}") }, &[]);
+                                let _ = writer.send_msg(&ToEngine::Refused { id, why: format!("encode zoom PNG: {e:#}") }, &[]);
                             }
                         },
                         Some(Err(e)) => {
                             println!("[{now:7.2}] ZOOM native capture failed (engine fallback): {e:#}");
-                            let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[]);
+                            let _ = writer.send_msg(&ToEngine::Refused { id, why: format!("{e:#}") }, &[]);
                         }
                         None => {
-                            let _ = send(&mut *stream.lock().unwrap(), &ToEngine::Refused { id, why: "native zoom unavailable on test source".into() }, &[]);
+                            let _ = writer.send_msg(&ToEngine::Refused { id, why: "native zoom unavailable on test source".into() }, &[]);
                         }
                     }
                 });
@@ -486,17 +504,17 @@ impl Line {
                             match cv.draw(draw_spec) {
                                 Ok(output) => {
                                     let active_app = if self.is_screen { act::active_app() } else { None };
-                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
+                                    self.writer.send_msg(&ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
                                 }
                                 Err(e) => {
                                     println!("[{now:7.2}] CANVAS FAILED: {e:#}");
-                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                                    self.writer.send_msg(&ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
                                 }
                             }
                         } else {
                             println!("[{now:7.2}] would {} (pass --canvas to enable overlay)", describe(&action, picture, capture, (width, height)));
                             let active_app = if self.is_screen { act::active_app() } else { None };
-                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
+                            self.writer.send_msg(&ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
                         }
                     }
                     Action::Canvas(op_spec) => {
@@ -507,17 +525,17 @@ impl Line {
                             match cv.exec(op_spec) {
                                 Ok(output) => {
                                     let active_app = if self.is_screen { act::active_app() } else { None };
-                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
+                                    self.writer.send_msg(&ToEngine::Performed { id, at: self.now(), active_app, output }, &[])?;
                                 }
                                 Err(e) => {
                                     println!("[{now:7.2}] CANVAS FAILED: {e:#}");
-                                    send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                                    self.writer.send_msg(&ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
                                 }
                             }
                         } else {
                             println!("[{now:7.2}] would {} (pass --canvas to enable overlay)", describe(&action, picture, capture, (width, height)));
                             let active_app = if self.is_screen { act::active_app() } else { None };
-                            send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
+                            self.writer.send_msg(&ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
                         }
                     }
                     _ if self.execute => {
@@ -525,18 +543,18 @@ impl Line {
                         match act::perform(&action, picture, capture, (width, height)) {
                             Ok(()) => {
                                 let active_app = if self.is_screen { act::active_app() } else { None };
-                                send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: self.now(), active_app, output: None }, &[])?;
+                                self.writer.send_msg(&ToEngine::Performed { id, at: self.now(), active_app, output: None }, &[])?;
                             }
                             Err(e) => {
                                 println!("[{now:7.2}] ACT FAILED: {e:#}");
-                                send(&mut *self.stream.lock().unwrap(), &ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
+                                self.writer.send_msg(&ToEngine::Refused { id, why: format!("{e:#}") }, &[])?;
                             }
                         }
                     }
                     _ => {
                         println!("[{now:7.2}] would {}", describe(&action, picture, capture, (width, height)));
                         let active_app = if self.is_screen { act::active_app() } else { None };
-                        send(&mut *self.stream.lock().unwrap(), &ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
+                        self.writer.send_msg(&ToEngine::Performed { id, at: now, active_app, output: None }, &[])?;
                     }
                 }
             }
@@ -577,7 +595,7 @@ impl Line {
 
 /// In screen points, as a real client would use them. The model's positions are shares of the padded picture it was
 /// sent, scaled from the active capture dimensions onto the display's logical points.
-fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> String {
+pub(crate) fn describe(action: &Action, picture: (usize, usize), capture: (usize, usize), logical: (usize, usize)) -> String {
     let at = |p: &(u16, u16)| {
         let (x, y) = act::map_point(*p, picture, capture, logical);
         format!("{:.0}, {:.0}", x, y)

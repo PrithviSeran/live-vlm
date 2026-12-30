@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>LiveVLM</string>
+    <key>CFBundleExecutable</key>
+    <string>LiveVLM</string>
+    <key>CFBundleIdentifier</key>
+    <string>ai.livevlm.mac</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>LiveVLM</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>LiveVLM uses your microphone for real-time voice interaction with hardware echo cancellation.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>LiveVLM captures your screen so the assistant can see what you are working on and help in real time.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>LiveVLM uses Accessibility events when Live Control is enabled to click, type, and interact on your behalf.</string>
+</dict>
+</plist>

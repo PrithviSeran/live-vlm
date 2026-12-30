@@ -52,6 +52,8 @@ pub struct LocalVoice {
     state: Mutex<State>,
     playback: Arc<PlaybackQueue>,
     child: Mutex<Option<Child>>,
+    speaker: String,
+    model_spec: String,
 }
 
 impl LocalVoice {
@@ -81,28 +83,57 @@ impl LocalVoice {
         let stdout = child.stdout.take().context("missing worker stdout")?;
         let stderr = child.stderr.take().context("missing worker stderr")?;
 
-        // Wait for `READY` line on stderr (includes speaker KV caching + 2 warmup generations).
-        let mut err_reader = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = err_reader.read_line(&mut line)?;
-            if n == 0 {
-                bail!("local {BACKEND_NAME} worker exited before READY");
+        // Guard child so any error or timeout before `from_sink` kills & reaps the Python worker.
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
-            if line.trim() == "READY" {
-                break;
-            }
-            eprint!("[local-tts] {line}");
         }
-        // Keep draining worker stderr so it never blocks on pipe buffers.
+        let mut child_guard = ChildGuard(Some(child));
+
+        // Wait up to 45 s for `READY` line on stderr (includes speaker KV caching + 2 warmup generations).
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         std::thread::spawn(move || {
-            let mut l = String::new();
-            while err_reader.read_line(&mut l).unwrap_or(0) > 0 {
-                eprint!("[local-tts] {l}");
-                l.clear();
+            let mut err_reader = BufReader::new(stderr);
+            let mut line = String::new();
+            let mut ready = false;
+            loop {
+                line.clear();
+                match err_reader.read_line(&mut line) {
+                    Ok(0) => {
+                        if !ready {
+                            let _ = ready_tx.send(Err(anyhow::anyhow!(
+                                "local {BACKEND_NAME} worker exited before READY"
+                            )));
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        if !ready && line.trim() == "READY" {
+                            ready = true;
+                            let _ = ready_tx.send(Ok(()));
+                        } else {
+                            eprint!("[local-tts] {line}");
+                        }
+                    }
+                    Err(e) => {
+                        if !ready {
+                            let _ = ready_tx.send(Err(e.into()));
+                        }
+                        break;
+                    }
+                }
             }
         });
+        match ready_rx.recv_timeout(Duration::from_secs(45)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => bail!("local {BACKEND_NAME} worker timed out waiting for READY (45 s)"),
+        }
 
         let epoch = Arc::new(AtomicU64::new(1));
         let ep_rx = epoch.clone();
@@ -133,7 +164,14 @@ impl LocalVoice {
             }
         });
 
-        Ok(Self::from_sink(Box::new(stdin), epoch, playback, Some(child)))
+        Ok(Self::from_sink(
+            Box::new(stdin),
+            epoch,
+            playback,
+            child_guard.0.take(),
+            speaker.to_string(),
+            model_spec.to_string(),
+        ))
     }
 
     fn from_sink(
@@ -141,6 +179,8 @@ impl LocalVoice {
         epoch: Arc<AtomicU64>,
         playback: Arc<PlaybackQueue>,
         child: Option<Child>,
+        speaker: String,
+        model_spec: String,
     ) -> Self {
         Self {
             epoch,
@@ -157,11 +197,29 @@ impl LocalVoice {
             }),
             playback,
             child: Mutex::new(child),
+            speaker,
+            model_spec,
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         BACKEND_NAME
+    }
+
+    pub fn speaker(&self) -> &str {
+        &self.speaker
+    }
+
+    pub fn model_spec(&self) -> &str {
+        &self.model_spec
+    }
+
+    /// Synthesizes a short one-off voice preview line immediately (cancelling any prior playback).
+    pub fn speak_preview(&self, text: &str) {
+        self.cancel("typed");
+        let mut st = self.state.lock().unwrap();
+        self.dispatch_sentence(&mut st, text);
+        st.started_speaking = false;
     }
 
     /// Feeds streamed `Out::Say` text from Qwen4.
@@ -315,6 +373,19 @@ fn send_json(stdin: &mut dyn Write, line: &str) -> Result<()> {
 }
 
 fn find_script(name: &str) -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        // Inside `LiveVLM.app/Contents/Helpers/mac-client`, look in `../Resources/<name>`.
+        let bundle_res = dir.join("../Resources").join(name);
+        if bundle_res.exists() {
+            return Ok(bundle_res);
+        }
+        let sibling = dir.join(name);
+        if sibling.exists() {
+            return Ok(sibling);
+        }
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
     if manifest_dir.exists() {
         return Ok(manifest_dir);
@@ -327,6 +398,20 @@ fn find_script(name: &str) -> Result<PathBuf> {
 }
 
 fn find_python() -> PathBuf {
+    if let Ok(env_py) = std::env::var("LIVEVLM_TTS_PYTHON") {
+        let p = PathBuf::from(env_py);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("../Resources/tts-runtime/bin/python3");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
     let manifest_venv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python");
     if manifest_venv.exists() {
         return manifest_venv;
@@ -451,6 +536,8 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             Arc::new(PlaybackQueue::new()),
             None,
+            "fantine".into(),
+            "pocket".into(),
         );
         (lv, sink)
     }
