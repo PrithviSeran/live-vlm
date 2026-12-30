@@ -164,7 +164,7 @@ final class SessionCapsuleButton: NSView {
     private var isPressed = false
     private var isFilledStyle = true
 
-    override init(frame frameRect: NSRect) {
+    init(frame frameRect: NSRect, fontSize: CGFloat = 12.5, showRim: Bool = true) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -173,33 +173,36 @@ final class SessionCapsuleButton: NSView {
         bgLayer.cornerRadius = bounds.height / 2
         layer?.addSublayer(bgLayer)
 
-        // Specular glass rim highlight along top edge
-        rimLayer.frame = bounds
-        rimLayer.colors = [
-            NSColor.white.withAlphaComponent(0.38).cgColor,
-            NSColor.white.withAlphaComponent(0.06).cgColor,
-        ]
-        rimLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
-        rimLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
-        rimMask.lineWidth = 1.0
-        rimMask.fillColor = NSColor.clear.cgColor
-        rimMask.strokeColor = NSColor.white.cgColor
-        rimMask.path = CGPath(
-            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-            cornerWidth: bounds.height / 2,
-            cornerHeight: bounds.height / 2,
-            transform: nil
-        )
-        rimLayer.mask = rimMask
-        layer?.addSublayer(rimLayer)
+        if showRim {
+            // Specular glass rim highlight along top edge
+            rimLayer.frame = bounds
+            rimLayer.colors = [
+                NSColor.white.withAlphaComponent(0.38).cgColor,
+                NSColor.white.withAlphaComponent(0.06).cgColor,
+            ]
+            rimLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+            rimLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+            rimMask.lineWidth = 1.0
+            rimMask.fillColor = NSColor.clear.cgColor
+            rimMask.strokeColor = NSColor.white.cgColor
+            rimMask.path = CGPath(
+                roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                cornerWidth: bounds.height / 2,
+                cornerHeight: bounds.height / 2,
+                transform: nil
+            )
+            rimLayer.mask = rimMask
+            layer?.addSublayer(rimLayer)
+        }
 
-        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
         label.alignment = .center
         label.isBezeled = false
         label.drawsBackground = false
         label.isEditable = false
         label.isSelectable = false
-        label.frame = NSRect(x: 8, y: (bounds.height - 17) / 2, width: bounds.width - 16, height: 17)
+        let labelH = ceil(fontSize * 1.35)
+        label.frame = NSRect(x: 6, y: (bounds.height - labelH) / 2, width: bounds.width - 12, height: labelH)
         addSubview(label)
 
         applyVisualStyle(animated: false)
@@ -319,8 +322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panelWidth: CGFloat = 224
     private let panelHeight: CGFloat = 266
     private let floatingOrbSize: CGFloat = 88
-    private let floatingMenuWidth: CGFloat = 148
-    private let floatingMenuHeight: CGFloat = 48
+    private let floatingMenuWidth: CGFloat = 104
+    private let floatingMenuHeight: CGFloat = 30
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -527,7 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         holder.wantsLayer = true
         holder.layer?.backgroundColor = NSColor.clear.cgColor
 
-        let btn = SessionCapsuleButton(frame: NSRect(x: 7, y: 7, width: floatingMenuWidth - 14, height: floatingMenuHeight - 14))
+        let btn = SessionCapsuleButton(frame: NSRect(origin: .zero, size: size), fontSize: 11.5, showRim: false)
         btn.setTitle("End Session", filled: false)
         btn.onClick = { [weak self] in
             self?.handleFloatingOrbEndSession()
@@ -574,7 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? NSScreen.screens.first
         let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let gap: CGFloat = 10
+        let gap: CGFloat = 8
         let x = min(max(orbFrame.midX - floatingMenuWidth / 2, vis.minX + 10), vis.maxX - floatingMenuWidth - 10)
         let aboveY = orbFrame.maxY + gap
         let belowY = orbFrame.minY - floatingMenuHeight - gap
