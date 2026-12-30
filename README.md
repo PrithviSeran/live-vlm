@@ -1,4 +1,8 @@
-# live-vlm
+<p align="center">
+  <img src="assets/logo.png" alt="live-vlm" width="128" height="128" />
+</p>
+
+<h1 align="center">live-vlm</h1>
 
 An open-source, standalone Rust inference engine and streaming runtime for **local, live, full-duplex multimodal AI** — watching continuous video/screen streams, listening continuously to speech, speaking back locally with hardware AEC barge-in, and acting or drawing directly on screen in real time.
 
