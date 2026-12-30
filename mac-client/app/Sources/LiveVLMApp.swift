@@ -14,10 +14,11 @@ final class FloatingOrbPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Circular hover / click-to-end / drag-to-reposition interaction surface for the floating Metal orb widget.
+/// Circular hover / click-for-options / drag-to-reposition interaction surface for the floating Metal orb widget.
 final class FloatingOrbInteractionView: NSView {
     var onClick: (() -> Void)?
     var onRightClick: ((NSEvent) -> Void)?
+    var onDragStarted: (() -> Void)?
     var onDragFinished: ((NSPoint) -> Void)?
     weak var scaleTarget: NSView?
 
@@ -30,7 +31,7 @@ final class FloatingOrbInteractionView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        toolTip = "Click to end session · Drag to move"
+        toolTip = "Click for options · Drag to move"
     }
 
     required init?(coder: NSCoder) {
@@ -88,6 +89,7 @@ final class FloatingOrbInteractionView: NSView {
             didDrag = true
             isPressed = false
             applyHoverScale()
+            onDragStarted?()
         }
         if didDrag {
             let proposed = NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy)
@@ -303,6 +305,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stageOrb: OrbMetalView!
     private var floatingOrbPanel: FloatingOrbPanel!
     private var floatingOrb: OrbMetalView!
+    private var floatingMenuPanel: FloatingOrbPanel!
+    private var floatingMenuOutsideMonitor: Any?
+    private var floatingMenuClosing = false
     private var floatingOrbVisible = false
     private var floatingOrbClosing = false
     private var actionButton: SessionCapsuleButton!
@@ -314,6 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panelWidth: CGFloat = 224
     private let panelHeight: CGFloat = 266
     private let floatingOrbSize: CGFloat = 88
+    private let floatingMenuWidth: CGFloat = 148
+    private let floatingMenuHeight: CGFloat = 48
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -461,10 +468,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let interact = FloatingOrbInteractionView(frame: NSRect(origin: .zero, size: size))
         interact.scaleTarget = holder
         interact.onClick = { [weak self] in
-            self?.handleFloatingOrbEndSession()
+            self?.toggleFloatingMenu()
         }
         interact.onRightClick = { [weak self] ev in
+            self?.closeFloatingMenu()
             self?.showContextMenu(from: ev)
+        }
+        interact.onDragStarted = { [weak self] in
+            self?.closeFloatingMenu()
         }
         interact.onDragFinished = { origin in
             UserDefaults.standard.set(Double(origin.x), forKey: "floatingOrbX")
@@ -493,6 +504,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         floatingOrbPanel = panel
+        setupFloatingOrbMenu()
+    }
+
+    /// Minimal Liquid Glass confirmation pill shown when clicking the floating orb.
+    private func setupFloatingOrbMenu() {
+        let size = NSSize(width: floatingMenuWidth, height: floatingMenuHeight)
+        let panel = FloatingOrbPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.hidesOnDeactivate = false
+
+        let holder = NSView(frame: NSRect(origin: .zero, size: size))
+        holder.wantsLayer = true
+        holder.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let btn = SessionCapsuleButton(frame: NSRect(x: 7, y: 7, width: floatingMenuWidth - 14, height: floatingMenuHeight - 14))
+        btn.setTitle("End Session", filled: false)
+        btn.onClick = { [weak self] in
+            self?.handleFloatingOrbEndSession()
+        }
+        holder.addSubview(btn)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
+            glass.style = .regular
+            glass.cornerRadius = floatingMenuHeight / 2
+            glass.tintColor = NSColor(white: 0.03, alpha: 0.62)
+            glass.contentView = holder
+            panel.contentView = glass
+        } else {
+            let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            fx.material = .hudWindow
+            fx.blendingMode = .behindWindow
+            fx.state = .active
+            fx.wantsLayer = true
+            fx.layer?.cornerRadius = floatingMenuHeight / 2
+            fx.layer?.masksToBounds = true
+            fx.addSubview(holder)
+            panel.contentView = fx
+        }
+
+        floatingMenuPanel = panel
+    }
+
+    private func toggleFloatingMenu() {
+        guard floatingMenuPanel != nil else { return }
+        if floatingMenuPanel.isVisible && !floatingMenuClosing {
+            closeFloatingMenu()
+        } else {
+            openFloatingMenu()
+        }
+    }
+
+    private func openFloatingMenu() {
+        guard let orbPanel = floatingOrbPanel, let menuPanel = floatingMenuPanel else { return }
+        floatingMenuClosing = false
+
+        let orbFrame = orbPanel.frame
+        let center = NSPoint(x: orbFrame.midX, y: orbFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? NSScreen.screens.first
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let gap: CGFloat = 10
+        let x = min(max(orbFrame.midX - floatingMenuWidth / 2, vis.minX + 10), vis.maxX - floatingMenuWidth - 10)
+        let aboveY = orbFrame.maxY + gap
+        let belowY = orbFrame.minY - floatingMenuHeight - gap
+        let placeAbove = (aboveY + floatingMenuHeight <= vis.maxY - 8)
+        let finalY = placeAbove ? aboveY : max(vis.minY + 10, belowY)
+
+        let finalFrame = NSRect(x: x, y: finalY, width: floatingMenuWidth, height: floatingMenuHeight)
+        var startFrame = finalFrame
+        startFrame.origin.y += placeAbove ? -6 : 6
+
+        menuPanel.alphaValue = 0.0
+        menuPanel.setFrame(startFrame, display: true)
+        menuPanel.orderFrontRegardless()
+        syncExcludedWindows()
+        installFloatingMenuOutsideMonitor()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            menuPanel.animator().alphaValue = 1.0
+            menuPanel.animator().setFrame(finalFrame, display: true)
+        }
+    }
+
+    private func closeFloatingMenu() {
+        removeFloatingMenuOutsideMonitor()
+        guard let menuPanel = floatingMenuPanel, menuPanel.isVisible, !floatingMenuClosing else { return }
+        floatingMenuClosing = true
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            menuPanel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.floatingMenuClosing else { return }
+                self.floatingMenuClosing = false
+                self.floatingMenuPanel.orderOut(nil)
+                self.floatingMenuPanel.alphaValue = 1.0
+                self.syncExcludedWindows()
+            }
+        })
+    }
+
+    private func installFloatingMenuOutsideMonitor() {
+        removeFloatingMenuOutsideMonitor()
+        floatingMenuOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.floatingMenuPanel.isVisible, !self.floatingMenuClosing else { return }
+                let loc = NSEvent.mouseLocation
+                if self.floatingMenuPanel.frame.contains(loc) || self.floatingOrbPanel.frame.contains(loc) {
+                    return
+                }
+                self.closeFloatingMenu()
+            }
+        }
+    }
+
+    private func removeFloatingMenuOutsideMonitor() {
+        if let m = floatingMenuOutsideMonitor {
+            NSEvent.removeMonitor(m)
+            floatingMenuOutsideMonitor = nil
+        }
     }
 
     private func initialFloatingOrbOrigin() -> NSPoint {
@@ -530,6 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hideFloatingOrb() {
+        closeFloatingMenu()
         guard let panel = floatingOrbPanel else { return }
         guard floatingOrbVisible || panel.isVisible else {
             floatingOrb.setRenderingActive(false)
@@ -555,6 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleFloatingOrbEndSession() {
+        closeFloatingMenu()
         guard state.phase != "offline" else { return }
         state.disconnect(reason: "overlay_orb")
     }
@@ -763,6 +910,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if floatingOrbPanel.isVisible, floatingOrbPanel.windowNumber > 0 {
             ids.append(UInt32(floatingOrbPanel.windowNumber))
         }
+        if floatingMenuPanel != nil, floatingMenuPanel.isVisible, floatingMenuPanel.windowNumber > 0 {
+            ids.append(UInt32(floatingMenuPanel.windowNumber))
+        }
         state.updateExcludedWindows(ids)
     }
 
@@ -908,6 +1058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         removeOutsideClickMonitor()
+        removeFloatingMenuOutsideMonitor()
         state.shutdownForQuit()
     }
 }
