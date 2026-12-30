@@ -152,25 +152,25 @@ vertex VertexOut orb_vertex(const device OrbParticle *particles [[buffer(0)]],
     float3 p = normalize(pt.pos);
     float a = u.phase;
 
-    // Closed circular trajectory in 3D noise space -> mathematically 100% seamless loop!
+    // Closed circular trajectory in 3D noise space -> mathematically 100% seamless slow loop!
     float3 flowStatic = float3(1.222, -0.846, 0.987);
-    float3 flowAnim   = float3(cos(a) * 0.68 + 0.55, sin(a) * 0.56 - 0.35, sin(a * 2.0) * 0.30 + 0.45);
+    float3 flowAnim   = float3(cos(a) * 0.42 + 0.55, sin(a) * 0.36 - 0.35, sin(a) * 0.20 + 0.45);
     float3 flow = mix(flowStatic, flowAnim, u.animated);
 
-    float breathe = u.animated * (0.5 + 0.5 * sin(a * 2.0));
-    float ridge = fbm(p * (2.12 + 0.14 * breathe) + flow);
-    float detail = snoise(p * 4.4 - flow * 1.45);
+    float breathe = u.animated * (0.5 + 0.5 * sin(a));
+    float ridge = fbm(p * (2.12 + 0.10 * breathe) + flow);
+    float detail = snoise(p * 4.4 - flow * 1.15);
 
-    float disp = ridge * (0.118 + 0.036 * breathe) + detail * (0.028 + 0.014 * breathe);
+    float disp = ridge * (0.118 + 0.026 * breathe) + detail * (0.026 + 0.010 * breathe);
     if (pt.layer > 0.5) {
-        disp += 0.036 + (0.068 + 0.032 * breathe) * max(0.0, ridge) * (0.35 + 0.65 * pt.seed);
+        disp += 0.036 + (0.068 + 0.024 * breathe) * max(0.0, ridge) * (0.35 + 0.65 * pt.seed);
     }
 
     // Subtle harmonic vertical wave shimmer during animated loop
-    float vertWave = u.animated * sin(p.x * 4.8 + a * 2.0) * cos(p.z * 4.2 - a) * (0.032 + 0.028 * breathe);
+    float vertWave = u.animated * sin(p.x * 4.4 + a) * cos(p.z * 3.8 - a) * (0.022 + 0.020 * breathe);
     float3 tangent = normalize(cross(float3(0.0, 1.0, 0.001), p));
-    float3 displaced = p * (u.baseRadius + disp) + tangent * (detail * 0.032 * u.animated);
-    displaced.y = displaced.y * (1.0 + 0.035 * breathe) + vertWave;
+    float3 displaced = p * (u.baseRadius + disp) + tangent * (detail * 0.024 * u.animated);
+    displaced.y = displaced.y * (1.0 + 0.026 * breathe) + vertWave;
 
     float4 viewPos = u.modelView * float4(displaced, 1.0);
     float4 clipPos = u.mvp * float4(displaced, 1.0);
@@ -189,7 +189,7 @@ vertex VertexOut orb_vertex(const device OrbParticle *particles [[buffer(0)]],
     }
 
     float isSparkle = step(0.985, pt.seed) * smoothstep(-0.1, 0.45, viewNormal.z);
-    float sparkleMod = mix(1.0, 0.62 + 0.38 * sin(a * 2.0 + pt.seed * 62.8318), u.animated);
+    float sparkleMod = mix(1.0, 0.68 + 0.32 * sin(a + pt.seed * 62.8318), u.animated);
     alpha = clamp(alpha + isSparkle * 0.78 * sparkleMod, 0.0, 1.0);
 
     float persp = 3.15 / max(1.2, -viewPos.z);
@@ -397,8 +397,8 @@ if CommandLine.arguments.count >= 5 && CommandLine.arguments[1] == "--frames" {
     for i in 0..<count {
         let frac = Float(i) / Float(count)
         let phase = frac * 2.0 * Float.pi
-        let yaw = 1.25 + phase * 0.5 * 2.0 // full 2*pi 360-degree seamless rotation
-        let pitch = 0.16 + 0.14 * sin(phase)
+        let yaw = 1.25 + phase; // gentle full 360-degree seamless rotation
+        let pitch = 0.16 + 0.09 * sin(phase);
         let path = String(format: "%@/frame_%04d.png", outDir, i)
         try renderFrame(canvasSize: size, phase: phase, animated: true, yaw: yaw, pitch: pitch, outPath: path, withShadow: false)
     }
