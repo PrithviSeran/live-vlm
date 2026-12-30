@@ -850,13 +850,16 @@ impl Ngram {
         })
     }
 
-    /// Pre-faults N-gram rows for common low token IDs (ASCII, XML tags, `[silent]`) to eliminate first-turn cold jitter.
-    fn prefault_hot_rows(&self, max_token_id: u32) {
+    /// Pre-faults N-gram rows for an explicit token sequence into the OS page cache so cold mmap/MooseFS
+    /// reads never stall the first user turn.
+    fn prefault_rows_for_ids(&self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
         let Some(shards) = self.backing.mapped_shards() else { return };
         let row_bytes = self.width * self.backing.dtype().size_in_bytes();
         let mut sink = 0u8;
-        let ids: Vec<u32> = (0..max_token_id).collect();
-        let rows = self.rows(&ids, [self.eos, self.eos]);
+        let rows = self.rows(ids, [self.eos, self.eos]);
         for r in rows {
             let shard = &shards[r / self.part_rows];
             let off = (r % self.part_rows) * row_bytes;
@@ -866,6 +869,12 @@ impl Ngram {
             }
         }
         std::hint::black_box(sink);
+    }
+
+    /// Pre-faults N-gram rows for common low token IDs (ASCII, XML tags, `[silent]`) to eliminate first-turn cold jitter.
+    fn prefault_hot_rows(&self, max_token_id: u32) {
+        let ids: Vec<u32> = (0..max_token_id).collect();
+        self.prefault_rows_for_ids(&ids);
     }
 
     /// Spawns a background low-priority `madvise(MADV_WILLNEED)` prefetcher walking the zero-copy mmap
@@ -1494,6 +1503,19 @@ impl Model {
             Ok(v) => v.trim().parse::<usize>().unwrap_or(3).min(7),
             Err(_) => 3,
         })
+    }
+
+    /// Pre-faults the exact mmap'd N-gram rows referenced by `ids` (e.g. the session system prompt) into the OS
+    /// page cache during `--prewarm` so Turn 1 never stalls on cold network-volume page faults.
+    pub fn prefault_ngram_ids(&self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        for layer in &self.layers {
+            if let Some(ngram) = &layer.ngram {
+                ngram.prefault_rows_for_ids(ids);
+            }
+        }
     }
 
     /// The state before anything has been read.

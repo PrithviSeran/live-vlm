@@ -348,7 +348,7 @@ impl Settings {
         self.compact_idle_tokens = 16_000;
         self.compact_hard_tokens = 26_000;
         self.compact_upper_tokens = 12_000;
-        self.think_mode = ThinkMode::Adaptive { followup_max: 96 };
+        self.think_mode = ThinkMode::Adaptive { followup_max: 192 };
         self.full_refresh_every = 12;
         self.silent_sentinel = true;
         self.passive_frame_cooldown_s = 0.65;
@@ -490,12 +490,18 @@ pub struct Stream<M: Mind> {
     call: Vec<u8>,
     /// Spoken text emitted during the current turn (captured for rolling compaction history).
     turn_said: String,
-    /// Thinking text emitted during the current turn (captured to detect verbatim KV-copying `<think>` loops).
+    /// Thinking text emitted during the current turn (captured to detect verbatim KV-copying `<think>` loops
+    /// and sentence-boundary grace endings).
     turn_thought: String,
-    /// Normalized non-trivial `<think>` from the previous kept turn (`len >= 30`) for repeated-thought detection.
-    last_thought: Option<String>,
-    /// Consecutive kept turns emitting the exact same normalized `<think>` text.
+    /// Last 2 normalized non-trivial `<think>` strings (`len >= 30`) for 1-step & 2-step alternating loop detection.
+    recent_thoughts: VecDeque<String>,
+    /// Consecutive kept turns repeating a recent `<think>` string (matches `t-1` or `t-2`).
     thought_dup_streak: usize,
+    /// Grants one recovery thinking boost (up to `384.min(max_thought)`) on the next follow-up turn after a
+    /// zoom image, tool refusal, or mid-task compaction so coordinate math isn't truncated.
+    boost_next_thought: bool,
+    /// Suppresses passive background frame wakeups after a loop hard-stop handoff until the user speaks/types.
+    suppress_passive_until_user: bool,
     /// Structured text entries accumulated since the last episodic checkpoint (promoted on sawtooth compaction).
     ep_dialogue: Vec<EpisodeEntry>,
     /// Actions emitted since the last episodic checkpoint (collapsed into a concise summary on promotion).
@@ -632,8 +638,10 @@ impl<M: Mind> Stream<M> {
             call: vec![],
             turn_said: String::new(),
             turn_thought: String::new(),
-            last_thought: None,
+            recent_thoughts: VecDeque::new(),
             thought_dup_streak: 0,
+            boost_next_thought: false,
+            suppress_passive_until_user: false,
             ep_dialogue: vec![],
             ep_actions: vec![],
             episode_seq: 0,
@@ -694,6 +702,69 @@ impl<M: Mind> Stream<M> {
     // ------------------------------------------------------------ arrivals
 
     /// Takes in something that just arrived. This never does model work, and never judges what words mean.
+    /// True when passive background screen frames must not wake the model while idle (`!self.active`).
+    fn is_idle_suppressed(&self) -> bool {
+        self.set.quiet_when_idle || self.suppress_passive_until_user
+    }
+
+    /// Maximum extra tokens allowed past `thought_limit` (when `thought_limit >= 32`) to finish an in-progress
+    /// sentence/coordinate cleanly instead of slicing a coordinate calculation in half.
+    const THOUGHT_GRACE_TOKENS: usize = 32;
+
+    fn thought_ends_sentence(s: &str) -> bool {
+        if s.ends_with('\n')
+            || s.ends_with(". ")
+            || s.ends_with("? ")
+            || s.ends_with("! ")
+            || s.ends_with('?')
+            || s.ends_with('!')
+        {
+            return true;
+        }
+        if let Some(before) = s.strip_suffix('.') {
+            if before.ends_with('.') {
+                return false;
+            }
+            // Match BPE sentence-final `.` (where the following space belongs to the next token) while avoiding
+            // single-digit decimal prefixes like `0.` or `1.`.
+            let tail = before.rsplit([' ', '\t', '\n', '(', '[']).next().unwrap_or("");
+            let is_decimal_prefix = tail.len() <= 1 && tail.chars().all(|c| c.is_ascii_digit());
+            return !tail.is_empty() && !is_decimal_prefix;
+        }
+        false
+    }
+
+    fn thought_should_close(&self, turn: &Turn<M::Mark>) -> bool {
+        let Writing::Thought { tokens } = turn.part else {
+            return false;
+        };
+        if tokens < turn.thought_limit {
+            return false;
+        }
+        // `max_thought` is always a strict hard ceiling; the +32 sentence-boundary grace window only applies
+        // to soft adaptive follow-up limits (`32 <= thought_limit < max_thought`).
+        if turn.thought_limit < 32 || tokens >= self.set.max_thought {
+            return true;
+        }
+        let hard_grace = turn.thought_limit.saturating_add(Self::THOUGHT_GRACE_TOKENS).min(self.set.max_thought);
+        if tokens >= hard_grace {
+            return true;
+        }
+        Self::thought_ends_sentence(&self.turn_thought)
+    }
+
+    /// Records physical human input (`mouse`, `key`, `scroll`, `move`) detected by the client so passive
+    /// background wakeups back off briefly and never fight the user for control.
+    pub fn notify_user_input(&mut self, kind: &str, now: f64) {
+        if !self.active {
+            let backoff = match kind {
+                "mouse" | "key" | "scroll" => 3.0,
+                _ => 1.5,
+            };
+            self.passive_cooldown_until = self.passive_cooldown_until.max(now + backoff);
+        }
+    }
+
     /// Updates the client-reported OS frontmost application / window title for ground-truth model context.
     pub fn set_active_app(&mut self, app: Option<String>) {
         if app.is_some() {
@@ -717,7 +788,7 @@ impl<M: Mind> Stream<M> {
                 // The newest picture is all that is needed: whatever an older one showed and this one still shows is
                 // in the difference from what the model has read.
                 if (self.set.hold_frames_while_hearing && self.hearing)
-                    || (self.set.quiet_when_idle && !self.active && self.shown.has().is_some())
+                    || (self.is_idle_suppressed() && !self.active && self.shown.has().is_some())
                 {
                     self.dropped_frames += self.encoded.take().is_some() as usize;
                 }
@@ -796,6 +867,7 @@ impl<M: Mind> Stream<M> {
                         self.push_failed(format!("Tool refused: {note}"));
                         self.ep_dialogue.push(EpisodeEntry::Refused(note));
                         self.results.push_back(Some(format!("Not carried out: {why}")));
+                        self.boost_next_thought = true;
                         if self.pending.is_empty()
                             && let Some(ms) = self.pending_wait.take()
                         {
@@ -935,7 +1007,7 @@ impl<M: Mind> Stream<M> {
             return false;
         }
         match turn.part {
-            Writing::Thought { tokens } if tokens >= turn.thought_limit => false,
+            Writing::Thought { .. } if self.thought_should_close(turn) => false,
             Writing::Words if self.set.measure_quiet && turn.note.quiet.is_none() => false,
             _ => true,
         }
@@ -948,7 +1020,7 @@ impl<M: Mind> Stream<M> {
             return false;
         };
         match turn.part {
-            Writing::Thought { tokens } => tokens < turn.thought_limit,
+            Writing::Thought { .. } => !self.thought_should_close(turn),
             Writing::Words => turn.silent_resolved || turn.note.thought > 0 || !turn.silent_buf.trim().is_empty(),
             Writing::Call { .. } => false,
         }
@@ -991,7 +1063,7 @@ impl<M: Mind> Stream<M> {
             if frame_ready {
                 return true;
             }
-            let idle = self.set.quiet_when_idle && !self.active;
+            let idle = self.is_idle_suppressed() && !self.active;
             if self.news && self.settle.is_none() && !idle && !self.suppress_idle_open {
                 return true;
             }
@@ -1004,7 +1076,7 @@ impl<M: Mind> Stream<M> {
         if self.turn.is_some() || self.hearing || !self.said.is_empty() || !self.results.is_empty() {
             return false;
         }
-        if self.active || self.asked || self.set.quiet_when_idle || self.shown.has().is_none() {
+        if self.active || self.asked || self.is_idle_suppressed() || self.shown.has().is_none() {
             return false;
         }
         if !self.pending.is_empty() || now < self.passive_cooldown_until {
@@ -1051,7 +1123,7 @@ impl<M: Mind> Stream<M> {
             Some(Hold::Writing)
         } else if self.hearing && self.set.hold_frames_while_hearing {
             Some(Hold::Hearing)
-        } else if self.set.quiet_when_idle && !self.active && self.shown.has().is_some() {
+        } else if self.is_idle_suppressed() && !self.active && self.shown.has().is_some() {
             Some(Hold::Idle)
         } else if !self.pending.is_empty() && !self.hearing && !self.asked {
             Some(Hold::AfterAction)
@@ -1073,9 +1145,9 @@ impl<M: Mind> Stream<M> {
         if self.turn.is_some() || !self.pending.is_empty() || self.hearing {
             return None;
         }
-        let mut t = self.settle.filter(|_| !self.set.quiet_when_idle || self.active);
+        let mut t = self.settle.filter(|_| !self.is_idle_suppressed() || self.active);
         if !self.active
-            && !self.set.quiet_when_idle
+            && !self.is_idle_suppressed()
             && self.set.passive_frame_cooldown_s > 0.0
             && self.slot.is_some()
             && self.passive_cooldown_until.is_finite()
@@ -1121,6 +1193,8 @@ impl<M: Mind> Stream<M> {
                 self.asked = true;
                 self.active = true;
                 self.suppress_idle_open = false;
+                self.suppress_passive_until_user = false;
+                self.boost_next_thought = false;
                 self.recent_actions.clear();
                 self.repeat_cycle.clear();
                 self.loop_compact_pending = false;
@@ -1179,6 +1253,7 @@ impl<M: Mind> Stream<M> {
             self.looked = true;
             self.news = true;
             self.suppress_idle_open = false;
+            self.boost_next_thought = true;
             return Ok(true);
         }
         // 4b. Spoken-only stuck handoff after a repeat-loop stop: inject one clean user turn instructing the
@@ -1237,7 +1312,7 @@ impl<M: Mind> Stream<M> {
                 return Ok(true);
             }
         }
-        let idle = self.set.quiet_when_idle && !self.active;
+        let idle = self.is_idle_suppressed() && !self.active;
         if idle && self.shown.has().is_some() {
             return Ok(false);
         }
@@ -1433,8 +1508,9 @@ impl<M: Mind> Stream<M> {
         self.crops_since_full = 0;
         self.force_full_frame = false;
         self.passive_dup_streak = 0;
-        self.last_thought = None;
+        self.recent_thoughts.clear();
         self.thought_dup_streak = 0;
+        self.boost_next_thought = mid_task;
         self.cancels = 0;
         self.settle = None;
         self.acted_at = f64::NEG_INFINITY;
@@ -1600,8 +1676,10 @@ impl<M: Mind> Stream<M> {
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
-                    self.last_thought = None;
+                    self.recent_thoughts.clear();
                     self.thought_dup_streak = 0;
+                    self.boost_next_thought = false;
+                    self.suppress_passive_until_user = false;
                     self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
@@ -1632,8 +1710,10 @@ impl<M: Mind> Stream<M> {
                     ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
-                    self.last_thought = None;
+                    self.recent_thoughts.clear();
                     self.thought_dup_streak = 0;
+                    self.boost_next_thought = false;
+                    self.suppress_passive_until_user = false;
                     self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
@@ -1665,6 +1745,7 @@ impl<M: Mind> Stream<M> {
             self.stood.text = true;
         }
         self.news = true;
+        self.suppress_passive_until_user = false;
         self.recent_actions.clear();
         self.repeat_cycle.clear();
         self.loop_compact_pending = false;
@@ -1873,12 +1954,15 @@ impl<M: Mind> Stream<M> {
     fn open(&mut self, now: f64) -> Result<()> {
         let (opened, before) = (self.mind.mark(), self.stood);
         let close = if before.input { END } else { before.owed };
+        let boosted = std::mem::take(&mut self.boost_next_thought);
         let (skip_think, thought_limit) = match self.set.think_mode {
             ThinkMode::Auto => (false, self.set.max_thought),
             ThinkMode::Off => (true, 0),
             ThinkMode::Adaptive { followup_max } => {
                 if self.asked {
                     (false, self.set.max_thought)
+                } else if boosted && followup_max > 0 {
+                    (false, followup_max.max(384).min(self.set.max_thought))
                 } else {
                     (followup_max == 0, followup_max.min(self.set.max_thought))
                 }
@@ -1964,7 +2048,7 @@ impl<M: Mind> Stream<M> {
     fn write_token(&mut self, now: f64, out: &mut Vec<Out>) -> Result<()> {
         let mut turn = self.turn.take().expect("only called while the model is writing");
         match turn.part {
-            Writing::Thought { tokens } if tokens >= turn.thought_limit => {
+            Writing::Thought { .. } if self.thought_should_close(&turn) => {
                 self.flush(out, false);
                 let ids = self.tok.scaffold("</think>");
                 self.read(&[Part::Text(ids)])?;
@@ -2174,14 +2258,15 @@ impl<M: Mind> Stream<M> {
                             };
                             if let Some((cycle, limit, desc)) = loop_hit {
                                 let period = cycle.len();
+                                let is_pointer = |a: &Action| matches!(a, Action::Click(..) | Action::Double(..) | Action::Right(..) | Action::Drag(..));
+                                let has_pointer = cycle.iter().any(is_pointer);
                                 self.repeat_cycle = cycle;
                                 turn.repeat_warned = true;
                                 out.push(Out::Cancelled(format!("repeated {}", action.short())));
                                 self.push_failed(format!("Repeated loop blocked: {desc}"));
-                                let is_pointer = matches!(action, Action::Click(..) | Action::Double(..) | Action::Right(..) | Action::Drag(..));
-                                let msg = if period == 1 && is_pointer && self.set.allow_zoom {
+                                let msg = if period == 1 && is_pointer(&action) && self.set.allow_zoom {
                                     format!(
-                                        "Not carried out: you already ran {} {} times in a row. Stop clicking that spot — call zoom around the target to inspect it closely, try a menu or keyboard shortcut, or stop and tell the user.",
+                                        "Not carried out: you already ran {} {} times in a row. Stop clicking that spot — call zoom around the target to inspect it closely and re-verify the exact [x, y] coordinates, try a menu or keyboard shortcut, or stop and tell the user.",
                                         action.short(),
                                         limit
                                     )
@@ -2190,6 +2275,10 @@ impl<M: Mind> Stream<M> {
                                         "Not carried out: you already ran {} {} times in a row. Stop repeating it, inspect the current screen, and either try a different action or stop and tell the user.",
                                         action.short(),
                                         limit
+                                    )
+                                } else if has_pointer {
+                                    format!(
+                                        "Not carried out: you already repeated the {period}-step loop ({desc}) {limit} times in a row. Stop repeating it, inspect the current screen and re-verify your exact [x, y] coordinates (earlier clicks may have landed on an adjacent target), and either try a genuinely different approach or stop and tell the user."
                                     )
                                 } else {
                                     format!(
@@ -2435,11 +2524,15 @@ impl<M: Mind> Stream<M> {
             if !turn.note.cut && self.stuck_handoff.is_none() && !turn.repeat_stopped {
                 let norm_thought = normalize_spoken_for_dup(&thought);
                 if norm_thought.len() >= 30 {
-                    if self.last_thought.as_deref() == Some(norm_thought.as_str()) {
+                    if self.recent_thoughts.iter().any(|prev| prev == &norm_thought) {
                         self.thought_dup_streak += 1;
+                        self.recent_thoughts.push_back(norm_thought);
+                        while self.recent_thoughts.len() > 2 {
+                            self.recent_thoughts.pop_front();
+                        }
                         let can_compact = self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0;
                         if self.thought_dup_streak == 2 && can_compact {
-                            // 3 consecutive identical non-trivial `<think>` blocks: shatter the KV verbatim-copying
+                            // 3 identical or 2-step alternating `<think>` turns: shatter the KV verbatim-copying
                             // attractor via immediate Sawtooth compaction before the model wastes more turns.
                             self.loop_compact_pending = true;
                             self.push_failed("Repeated identical reasoning loop — reset context".into());
@@ -2451,16 +2544,19 @@ impl<M: Mind> Stream<M> {
                             self.recent_actions.clear();
                             self.repeat_cycle.clear();
                             self.loop_compact_pending = false;
-                            self.last_thought = None;
+                            self.recent_thoughts.clear();
                             self.thought_dup_streak = 0;
                             turn.repeat_stopped = true;
                         }
                     } else {
-                        self.last_thought = Some(norm_thought);
+                        self.recent_thoughts.push_back(norm_thought);
+                        while self.recent_thoughts.len() > 2 {
+                            self.recent_thoughts.pop_front();
+                        }
                         self.thought_dup_streak = 0;
                     }
                 } else if !norm_thought.is_empty() {
-                    self.last_thought = None;
+                    self.recent_thoughts.clear();
                     self.thought_dup_streak = 0;
                 }
             }
@@ -2517,11 +2613,16 @@ impl<M: Mind> Stream<M> {
             && self.results.is_empty()
             && self.pending_zooms.is_empty();
         if self.stuck_handoff_sent {
-            // The single spoken-only stuck-handoff turn has completed; return cleanly to idle.
+            // The single spoken-only stuck-handoff turn has completed; suppress passive wakeups until
+            // the user speaks or types so background screen changes cannot resurrect the stopped loop.
             self.stuck_handoff = None;
             self.stuck_handoff_sent = false;
             self.active = false;
             self.news = false;
+            self.suppress_passive_until_user = true;
+            if self.set.passive_frame_cooldown_s > 0.0 {
+                self.passive_cooldown_until = now + self.set.passive_frame_cooldown_s;
+            }
         } else if turn.repeat_stopped {
             // Keep active for the single pending stuck-handoff explanation turn; work() step 4b injects it next.
             self.active = self.stuck_handoff.is_some();

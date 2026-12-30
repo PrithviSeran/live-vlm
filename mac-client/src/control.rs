@@ -28,11 +28,15 @@ use engine::stream::Out;
 use engine::wire::{Sender, ToEngine};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Thread-safe JSONL event emitter writing to stdout (or a test buffer).
 #[derive(Clone)]
@@ -184,6 +188,207 @@ fn default_true() -> bool {
 }
 fn default_speaker() -> String {
     "fantine".into()
+}
+
+/// Coalesced, turn-level local JSONL session trace written to `~/Library/Logs/LiveVLM/session-<ts>.jsonl`
+/// (`0600` permissions, last 10 sessions retained, zero `audio_levels` / per-token spam, `Action::Type` redacted).
+/// Runs completely off `EventSink`'s stdout mutex so disk I/O never contends with UI telemetry.
+struct SessionTraceInner {
+    file: BufWriter<File>,
+    heard_buf: String,
+    thought_buf: String,
+    said_buf: String,
+    actions_buf: Vec<Value>,
+    cancelled_buf: Vec<String>,
+}
+
+#[derive(Clone)]
+struct SessionTrace {
+    inner: Arc<Mutex<SessionTraceInner>>,
+}
+
+impl SessionTrace {
+    fn open_default(url: &str, source: &str) -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        let home = std::env::var_os("HOME")?;
+        let dir = PathBuf::from(home).join("Library/Logs/LiveVLM");
+        Self::open_in_dir(&dir, url, source).ok()
+    }
+
+    fn open_in_dir(dir: &Path, url: &str, source: &str) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        Self::prune_old(dir, 10);
+
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut path = dir.join(format!("session-{ts}.jsonl"));
+        if path.exists() {
+            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+            path = dir.join(format!("session-{ts}-{ms}.jsonl"));
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts.open(&path)?;
+        let trace = Self {
+            inner: Arc::new(Mutex::new(SessionTraceInner {
+                file: BufWriter::new(file),
+                heard_buf: String::new(),
+                thought_buf: String::new(),
+                said_buf: String::new(),
+                actions_buf: Vec::new(),
+                cancelled_buf: Vec::new(),
+            })),
+        };
+        trace.write_line(json!({
+            "event": "session_start",
+            "ts_unix": ts,
+            "url": url,
+            "source": source,
+        }));
+        Ok(trace)
+    }
+
+    fn prune_old(dir: &Path, keep_max: usize) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if !name.starts_with("session-") || !name.ends_with(".jsonl") {
+                    return None;
+                }
+                let mtime = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+                Some((mtime, p))
+            })
+            .collect();
+        if files.len() < keep_max {
+            return;
+        }
+        files.sort_by_key(|(m, _)| *m);
+        let drop_n = files.len().saturating_sub(keep_max.saturating_sub(1));
+        for (_, p) in files.into_iter().take(drop_n) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    fn write_line(&self, value: Value) {
+        if let Ok(mut g) = self.inner.lock()
+            && writeln!(g.file, "{value}").is_ok()
+        {
+            let _ = g.file.flush();
+        }
+    }
+
+    fn on_word(&self, word: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            if !g.heard_buf.is_empty() {
+                g.heard_buf.push(' ');
+            }
+            g.heard_buf.push_str(word);
+        }
+    }
+
+    fn on_pause(&self, at: f64) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let text = std::mem::take(&mut g.heard_buf);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let line = json!({ "event": "user_heard", "t_s": round2(at), "text": trimmed });
+            if writeln!(g.file, "{line}").is_ok() {
+                let _ = g.file.flush();
+            }
+        }
+    }
+
+    fn on_typed(&self, text: &str, as_heard: bool, at: f64) {
+        self.write_line(json!({
+            "event": if as_heard { "user_heard" } else { "user_typed" },
+            "t_s": round2(at),
+            "text": text,
+        }));
+    }
+
+    fn on_think(&self, chunk: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.thought_buf.push_str(chunk);
+        }
+    }
+
+    fn on_say(&self, chunk: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.said_buf.push_str(chunk);
+        }
+    }
+
+    fn on_cancelled(&self, why: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.cancelled_buf.push(why.to_string());
+        }
+    }
+
+    fn on_action(&self, id: u32, kind: &str, summary: &str, status: &str, error: Option<&str>, at: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.actions_buf.push(json!({
+                "id": id,
+                "kind": kind,
+                "summary": summary,
+                "status": status,
+                "error": error,
+                "t_s": round2(at),
+            }));
+        }
+    }
+
+    fn on_turn_end(&self, quiet: bool, at: f64) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let thought = std::mem::take(&mut g.thought_buf);
+        let said = std::mem::take(&mut g.said_buf);
+        let actions = std::mem::take(&mut g.actions_buf);
+        let cancelled = std::mem::take(&mut g.cancelled_buf);
+        if thought.is_empty() && said.is_empty() && actions.is_empty() && cancelled.is_empty() && !quiet {
+            return;
+        }
+        let line = json!({
+            "event": "turn",
+            "t_s": round2(at),
+            "quiet": quiet,
+            "thought": thought,
+            "said": said,
+            "actions": actions,
+            "cancelled": cancelled,
+        });
+        if writeln!(g.file, "{line}").is_ok() {
+            let _ = g.file.flush();
+        }
+    }
+
+    fn finish(&self, at: f64, reason: &str) {
+        self.on_pause(at);
+        self.on_turn_end(false, at);
+        self.write_line(json!({
+            "event": "session_end",
+            "t_s": round2(at),
+            "reason": reason,
+        }));
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Redacts sensitive typed text (e.g. passwords) before writing actions to local trace logs.
+fn redacted_action_summary(action: &Action, raw_summary: &str) -> String {
+    match action {
+        Action::Type(text) => format!("type ({} chars redacted)", text.chars().count()),
+        _ => raw_summary.to_string(),
+    }
 }
 
 /// Runtime-mutable flags shared across reader, audio, capture, and control threads.
@@ -370,6 +575,7 @@ struct ActiveSession {
     screen: Option<Arc<Screen>>,
     canvas: Arc<Mutex<Option<Arc<CanvasOverlay>>>>,
     local_voice: SharedLocalVoice,
+    trace: Option<SessionTrace>,
     display: usize,
     logical_size: (usize, usize),
     dims: SharedDims,
@@ -399,6 +605,9 @@ impl ActiveSession {
         }
         if let Some(h) = self.reader_thread.take() {
             let _ = h.join();
+        }
+        if let Some(trace) = &self.trace {
+            trace.finish(self.start.elapsed().as_secs_f64(), "shutdown");
         }
     }
 }
@@ -658,6 +867,9 @@ impl ControlDaemon {
             self.sink.emit_error("send_failed", format!("{e:#}"));
             return;
         }
+        if let Some(trace) = &sess.trace {
+            trace.on_typed(trimmed, as_heard, sess.start.elapsed().as_secs_f64());
+        }
         self.sink.emit(json!({
             "type": "transcript",
             "role": if as_heard { "user_heard" } else { "user_typed" },
@@ -808,6 +1020,7 @@ impl ControlDaemon {
         writer.send_msg(&ToEngine::Clock { at: start.elapsed().as_secs_f64() }, &[])?;
 
         flags.set_phase_activity(&self.sink, "connected", "listening");
+        let trace = SessionTrace::open_default(&cfg.url, &cfg.source);
 
         // 1. Reader thread: handles incoming `Out::*` messages and emits structured JSONL events.
         let reader_thread = {
@@ -819,6 +1032,7 @@ impl ControlDaemon {
             let canvas_r = canvas_holder.clone();
             let lv_r = local_voice_shared.clone();
             let pb_r = self.warm_audio.playback.clone();
+            let trace_r = trace.clone();
             std::thread::Builder::new()
                 .name("control-reader".into())
                 .spawn(move || {
@@ -839,6 +1053,7 @@ impl ControlDaemon {
                             &pb_r,
                             &flags_r,
                             &sink,
+                            trace_r.as_ref(),
                         )
                         .is_err()
                         {
@@ -1001,6 +1216,7 @@ impl ControlDaemon {
             screen: screen_arc,
             canvas: canvas_holder,
             local_voice: local_voice_shared,
+            trace,
             display: cfg.display,
             logical_size: (width, height),
             dims,
@@ -1027,6 +1243,7 @@ fn handle_engine_out(
     playback: &Option<Arc<PlaybackQueue>>,
     flags: &Arc<SharedFlags>,
     sink: &EventSink,
+    trace: Option<&SessionTrace>,
 ) -> Result<()> {
     let now = start.elapsed().as_secs_f64();
     let lv_opt = local_voice.lock().unwrap().clone();
@@ -1044,6 +1261,9 @@ fn handle_engine_out(
             if let Some(lv) = &lv_opt {
                 lv.on_say(&words);
             }
+            if let Some(tr) = trace {
+                tr.on_say(&words);
+            }
             sink.emit(json!({
                 "type": "transcript",
                 "role": "assistant_say",
@@ -1054,6 +1274,9 @@ fn handle_engine_out(
         }
         Out::Think(words) => {
             flags.set_activity(sink, "thinking");
+            if let Some(tr) = trace {
+                tr.on_think(&words);
+            }
             sink.emit(json!({
                 "type": "transcript",
                 "role": "assistant_think",
@@ -1067,6 +1290,9 @@ fn handle_engine_out(
             if let Some(lv) = &lv_opt {
                 lv.cancel("word");
             }
+            if let Some(tr) = trace {
+                tr.on_word(&word);
+            }
             sink.emit(json!({
                 "type": "transcript",
                 "role": "user_heard",
@@ -1078,6 +1304,9 @@ fn handle_engine_out(
         Out::End => {
             if let Some(lv) = &lv_opt {
                 lv.on_end();
+            }
+            if let Some(tr) = trace {
+                tr.on_turn_end(false, now);
             }
             sink.emit(json!({ "type": "turn_end", "at": now }));
             if !flags.actions_paused.load(Ordering::Acquire) {
@@ -1092,6 +1321,14 @@ fn handle_engine_out(
         Out::Pause => {
             if let Some(lv) = &lv_opt {
                 lv.on_pause();
+            }
+            if let Some(tr) = trace {
+                tr.on_pause(now);
+            }
+        }
+        Out::Cancelled(why) => {
+            if let Some(tr) = trace {
+                tr.on_cancelled(&why);
             }
         }
         Out::Zoom { id, box_1000 } => {
@@ -1138,10 +1375,14 @@ fn handle_engine_out(
         Out::Act { id, action } => {
             let (picture, capture) = *dims.lock().unwrap();
             let summary = describe(&action, picture, capture, (width, height));
+            let safe_summary = redacted_action_summary(&action, &summary);
             let kind = action_kind(&action);
 
             // Emergency-stop pause check comes FIRST: refuses OS actions immediately.
             if flags.actions_paused.load(Ordering::Acquire) {
+                if let Some(tr) = trace {
+                    tr.on_action(id, kind, &safe_summary, "refused", Some("paused by user"), now);
+                }
                 sink.emit(json!({
                     "type": "action",
                     "id": id,
@@ -1275,6 +1516,9 @@ fn handle_engine_out(
                     }
                     match perf_res {
                         Ok(()) => {
+                            if let Some(tr) = trace {
+                                tr.on_action(id, kind, &safe_summary, "performed", None, now);
+                            }
                             sink.emit(json!({
                                 "type": "action",
                                 "id": id,
@@ -1291,6 +1535,9 @@ fn handle_engine_out(
                         }
                         Err(e) => {
                             let err = format!("{e:#}");
+                            if let Some(tr) = trace {
+                                tr.on_action(id, kind, &safe_summary, "refused", Some(&err), now);
+                            }
                             sink.emit(json!({
                                 "type": "action",
                                 "id": id,
@@ -1321,9 +1568,11 @@ fn handle_engine_out(
                 }
             }
         }
-        Out::Hello | Out::Quiet => {}
-        other => {
-            eprintln!("[control] unhandled engine output: {other:?}");
+        Out::Hello => {}
+        Out::Quiet => {
+            if let Some(tr) = trace {
+                tr.on_turn_end(true, now);
+            }
         }
     }
     Ok(())
@@ -1502,5 +1751,38 @@ mod tests {
         assert!(evs.iter().any(|e| e["type"] == "transcript" && e["role"] == "assistant_say" && e["text"] == "pong from engine"));
         assert!(evs.iter().any(|e| e["type"] == "state" && e["phase"] == "paused" && e["actions_paused"] == true));
         assert!(evs.iter().any(|e| e["type"] == "action" && e["id"] == 2 && e["status"] == "refused"));
+    }
+
+    #[test]
+    fn session_trace_coalesces_turns_redacts_type_and_sets_0600() {
+        let dir = std::env::temp_dir().join(format!("livevlm-trace-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let trace = SessionTrace::open_in_dir(&dir, "tcp://127.0.0.1:7878", "test").unwrap();
+        trace.on_word("Hello");
+        trace.on_word("world");
+        trace.on_pause(1.25);
+        trace.on_think("Part 1 ");
+        trace.on_think("part 2.");
+        trace.on_say("Hi ");
+        trace.on_say("there!");
+        let safe = redacted_action_summary(&Action::Type("super-secret-pw".into()), "type \"super-secret-pw\"");
+        trace.on_action(1, "type", &safe, "performed", None, 1.5);
+        trace.on_turn_end(false, 1.6);
+        trace.finish(2.0, "test");
+
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1);
+        let path = files.pop().unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "trace file must be owner-only 0600");
+        }
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"event\":\"user_heard\"") && body.contains("Hello world"), "{body}");
+        assert!(body.contains("Part 1 part 2.") && body.contains("Hi there!"), "{body}");
+        assert!(body.contains("type (15 chars redacted)"), "{body}");
+        assert!(!body.contains("super-secret-pw"), "typed secrets must never be written to local trace: {body}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

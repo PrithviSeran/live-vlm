@@ -391,6 +391,7 @@ fn main() -> Result<()> {
             scfg.decode_burst = decode_burst;
             scfg.reconnect_grace_s = reconnect_grace_s;
 
+            let prewarm_sys = prewarm.then(|| scfg.system_tokens.clone());
             let mut scheduler = MultiUserScheduler::new(model.clone(), Some(vision.clone()), tok.clone(), scfg)?;
             let (stt_worker, stt_rx) = if let Some(ears_dir) = ears.as_deref() {
                 progress.set_stage(BootStage::WaitingStt);
@@ -405,6 +406,9 @@ fn main() -> Result<()> {
 
             if prewarm {
                 progress.set_stage(BootStage::WarmingGraphs);
+                if let Some(sys) = &prewarm_sys {
+                    model.prefault_ngram_ids(sys);
+                }
                 scheduler.prewarm_batch_plans()?;
                 let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
                 warm.add_text(&[1, 2])?;
@@ -470,6 +474,16 @@ fn main() -> Result<()> {
     progress.set_stt_ready(true);
     if prewarm {
         progress.set_stage(BootStage::WarmingGraphs);
+        let pmode = if set.frame_mode == FrameMode::Regions { PromptMode::RegionsLocal } else { PromptMode::Squares };
+        let effort = if set.think_mode == ThinkMode::Off { prompt::EFFORT_OFF } else { prompt::EFFORT };
+        let effective_zoom = zoom_mode && pmode == PromptMode::RegionsLocal;
+        let prewarm_sys = prompt::tokens_with_options(
+            &tok,
+            pmode,
+            effort,
+            PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt, zoom: effective_zoom },
+        );
+        model.prefault_ngram_ids(&prewarm_sys);
         let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
         warm.add_text(&[1, 2])?;
         let _ = warm.write(Pick::Best)?;
@@ -1246,6 +1260,7 @@ fn serve<M: Mind>(
                     stream.ingest_video_frame(f, t)?;
                 }
                 Incoming::UserInput { at, kind } => {
+                    stream.notify_user_input(&kind, t);
                     println!("\n[{t:7.2}] [user takeover: {kind}]");
                     if let Some(tr) = &mut tracer {
                         tr.write(serde_json::json!({

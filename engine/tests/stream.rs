@@ -2112,7 +2112,7 @@ fn live_defaults_and_normalized_repeat_loop_guard() {
     assert!(live.compact_hard_tokens < 32_768, "hard limit must stay safely below 32K static KV slab cap");
     assert!(live.compact_upper_tokens < live.compact_idle_tokens);
     assert_eq!(live.full_refresh_every, 12);
-    assert_eq!(live.think_mode, ThinkMode::Adaptive { followup_max: 96 });
+    assert_eq!(live.think_mode, ThinkMode::Adaptive { followup_max: 192 });
 
     // 1. Incrementing-ID `canvas_draw text` <-> `canvas_draw remove #draw-N` loop must be caught!
     let c = Clock::default();
@@ -3333,4 +3333,181 @@ fn compaction_preserves_earlier_session_goals_and_active_canvas_ids() {
     assert!(!t.contains("#temp:"), "refused canvas card #temp must not appear as active:\n{t}");
     assert!(!t.contains("#ephemeral:"), "user-closed canvas card #ephemeral must not appear as active:\n{t}");
     check_format(&t);
+}
+
+/// Verifies that after a repeat-loop `stuck_handoff` completes, passive background frames cannot resurrect
+/// the stopped loop (`is_passive_ready == false`, `wake == None`, zero zombie clicks), and that user input
+/// cleanly re-arms the session. Also verifies `notify_user_input` backs off passive wakeups.
+#[test]
+fn stuck_handoff_suppresses_passive_zombie_wakeups_until_user_speaks() {
+    let c = Clock::default();
+    let mind = scripted(&c, Speeds::TARGET, |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Thanks, now click somewhere else.") {
+            format!("{pre}Sure, clicking the new spot.<tool_call>{}</tool_call><|im_end|>", Action::Click((800, 200)).call_in(Some(0)))
+        } else if body.contains("Loop stopped:") {
+            format!("{pre}I got stuck clicking that square — how should I proceed?<|im_end|>")
+        } else {
+            format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((290, 875)).call_in(Some(0)))
+        }
+    });
+    let set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    let mut s = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    s.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    s.deliver(Event::Typed("Move the bishop.".into()), 0.2).unwrap();
+
+    let mut now = 0.2;
+    let mut acts = vec![];
+    for _ in 0..4000 {
+        let (worked, out) = s.step(now).unwrap();
+        for o in out {
+            if let Out::Act { id, action } = o {
+                acts.push(action);
+                s.deliver(Event::Performed { id, at: now + 0.02 }, now + 0.02).unwrap();
+                s.deliver(Event::Frame(Frame { at: now + 0.03, image: screen(&[(290, 875, 220)]) }), now + 0.03).unwrap();
+            }
+        }
+        if !worked && now > 4.0 {
+            break;
+        }
+        now += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(acts, vec![Action::Click((290, 875)), Action::Click((290, 875))]);
+
+    // Deliver large passive screen changes after stuck handoff: Stream must stay completely silent & idle!
+    let t_passive = now + 2.0;
+    s.deliver(
+        Event::Frame(Frame { at: t_passive, image: screen(&[(100, 100, 240), (300, 100, 240), (500, 100, 240)]) }),
+        t_passive,
+    )
+    .unwrap();
+    assert!(!s.is_passive_ready(t_passive + 1.0), "passive frames must be suppressed after stuck_handoff");
+    assert!(s.wake().is_none(), "wake() must be None while passive wakeups are suppressed");
+    for step in 0..50 {
+        let (_, out) = s.step(t_passive + 0.1 * step as f64).unwrap();
+        assert!(out.is_empty(), "zombie output after stuck_handoff: {out:?}");
+    }
+    assert_eq!(acts.len(), 2, "no zombie clicks allowed after stuck_handoff");
+
+    // Physical user input while idle also backs off passive wakeups without panicking.
+    s.notify_user_input("mouse", t_passive + 6.0);
+
+    // Once the user speaks/types again, normal control resumes cleanly!
+    let t_user = t_passive + 7.0;
+    s.deliver(Event::Typed("Thanks, now click somewhere else.".into()), t_user).unwrap();
+    let mut now2 = t_user;
+    for _ in 0..2000 {
+        let (worked, out) = s.step(now2).unwrap();
+        for o in out {
+            if let Out::Act { id, action } = o {
+                acts.push(action);
+                s.deliver(Event::Performed { id, at: now2 + 0.02 }, now2 + 0.02).unwrap();
+            }
+        }
+        if !worked && acts.len() >= 3 {
+            break;
+        }
+        now2 += if worked { 0.005 } else { 0.05 };
+    }
+    assert_eq!(acts.last(), Some(&Action::Click((800, 200))));
+    check_format(&s.mind.transcript());
+}
+
+/// Verifies that 2-step alternating `<think>` loops (`T_A, T_B, T_A, T_B`) trigger Sawtooth compaction,
+/// and that the +32-token sentence-boundary grace window (when `thought_limit >= 32`) finishes an in-progress
+/// coordinate equation cleanly without cutting on domains (`chess.com`) and stays synced with `is_decoding_next`.
+#[test]
+fn alternating_think_loop_compacts_and_grace_window_finishes_sentence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. 2-step alternating `<think>` loop triggers immediate Sawtooth compaction on turn 4 (streak == 2).
+    let thought_a = "The bishop on c1 is highlighted green. Next click destination e3 on the board.";
+    let thought_b = "The bishop is still on c1 and no longer highlighted. Let me try selecting c1 again.";
+    let c = Clock::default();
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Context compacted mid-task") {
+            return "Fresh look after compaction — clicking e3 at 400, 675.</think>Moved bishop to e3.<|im_end|>".into();
+        }
+        let k = s.fetch_add(1, Ordering::SeqCst);
+        let th = if k.is_multiple_of(2) { thought_a } else { thought_b };
+        let x = 150 + (k as u16) * 70;
+        format!("{th}</think><tool_call>{}</tool_call><|im_end|>", Action::Click((x, 500)).call_in(Some(0)))
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.think_mode = engine::stream::ThinkMode::Auto;
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Play chess.")], None, set).with_screen_that_reacts();
+    r.until(15.0);
+    assert!(r.stream.episode_compactions >= 1, "expected 2-step alternating <think> loop to trigger compaction");
+    assert!(r.sent().0.contains("Moved bishop to e3."), "expected post-compaction recovery, got {:?}", r.sent().0);
+    check_format(&r.stream.mind.transcript());
+
+    // 2. Sentence-boundary grace window on a soft adaptive follow-up limit (`followup_max = 34`, `max_thought = 200`)
+    // does NOT slice mid-coordinate or on `chess.com`, closes cleanly right after `. `, and keeps
+    // `is_decoding_next` / `needs_pre_write_mark` exact!
+    let c2 = Clock::default();
+    let long_thought = "Checking the board on chess.com right now to find the exact coordinates of the target square on the grid carefully: file e is x=400 and rank 3 is y=675. Extra trailing sentence that should be cut after the period.";
+    let turn_n = Arc::new(AtomicUsize::new(0));
+    let tn = turn_n.clone();
+    let mind2 = scripted(&c2, Speeds::TARGET, move |ctx| {
+        if ctx.ends_with("<think>") {
+            if tn.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!("Clicking first.</think><tool_call>{}</tool_call><|im_end|>", Action::Click((290, 875)).call_in(Some(0)))
+            } else {
+                format!("{long_thought}</think>Clicking e3.<|im_end|>")
+            }
+        } else {
+            "Clicking e3.<|im_end|>".into()
+        }
+    });
+    let set2 = Settings {
+        max_thought: 200,
+        think_mode: engine::stream::ThinkMode::Adaptive { followup_max: 34 },
+        measure_quiet: false,
+        ..Settings::default()
+    };
+    let mut st = Stream::new(mind2, TOK.clone(), &SYSTEM, set2, None).unwrap();
+    st.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    st.deliver(Event::Typed("Click e3.".into()), 0.1).unwrap();
+    let mut thought_out = String::new();
+    let mut said_out = String::new();
+    for i in 0..800 {
+        let now = 0.1 + 0.01 * i as f64;
+        // Verify scheduler helper consistency before every step!
+        if st.writing() {
+            let dec = st.is_decoding_next();
+            let mark = st.needs_pre_write_mark();
+            if !dec {
+                assert!(!mark || st.has_urgent_barge_in(), "needs_pre_write_mark must stay false when thought_should_close triggers");
+            }
+        }
+        let (worked, out) = st.step(now).unwrap();
+        for o in out {
+            match o {
+                Out::Act { id, .. } => {
+                    st.deliver(Event::Performed { id, at: now + 0.02 }, now + 0.02).unwrap();
+                    st.deliver(Event::Frame(Frame { at: now + 0.03, image: screen(&[(290, 875, 220)]) }), now + 0.03).unwrap();
+                }
+                Out::Think(t) => thought_out.push_str(&t),
+                Out::Say(t) => said_out.push_str(&t),
+                _ => {}
+            }
+        }
+        if !worked && !said_out.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        thought_out.contains("y=675."),
+        "grace window should finish the coordinate sentence cleanly: {thought_out:?}"
+    );
+    assert!(
+        !thought_out.contains("should be cut"),
+        "grace window should stop right after the finished sentence: {thought_out:?}"
+    );
+    assert_eq!(said_out, "Clicking e3.");
+    check_format(&st.mind.transcript());
 }
