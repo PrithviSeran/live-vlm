@@ -903,6 +903,7 @@ impl ControlDaemon {
                 .spawn(move || {
                     let mut sender = Sender::default();
                     let mut next = 0.0f64;
+                    let mut sent_any_frame = false;
                     let mut last_metrics = Instant::now();
                     let mut last_audio_emit = Instant::now();
                     let mut frames_in_win = 0usize;
@@ -965,7 +966,11 @@ impl ControlDaemon {
                             std::thread::sleep(Duration::from_secs_f64((next - now).min(0.02)));
                             continue;
                         }
-                        let Some((at, image, cap)) = source_f.newest(Duration::from_millis(50)) else {
+                        let wait_ms = if sent_any_frame { 50 } else { 150 };
+                        let captured = source_f
+                            .newest(Duration::from_millis(wait_ms))
+                            .or_else(|| if !sent_any_frame { source_f.capture_initial_frame() } else { None });
+                        let Some((at, image, cap)) = captured else {
                             continue;
                         };
                         *dims_f.lock().unwrap() = ((image.width, image.height), cap);
@@ -980,6 +985,7 @@ impl ControlDaemon {
                         if writer_f.send_msg(&message, &pixels).is_err() {
                             break;
                         }
+                        sent_any_frame = true;
                         frames_in_win += 1;
                         bytes_in_win += n_bytes;
                         squares_in_win.push(update.squares.len());

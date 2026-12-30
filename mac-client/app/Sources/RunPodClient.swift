@@ -364,7 +364,7 @@ final class SshTunnelManager {
             EARS_ARG="--ears /workspace/engine/assets/stt"
         fi
         setsid "$BIN" --model "$MODEL" $ADAPTER_ARG $TOK_ARG $EARS_ARG \
-            --device cuda --dtype bf16 --live --regions --zoom --canvas --voice-mode --macos-prompt \
+            --device cuda --dtype bf16 --live --regions --zoom --canvas --voice-mode --macos-prompt --prewarm \
             --port 7878 --health-port 8000 >/tmp/livevlm-engine.log 2>&1 < /dev/null &
         if [ -x "/workspace/engine/pod/watchdog.sh" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
             setsid env MAX_BOOT_S=300 IDLE_STOP_S=900 /workspace/engine/pod/watchdog.sh >/tmp/livevlm-watchdog.log 2>&1 < /dev/null &

@@ -3083,3 +3083,134 @@ fn measure_quiet_false_skips_chance_with_identical_output() {
     assert!(op_on.iter().any(|o| o.quiet.is_some()));
     assert!(op_off.iter().all(|o| o.quiet.is_none()));
 }
+
+/// Verifies that a 4-step `zoom -> click A -> click B -> wait` cycle with incrementing zoomed region IDs is caught
+/// by `detect_repeat_loop` (normalizing `Action::Zoom` boxes), and that `zoom_result_text` explicitly reminds the
+/// model that `region = N` uses crop-local `0..1000` coordinates.
+#[test]
+fn zoom_click_wait_cycle_is_caught_by_multi_step_repeat_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let c = Clock::default();
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Loop stopped:") {
+            return format!("{pre}I could not select the piece — want me to try dragging instead?<|im_end|>");
+        }
+        // Extract the most recently injected `Zoomed region N` ID (incrementing every cycle).
+        let latest_zoom_id: usize = body
+            .rsplit("Zoomed region ")
+            .next()
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(|tok| tok.parse().ok())
+            .unwrap_or(0);
+        let k = s.fetch_add(1, Ordering::SeqCst);
+        let call = match k % 4 {
+            0 => Action::Zoom([148, 620, 594, 760]).call(),
+            1 => Action::Click((454, 720)).call_in(Some(latest_zoom_id)),
+            2 => Action::Click((399, 664)).call_in(Some(latest_zoom_id)),
+            _ => Action::Wait(400).call(),
+        };
+        format!("{pre}<tool_call>{call}</tool_call><|im_end|>")
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.allow_zoom = true;
+    set.think_mode = engine::stream::ThinkMode::Off;
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Move the bishop to e2.")], None, set).with_a_client();
+    r.until(15.0);
+
+    // 2 full 4-step cycles (= 4 clicks) execute; the 3rd zoom hits the 4-step repeat guard and stops cleanly.
+    assert_eq!(r.acts().len(), 4, "expected 2 cycles (4 clicks) before 4-step zoom cycle stops, got {:?}", r.acts());
+    let t = r.stream.mind.transcript();
+    assert!(
+        t.contains("LOCAL 0..1000 inside this zoomed crop"),
+        "expected zoom result to remind model of crop-local coordinates:\n{t}"
+    );
+    assert!(t.contains("4-step loop"), "expected 4-step repeat loop warning in transcript:\n{t}");
+    assert!(
+        r.sent().0.contains("I could not select the piece"),
+        "expected spoken stuck handoff after 4-step loop stop, got {:?}",
+        r.sent().0
+    );
+    check_format(&t);
+}
+
+/// Verifies that 3 consecutive identical non-trivial `<think>` blocks trigger an immediate Sawtooth episode
+/// compaction (shattering KV verbatim-copying attractors even when actions differ), and when compaction is
+/// disabled (or the attractor persists), cleanly hands off to a spoken explanation turn.
+#[test]
+fn verbatim_repeated_think_shatters_kv_attractor_with_compaction_and_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stuck_thought =
+        "The user is saying Look at it again. Let me check the board and find the bishop on f1.";
+
+    // Case 1: Compaction enabled — 3rd identical `<think>` triggers Sawtooth compaction; after compaction
+    // the model breaks free with a fresh thought and finishes cleanly.
+    let c = Clock::default();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let t1 = turns.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Context compacted mid-task") {
+            return "Fresh look after compaction — bishop is clearly on f1.</think>Done moving the bishop.<|im_end|>".into();
+        }
+        let k = t1.fetch_add(1, Ordering::SeqCst);
+        let x = 200 + (k as u16) * 80;
+        format!("{stuck_thought}</think><tool_call>{}</tool_call><|im_end|>", Action::Click((x, 500)).call_in(Some(0)))
+    });
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.think_mode = engine::stream::ThinkMode::Auto;
+    let mut r = Run::set(mind, &c, vec![frame(0.0, &[]), typed(0.2, "Play chess.")], None, set).with_screen_that_reacts();
+    r.until(15.0);
+
+    assert_eq!(r.acts().len(), 3, "expected 3 distinct clicks before 3rd verbatim <think> compacts, got {:?}", r.acts());
+    assert!(r.stream.episode_compactions >= 1, "expected immediate Sawtooth compaction on 3rd verbatim <think>");
+    assert!(r.sent().0.contains("Done moving the bishop."), "expected clean recovery post-compaction, got {:?}", r.sent().0);
+    check_format(&r.stream.mind.transcript());
+
+    // Case 2: Compaction disabled — 3rd identical `<think>` hard-stops into a spoken-only handoff turn
+    // (properly waiting for the pending click's tool result first so chat format stays valid).
+    let c2 = Clock::default();
+    let turns2 = Arc::new(AtomicUsize::new(0));
+    let t2 = turns2.clone();
+    let mind2 = scripted(&c2, Speeds::TARGET, move |ctx| {
+        let body = after_system(ctx);
+        if body.contains("Loop stopped:") {
+            return "Telling the user I am stuck.</think>I got stuck repeating the same thought — could you click the bishop for me?<|im_end|>".into();
+        }
+        let k = t2.fetch_add(1, Ordering::SeqCst);
+        let x = 200 + (k as u16) * 80;
+        format!("{stuck_thought}</think><tool_call>{}</tool_call><|im_end|>", Action::Click((x, 500)).call_in(Some(0)))
+    });
+    let mut set2 = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set2.think_mode = engine::stream::ThinkMode::Auto;
+    set2.compact_idle_tokens = 0;
+    set2.compact_hard_tokens = 0;
+    let mut r2 = Run::set(mind2, &c2, vec![frame(0.0, &[]), typed(0.2, "Play chess.")], None, set2).with_a_client();
+    r2.until(15.0);
+
+    assert_eq!(r2.acts().len(), 3, "expected 3 clicks before repeated-<think> handoff, got {:?}", r2.acts());
+    assert!(
+        r2.sent().0.contains("I got stuck repeating the same thought"),
+        "expected spoken handoff on repeated <think>, got {:?}",
+        r2.sent().0
+    );
+    check_format(&r2.stream.mind.transcript());
+}
+
+/// Verifies that `--voice-mode` and `--zoom` system instructions explicitly guard against the two prompt-level
+/// failure modes seen in live E2E sessions (claiming replies are text-only, and passing Region 0 coords to zoomed regions).
+#[test]
+fn voice_and_zoom_prompts_guard_against_text_only_and_coordinate_frame_mixup() {
+    assert!(
+        engine::prompt::VOICE_INSTRUCTIONS.contains("LIVE VOICE OUTPUT IS ACTIVE")
+            && engine::prompt::VOICE_INSTRUCTIONS.contains("Never claim your replies are text-only"),
+        "VOICE_INSTRUCTIONS must prevent text-only reply hallucinations"
+    );
+    assert!(
+        engine::prompt::ZOOM_INSTRUCTIONS.contains("Never pass full-screen Region 0 coordinates with a zoomed region ID"),
+        "ZOOM_INSTRUCTIONS must explicitly warn against Region 0 coords on zoomed regions"
+    );
+}

@@ -482,6 +482,12 @@ pub struct Stream<M: Mind> {
     call: Vec<u8>,
     /// Spoken text emitted during the current turn (captured for rolling compaction history).
     turn_said: String,
+    /// Thinking text emitted during the current turn (captured to detect verbatim KV-copying `<think>` loops).
+    turn_thought: String,
+    /// Normalized non-trivial `<think>` from the previous kept turn (`len >= 30`) for repeated-thought detection.
+    last_thought: Option<String>,
+    /// Consecutive kept turns emitting the exact same normalized `<think>` text.
+    thought_dup_streak: usize,
     /// Structured text entries accumulated since the last episodic checkpoint (promoted on sawtooth compaction).
     ep_dialogue: Vec<EpisodeEntry>,
     /// Actions emitted since the last episodic checkpoint (collapsed into a concise summary on promotion).
@@ -612,6 +618,9 @@ impl<M: Mind> Stream<M> {
             partial: vec![],
             call: vec![],
             turn_said: String::new(),
+            turn_thought: String::new(),
+            last_thought: None,
+            thought_dup_streak: 0,
             ep_dialogue: vec![],
             ep_actions: vec![],
             episode_seq: 0,
@@ -942,7 +951,11 @@ impl<M: Mind> Stream<M> {
         if self.pending.is_empty() && self.settle.is_none() && !self.pending_zooms.is_empty() {
             return true;
         }
-        if !self.stuck_handoff_sent && self.stuck_handoff.is_some() {
+        if !self.stuck_handoff_sent
+            && self.stuck_handoff.is_some()
+            && self.pending.is_empty()
+            && self.pending_zoom_req.is_none()
+        {
             return true;
         }
         if !self.asked && !self.pending.is_empty() {
@@ -1150,8 +1163,12 @@ impl<M: Mind> Stream<M> {
         // 4b. Spoken-only stuck handoff after a repeat-loop stop: inject one clean user turn instructing the
         // assistant to explain what blocked it (no tools allowed) instead of going silently mute.
         if !self.stuck_handoff_sent
+            && self.pending.is_empty()
+            && self.pending_zoom_req.is_none()
+            && self.results.is_empty()
             && let Some(desc) = self.stuck_handoff.clone()
         {
+            self.clear_pending_zooms(false);
             self.stuck_handoff_sent = true;
             let mut ids = vec![];
             self.input(&mut ids, true);
@@ -1338,6 +1355,8 @@ impl<M: Mind> Stream<M> {
         self.crops_since_full = 0;
         self.force_full_frame = false;
         self.passive_dup_streak = 0;
+        self.last_thought = None;
+        self.thought_dup_streak = 0;
         self.cancels = 0;
         self.settle = None;
         self.acted_at = f64::NEG_INFINITY;
@@ -1505,6 +1524,8 @@ impl<M: Mind> Stream<M> {
                     // Typed words are whole, and end whatever was being said.
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
+                    self.last_thought = None;
+                    self.thought_dup_streak = 0;
                     self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
@@ -1535,6 +1556,8 @@ impl<M: Mind> Stream<M> {
                     ids.extend(self.tok.text(&msg));
                     (self.hearing, self.asked, self.active, self.suppress_idle_open) = (false, true, true, false);
                     self.words_since_peek = 0;
+                    self.last_thought = None;
+                    self.thought_dup_streak = 0;
                     self.clear_pending_zooms(true);
                     self.consecutive_zooms = 0;
                     if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
@@ -1813,6 +1836,7 @@ impl<M: Mind> Stream<M> {
         (self.news, self.asked) = (false, false);
         self.partial.clear();
         self.turn_said.clear();
+        self.turn_thought.clear();
         Ok(())
     }
 
@@ -1842,6 +1866,7 @@ impl<M: Mind> Stream<M> {
         });
         self.partial.clear();
         self.turn_said.clear();
+        self.turn_thought.clear();
         Ok(())
     }
 
@@ -2141,6 +2166,10 @@ impl<M: Mind> Stream<M> {
                                     self.pending.push(req_id);
                                     self.pending_zoom_req = Some((req_id, region_id, padded));
                                     self.consecutive_zooms += 1;
+                                    self.recent_actions.push_back(Action::Zoom(padded));
+                                    while self.recent_actions.len() > 24 {
+                                        self.recent_actions.pop_front();
+                                    }
                                     self.cancels = 0;
                                     let [x0, y0, x1, y1] = padded;
                                     turn.note.calls += 1;
@@ -2161,6 +2190,10 @@ impl<M: Mind> Stream<M> {
                                             let [x0, y0, x1, y1] = exact_rect.box_1000;
                                             self.pending_zooms.push_back((id, exact_rect, zoom_img));
                                             self.consecutive_zooms += 1;
+                                            self.recent_actions.push_back(Action::Zoom(exact_rect.box_1000));
+                                            while self.recent_actions.len() > 24 {
+                                                self.recent_actions.pop_front();
+                                            }
                                             self.results.push_back(Some(zoom_result_text(id, exact_rect, self.consecutive_zooms)));
                                             self.cancels = 0;
                                             turn.note.calls += 1;
@@ -2276,6 +2309,39 @@ impl<M: Mind> Stream<M> {
             self.flush(out, !matches!(turn.part, Writing::Thought { .. }));
             self.stood = Stood { input: false, text: false, owed };
             let said = std::mem::take(&mut self.turn_said);
+            let thought = std::mem::take(&mut self.turn_thought);
+            if !turn.note.cut && self.stuck_handoff.is_none() && !turn.repeat_stopped {
+                let norm_thought = normalize_spoken_for_dup(&thought);
+                if norm_thought.len() >= 30 {
+                    if self.last_thought.as_deref() == Some(norm_thought.as_str()) {
+                        self.thought_dup_streak += 1;
+                        let can_compact = self.set.compact_idle_tokens > 0 || self.set.compact_hard_tokens > 0;
+                        if self.thought_dup_streak == 2 && can_compact {
+                            // 3 consecutive identical non-trivial `<think>` blocks: shatter the KV verbatim-copying
+                            // attractor via immediate Sawtooth compaction before the model wastes more turns.
+                            self.loop_compact_pending = true;
+                            self.push_failed("Repeated identical reasoning loop — reset context".into());
+                        } else if (self.thought_dup_streak >= 3 || (self.thought_dup_streak >= 2 && !can_compact))
+                            && self.set.max_repeats > 0
+                        {
+                            self.stuck_handoff = Some("the same reasoning".into());
+                            self.stuck_handoff_sent = false;
+                            self.recent_actions.clear();
+                            self.repeat_cycle.clear();
+                            self.loop_compact_pending = false;
+                            self.last_thought = None;
+                            self.thought_dup_streak = 0;
+                            turn.repeat_stopped = true;
+                        }
+                    } else {
+                        self.last_thought = Some(norm_thought);
+                        self.thought_dup_streak = 0;
+                    }
+                } else if !norm_thought.is_empty() {
+                    self.last_thought = None;
+                    self.thought_dup_streak = 0;
+                }
+            }
             if !said.trim().is_empty() {
                 self.ep_dialogue.push(EpisodeEntry::Assistant(clip(said.trim(), 600)));
                 self.push_conversation(format!("Assistant: {}", clip(said.trim(), 360)));
@@ -2296,6 +2362,7 @@ impl<M: Mind> Stream<M> {
         } else {
             self.partial.clear();
             self.turn_said.clear();
+            self.turn_thought.clear();
             let rewound = self.back(turn.opened).is_ok();
             if rewound {
                 self.mind.unmark(turn.opened);
@@ -2386,6 +2453,8 @@ impl<M: Mind> Stream<M> {
             self.partial.drain(..whole);
             if words {
                 self.turn_said.push_str(&text);
+            } else {
+                self.turn_thought.push_str(&text);
             }
             out.push(if words { Out::Say(text) } else { Out::Think(text) });
         }
@@ -2398,6 +2467,8 @@ impl<M: Mind> Stream<M> {
             self.partial.clear();
             if words {
                 self.turn_said.push_str(&text);
+            } else {
+                self.turn_thought.push_str(&text);
             }
             out.push(if words { Out::Say(text) } else { Out::Think(text) });
         }
@@ -2528,16 +2599,19 @@ impl<M: Mind> Stream<M> {
     }
 }
 
-/// Formats the `<|im_start|>tool` reply for a completed `Action::Zoom`, explicitly signaling on the 2nd consecutive
-/// zoom that the zoom limit has been reached so the model acts immediately instead of attempting a 3rd zoom.
+/// Formats the `<|im_start|>tool` reply for a completed `Action::Zoom`, reminding the model that coordinates
+/// passed with `region = {id}` are crop-local `0..1000` (not full-screen Region 0 coordinates), and explicitly
+/// signaling on the 2nd consecutive zoom that the zoom limit has been reached.
 fn zoom_result_text(id: usize, rect: Rect, consecutive_zooms: usize) -> String {
     let [x0, y0, x1, y1] = rect.box_1000;
     if consecutive_zooms >= 2 {
         format!(
-            "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]. Zoom limit reached — now act directly on region {id} or reply to the user; do not call zoom again."
+            "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]. Coordinates with region = {id} are LOCAL 0..1000 inside this zoomed crop (never pass full-screen region 0 coordinates with region = {id}). Zoom limit reached — now act directly on region {id} or reply to the user; do not call zoom again."
         )
     } else {
-        format!("Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}].")
+        format!(
+            "Zoomed into region {id} [{x0}, {y0}, {x1}, {y1}]. Coordinates with region = {id} are LOCAL 0..1000 inside this zoomed crop (top-left [0, 0] to bottom-right [1000, 1000]); use region = 0 for full-screen coordinates."
+        )
     }
 }
 
@@ -2591,7 +2665,10 @@ fn same_action_for_repeat(a: &Action, b: &Action) -> bool {
                 && normalize_auto_id(c1.id.as_deref()) == normalize_auto_id(c2.id.as_deref())
         }
         (Action::Wait(_), Action::Wait(_)) => true,
-        (Action::Zoom(_), Action::Zoom(_)) => false,
+        (Action::Zoom(b1), Action::Zoom(b2)) => {
+            const ZOOM_JITTER: u16 = 25;
+            (0..4).all(|i| b1[i].abs_diff(b2[i]) <= ZOOM_JITTER)
+        }
         _ => a == b,
     }
 }

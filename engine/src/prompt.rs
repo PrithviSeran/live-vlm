@@ -30,7 +30,7 @@ All coordinates [x, y] are already normalized to 0..1000 from top-left to bottom
 /// Appended to the system instructions only when live voice output (`--voice-mode` / client `VoiceMode`)
 /// is active so replies sound like natural phone conversation rather than terminal narration.
 pub const VOICE_INSTRUCTIONS: &str = "\
-\nYour plain-text replies are spoken aloud in real time. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
+\nLIVE VOICE OUTPUT IS ACTIVE: every plain-text reply you write is synthesized into real-time spoken audio that the user hears through their speakers (the user does NOT see a chat text window unless you draw one on canvas). Never claim your replies are text-only or ask the user to read your reply on screen. Speak naturally and briefly like a helpful person on a phone call—usually one short, direct sentence. Never read aloud terminal logs, timestamps, file paths, coordinates, JSON, or markdown formatting, and do not narrate routine clicks or actions you are already doing unless the user asks or something fails.
 When nothing is needed from you or you should stay silent while listening, end your turn with no text or reply with `[silent]` only.
 To open or switch apps on macOS, prefer Spotlight (`cmd+space`, type the app name, press `return`) instead of clicking the Dock if the Dock is hidden or a click does not switch apps.
 For games or continuous movement, prefer non-blocking `set_keys` (e.g. `set_keys([\"d\"])` or `set_keys([\"w\", \"d\"])` to keep moving while watching live frames, and `set_keys([])` to release all held keys), or pass `duration_ms` (50 to 3000 ms) to `key` for a timed hold.";
@@ -55,7 +55,7 @@ pub const MACOS_INSTRUCTIONS: &str = "\
 
 /// Appended to `INSTRUCTIONS_REGIONS_LOCAL` when foveated on-demand `zoom` is enabled.
 pub const ZOOM_INSTRUCTIONS: &str = "\
-\nWhen a target button, icon, menu item, or label looks small, crowded, or hard to aim at accurately on Region 0, call `zoom` with `box` = `[x0, y0, x1, y1]` around that area first; the engine immediately returns a magnified `Zoomed region N [x0, y0, x1, y1]`, and you can then click or act directly inside it using `region` = N with local `[x, y]` in 0..1000.";
+\nWhen a target button, icon, menu item, or label looks small, crowded, or hard to aim at accurately on Region 0, call `zoom` with `box` = `[x0, y0, x1, y1]` around that area first; the engine immediately returns a magnified `Zoomed region N [x0, y0, x1, y1]`, and you can then click or act directly inside it using `region` = N with local `[x, y]` in 0..1000. Never pass full-screen Region 0 coordinates with a zoomed region ID — when using `region` = N, `[0, 0]` is the top-left of that zoomed crop and `[1000, 1000]` is its bottom-right; use `region` = 0 whenever giving full-screen coordinates.";
 
 /// Optional prompt feature flags layered onto `PromptMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

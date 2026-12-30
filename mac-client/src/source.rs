@@ -28,6 +28,11 @@ pub trait Source {
     fn capture_native_zoom(&self, _box_1000: [u16; 4], _picture: (usize, usize), _capture: (usize, usize)) -> Option<Result<(Image, [u16; 4])>> {
         None
     }
+    /// Captures an immediate full-screen snapshot for Frame 0 when the push stream has not delivered a frame yet
+    /// (e.g., on a completely static desktop at session connect).
+    fn capture_initial_frame(&self) -> Option<Captured> {
+        None
+    }
 }
 
 /// Holds one picture and its active capture dimensions together so readers never observe torn dimensions.
@@ -52,6 +57,7 @@ impl Slot {
 
 pub struct Screen {
     slot: Arc<Slot>,
+    start: Instant,
     size: (usize, usize),
     capture: (usize, usize),
     display_index: usize,
@@ -139,33 +145,36 @@ struct Receiver {
     start: Instant,
 }
 
+fn bgra_sample_to_padded_image(sample: &CMSampleBuffer) -> Option<(Image, (usize, usize))> {
+    let buffer = sample.pixel_buffer()?;
+    let pixels = buffer.lock(CVPixelBufferLockFlags::READ_ONLY).ok()?;
+    let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // Safety: the buffer stays locked for reading for as long as `pixels` lives.
+    let data = unsafe { pixels.as_slice() }?;
+    // A screen is seldom a whole number of squares. The picture is filled out with black at the right and the
+    // bottom, never stretched: stretching blurs text and makes what scrolled differ from what it was.
+    let (wide, high) = (w.next_multiple_of(UNIT), h.next_multiple_of(UNIT));
+    let mut rgb = Vec::with_capacity(wide * high * 3);
+    for row in data.chunks(stride).take(h) {
+        rgb.extend(row[..w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+        rgb.resize(rgb.len() + (wide - w) * 3, 0);
+    }
+    rgb.resize(wide * high * 3, 0);
+    Image::new(wide, high, rgb).ok().map(|image| (image, (w, h)))
+}
+
 impl SCStreamOutputTrait for Receiver {
     fn did_output_sample_buffer(&self, sample: CMSampleBuffer, _: SCStreamOutputType) {
         // macOS marks frames in which nothing changed. Those carry no picture.
         if !matches!(sample.frame_status(), Some(SCFrameStatus::Complete | SCFrameStatus::Started)) {
             return;
         }
-        let Some(buffer) = sample.pixel_buffer() else { return };
-        let Ok(pixels) = buffer.lock(CVPixelBufferLockFlags::READ_ONLY) else { return };
-        let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
-        if w == 0 || h == 0 {
-            return;
-        }
-        // Safety: the buffer stays locked for reading for as long as `pixels` lives.
-        let Some(data) = (unsafe { pixels.as_slice() }) else { return };
-        // A screen is seldom a whole number of squares. The picture is filled out with black at the right and the
-        // bottom, never stretched: stretching blurs text and makes what scrolled differ from what it was.
-        let (wide, high) = (w.next_multiple_of(UNIT), h.next_multiple_of(UNIT));
-        let mut rgb = Vec::with_capacity(wide * high * 3);
-        for row in data.chunks(stride).take(h) {
-            rgb.extend(row[..w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
-            rgb.resize(rgb.len() + (wide - w) * 3, 0);
-        }
-        rgb.resize(wide * high * 3, 0);
+        let Some((image, cap)) = bgra_sample_to_padded_image(&sample) else { return };
         let age = sample.display_time().map_or(0.0, seconds_since);
-        if let Ok(image) = Image::new(wide, high, rgb) {
-            self.slot.put(self.start.elapsed().as_secs_f64() - age, image, (w, h));
-        }
+        self.slot.put(self.start.elapsed().as_secs_f64() - age, image, cap);
     }
 }
 
@@ -290,7 +299,7 @@ impl Screen {
             stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
         }
         stream.start_capture()?;
-        Ok(Self { slot, size, capture: cap, display_index: index, filter: Mutex::new(filter), stream })
+        Ok(Self { slot, start, size, capture: cap, display_index: index, filter: Mutex::new(filter), stream })
     }
 
     /// Dynamically updates excluded window IDs (e.g. when `LiveVLM.app` opens/closes its Activity Drawer)
@@ -436,6 +445,15 @@ impl Source for Screen {
 
     fn capture_native_zoom(&self, box_1000: [u16; 4], picture: (usize, usize), capture: (usize, usize)) -> Option<Result<(Image, [u16; 4])>> {
         Some(self.capture_zoom_rect(box_1000, picture, capture))
+    }
+
+    fn capture_initial_frame(&self) -> Option<Captured> {
+        let cfg = settings(self.capture).ok()?;
+        let filter = self.filter.lock().unwrap();
+        let sample = SCScreenshotManager::capture_sample_buffer(&filter, &cfg).ok()?;
+        drop(filter);
+        let (image, cap) = bgra_sample_to_padded_image(&sample)?;
+        Some((self.start.elapsed().as_secs_f64(), image, cap))
     }
 }
 
