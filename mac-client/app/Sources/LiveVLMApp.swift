@@ -919,57 +919,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.updateExcludedWindows(ids)
     }
 
-    // MARK: - Quiet Right-Click Context Menu (Hidden Until Right-Clicked)
+    // MARK: - Quiet Right-Click Context Menu (Quit Only)
 
     private func showContextMenu(from event: NSEvent) {
-        state.refreshPermissions()
         let menu = NSMenu()
-
-        if let podId = state.activeManagedPodId {
-            let stopPodItem = NSMenuItem(
-                title: String(format: "Terminate H200 Pod %@ ($%.2f)…", podId, state.activePodSpendUsd),
-                action: #selector(menuTerminatePod),
-                keyEquivalent: ""
-            )
-            stopPodItem.target = self
-            menu.addItem(stopPodItem)
-            menu.addItem(.separator())
-        }
-
-        let screenItem = NSMenuItem(
-            title: state.hasScreenPermission ? "Screen Recording · Allowed" : "Allow Screen Recording…",
-            action: #selector(menuAllowScreen),
-            keyEquivalent: ""
-        )
-        screenItem.target = self
-        screenItem.isEnabled = !state.hasScreenPermission
-        menu.addItem(screenItem)
-
-        let micItem = NSMenuItem(
-            title: state.micPermission == "granted" ? "Microphone · Allowed" : "Allow Microphone…",
-            action: #selector(menuAllowMic),
-            keyEquivalent: ""
-        )
-        micItem.target = self
-        micItem.isEnabled = state.micPermission != "granted"
-        menu.addItem(micItem)
-
-        let axItem = NSMenuItem(
-            title: state.hasAccessibilityPermission ? "Accessibility · Allowed" : "Allow Accessibility…",
-            action: #selector(menuAllowAccessibility),
-            keyEquivalent: ""
-        )
-        axItem.target = self
-        axItem.isEnabled = !state.hasAccessibilityPermission
-        menu.addItem(axItem)
-
-        menu.addItem(.separator())
-
-        let relaunchItem = NSMenuItem(title: "Relaunch LiveVLM", action: #selector(menuRelaunch), keyEquivalent: "")
-        relaunchItem.target = self
-        menu.addItem(relaunchItem)
-
-        let quitItem = NSMenuItem(title: "Quit LiveVLM", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -980,19 +934,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func menuTerminatePod() {
-        Task { _ = await state.stopManagedPod(terminate: true) }
-    }
-    @objc private func menuAllowScreen() { state.requestScreenRecordingAccess() }
-    @objc private func menuAllowMic() {
-        if state.micPermission == "not_determined" {
-            state.requestMicrophoneAccess()
-        } else {
-            state.openSystemSettings("Privacy_Microphone")
-        }
-    }
-    @objc private func menuAllowAccessibility() { state.requestAccessibilityAccess() }
-    @objc private func menuRelaunch() { state.relaunchApp() }
     @objc private func menuQuit() {
         closeStageOrb()
         hideFloatingOrb()
@@ -1007,56 +948,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if confirmedQuit {
             return .terminateNow
         }
-        guard let podId = state.activeManagedPodId else {
+        let hasActiveSession = (state.phase != "offline") || (state.activeManagedPodId != nil)
+        guard hasActiveSession else {
             state.shutdownForQuit()
             return .terminateNow
         }
         let alert = NSAlert()
-        alert.messageText = "An H200 session pod is still running"
-        alert.informativeText = String(
-            format: "Pod %@ ($5.32/hr, ~$%.2f so far) is still active. Stop or terminate it before quitting?",
-            podId,
-            state.activePodSpendUsd
-        )
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Terminate & Quit")
-        alert.addButton(withTitle: "Stop & Quit")
-        alert.addButton(withTitle: "Leave Running & Quit")
+        alert.messageText = "Quit LiveVLM?"
+        alert.informativeText = "Your active session will end."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        let resp = alert.runModal()
-        switch resp {
-        case .alertFirstButtonReturn:
-            Task { @MainActor in
-                let ok = await state.stopManagedPod(terminate: true)
-                if ok {
-                    confirmedQuit = true
-                    state.shutdownForQuit()
-                    NSApp.reply(toApplicationShouldTerminate: true)
-                } else {
-                    NSApp.reply(toApplicationShouldTerminate: false)
-                }
-            }
-            return .terminateLater
-        case .alertSecondButtonReturn:
-            Task { @MainActor in
-                let ok = await state.stopManagedPod(terminate: false)
-                if ok {
-                    confirmedQuit = true
-                    state.shutdownForQuit()
-                    NSApp.reply(toApplicationShouldTerminate: true)
-                } else {
-                    NSApp.reply(toApplicationShouldTerminate: false)
-                }
-            }
-            return .terminateLater
-        case .alertThirdButtonReturn:
-            confirmedQuit = true
-            state.shutdownForQuit()
-            return .terminateNow
-        default:
+        guard alert.runModal() == .alertFirstButtonReturn else {
             return .terminateCancel
         }
+        if state.activeManagedPodId != nil {
+            Task { @MainActor in
+                _ = await state.stopManagedPod(terminate: true)
+                confirmedQuit = true
+                state.shutdownForQuit()
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        confirmedQuit = true
+        state.shutdownForQuit()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
