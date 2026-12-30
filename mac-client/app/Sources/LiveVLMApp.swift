@@ -8,6 +8,148 @@ final class OrbStagePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Non-activating always-on-top floating panel hosting ONLY the live 3D Metal orb while a session is running.
+final class FloatingOrbPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Circular hover / click-to-end / drag-to-reposition interaction surface for the floating Metal orb widget.
+final class FloatingOrbInteractionView: NSView {
+    var onClick: (() -> Void)?
+    var onRightClick: ((NSEvent) -> Void)?
+    var onDragFinished: ((NSPoint) -> Void)?
+    weak var scaleTarget: NSView?
+
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    private var didDrag = false
+    private var dragStartMouse: NSPoint = .zero
+    private var dragStartOrigin: NSPoint = .zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        toolTip = "Click to end session · Drag to move"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .cursorUpdate],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if isHovered {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        NSCursor.pointingHand.set()
+        applyHoverScale()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        NSCursor.arrow.set()
+        applyHoverScale()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        didDrag = false
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = window?.frame.origin ?? .zero
+        applyHoverScale()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let win = window else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - dragStartMouse.x
+        let dy = current.y - dragStartMouse.y
+        if !didDrag && hypot(dx, dy) >= 5.0 {
+            didDrag = true
+            isPressed = false
+            applyHoverScale()
+        }
+        if didDrag {
+            let proposed = NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy)
+            let clamped = Self.clampOrigin(proposed, size: win.frame.size)
+            win.setFrameOrigin(clamped)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDrag = didDrag
+        let wasPressed = isPressed
+        isPressed = false
+        didDrag = false
+        applyHoverScale()
+
+        if wasDrag {
+            if let origin = window?.frame.origin {
+                onDragFinished?(origin)
+            }
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        let r = min(bounds.width, bounds.height) * 0.5
+        let insideCircle = hypot(local.x - bounds.midX, local.y - bounds.midY) <= r + 4.0
+        if wasPressed && insideCircle {
+            onClick?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?(event)
+    }
+
+    private func applyHoverScale() {
+        guard let target = scaleTarget, let root = target.layer else { return }
+        let s: CGFloat = isPressed ? 0.93 : (isHovered ? 1.07 : 1.0)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.16)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        let cx = target.bounds.midX
+        let cy = target.bounds.midY
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, cx, cy, 0)
+        t = CATransform3DScale(t, s, s, 1.0)
+        t = CATransform3DTranslate(t, -cx, -cy, 0)
+        root.transform = t
+        CATransaction.commit()
+    }
+
+    static func clampOrigin(_ origin: NSPoint, size: NSSize) -> NSPoint {
+        let center = NSPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let vis = screen?.visibleFrame else { return origin }
+        let pad: CGFloat = 10
+        let x = min(max(origin.x, vis.minX + pad), vis.maxX - size.width - pad)
+        let y = min(max(origin.y, vis.minY + pad), vis.maxY - size.height - pad)
+        return NSPoint(x: x, y: y)
+    }
+}
+
 /// Tactile sculpted capsule button rendered cleanly in AppKit (zero SwiftUI macro overhead, smooth hover/press).
 final class SessionCapsuleButton: NSView {
     var onClick: (() -> Void)?
@@ -159,6 +301,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var headerOrb: OrbMetalView!
     private var stagePanel: OrbStagePanel!
     private var stageOrb: OrbMetalView!
+    private var floatingOrbPanel: FloatingOrbPanel!
+    private var floatingOrb: OrbMetalView!
+    private var floatingOrbVisible = false
+    private var floatingOrbClosing = false
     private var actionButton: SessionCapsuleButton!
     private var outsideClickMonitor: Any?
     private var cancellables: Set<AnyCancellable> = []
@@ -167,6 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let panelWidth: CGFloat = 224
     private let panelHeight: CGFloat = 266
+    private let floatingOrbSize: CGFloat = 88
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -174,7 +321,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupHeaderOrb()
         setupStageOrbPanel()
+        setupFloatingOrbOverlay()
         observeState()
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.floatingOrbPanel != nil else { return }
+                let clamped = FloatingOrbInteractionView.clampOrigin(
+                    self.floatingOrbPanel.frame.origin,
+                    size: self.floatingOrbPanel.frame.size
+                )
+                self.floatingOrbPanel.setFrameOrigin(clamped)
+            }
+        }
     }
 
     // MARK: - Header Logo (Animated 60 FPS Mini 3D Metal Orb)
@@ -226,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let orb = OrbMetalView(frame: orbRect, isMiniHeader: false)
         orb.visualState = .idle
+        orb.setRenderingActive(false)
         holder.addSubview(orb)
         stageOrb = orb
 
@@ -262,6 +426,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         stagePanel = panel
+    }
+
+    // MARK: - Always-On-Top Floating Metal Orb Overlay (Visible Only While Running)
+
+    private func setupFloatingOrbOverlay() {
+        let size = NSSize(width: floatingOrbSize, height: floatingOrbSize)
+        let origin = initialFloatingOrbOrigin()
+        let panel = FloatingOrbPanel(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+
+        let holder = NSView(frame: NSRect(origin: .zero, size: size))
+        holder.wantsLayer = true
+        holder.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let inset: CGFloat = 4
+        let orbRect = NSRect(x: inset, y: inset, width: floatingOrbSize - inset * 2, height: floatingOrbSize - inset * 2)
+        let orb = OrbMetalView(frame: orbRect, isMiniHeader: false, driveInBackground: true)
+        orb.visualState = .idle
+        orb.setRenderingActive(false)
+        holder.addSubview(orb)
+        floatingOrb = orb
+
+        let interact = FloatingOrbInteractionView(frame: NSRect(origin: .zero, size: size))
+        interact.scaleTarget = holder
+        interact.onClick = { [weak self] in
+            self?.handleFloatingOrbEndSession()
+        }
+        interact.onRightClick = { [weak self] ev in
+            self?.showContextMenu(from: ev)
+        }
+        interact.onDragFinished = { origin in
+            UserDefaults.standard.set(Double(origin.x), forKey: "floatingOrbX")
+            UserDefaults.standard.set(Double(origin.y), forKey: "floatingOrbY")
+            UserDefaults.standard.set(true, forKey: "floatingOrbHasSavedPos")
+        }
+        holder.addSubview(interact)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
+            glass.style = .regular
+            glass.cornerRadius = floatingOrbSize / 2
+            glass.tintColor = NSColor(white: 0.02, alpha: 0.54)
+            glass.contentView = holder
+            panel.contentView = glass
+        } else {
+            let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            fx.material = .hudWindow
+            fx.blendingMode = .behindWindow
+            fx.state = .active
+            fx.wantsLayer = true
+            fx.layer?.cornerRadius = floatingOrbSize / 2
+            fx.layer?.masksToBounds = true
+            fx.addSubview(holder)
+            panel.contentView = fx
+        }
+
+        floatingOrbPanel = panel
+    }
+
+    private func initialFloatingOrbOrigin() -> NSPoint {
+        let size = NSSize(width: floatingOrbSize, height: floatingOrbSize)
+        let ud = UserDefaults.standard
+        if ud.bool(forKey: "floatingOrbHasSavedPos") {
+            let saved = NSPoint(x: ud.double(forKey: "floatingOrbX"), y: ud.double(forKey: "floatingOrbY"))
+            return FloatingOrbInteractionView.clampOrigin(saved, size: size)
+        }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return NSPoint(x: vis.maxX - floatingOrbSize - 24, y: vis.minY + 24)
+    }
+
+    private func showFloatingOrb() {
+        guard let panel = floatingOrbPanel else { return }
+        floatingOrbClosing = false
+        if floatingOrbVisible && panel.isVisible {
+            return
+        }
+        floatingOrbVisible = true
+        floatingOrb.setRenderingActive(true)
+
+        let clamped = FloatingOrbInteractionView.clampOrigin(panel.frame.origin, size: panel.frame.size)
+        panel.setFrameOrigin(clamped)
+        panel.alphaValue = 0.0
+        panel.orderFrontRegardless()
+        syncExcludedWindows()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.24
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            panel.animator().alphaValue = 1.0
+        }
+    }
+
+    private func hideFloatingOrb() {
+        guard let panel = floatingOrbPanel else { return }
+        guard floatingOrbVisible || panel.isVisible else {
+            floatingOrb.setRenderingActive(false)
+            return
+        }
+        floatingOrbVisible = false
+        floatingOrbClosing = true
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.floatingOrbClosing else { return }
+                self.floatingOrbClosing = false
+                self.floatingOrbPanel.orderOut(nil)
+                self.floatingOrbPanel.alphaValue = 1.0
+                self.floatingOrb.setRenderingActive(false)
+                self.syncExcludedWindows()
+            }
+        })
+    }
+
+    private func handleFloatingOrbEndSession() {
+        guard state.phase != "offline" else { return }
+        state.disconnect(reason: "overlay_orb")
     }
 
     // MARK: - Live State & Audio Sync to Both Orbs + Button
@@ -327,12 +622,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let vHi = Float(state.voiceHigh)
         let uMic = Float(min(1.0, state.micRms * 12.0))
 
-        for orb in [headerOrb, stageOrb].compactMap({ $0 }) {
+        for orb in [headerOrb, stageOrb, floatingOrb].compactMap({ $0 }) {
             orb.visualState = visual
             orb.targetVoiceLow = vLo
             orb.targetVoiceMid = vMi
             orb.targetVoiceHigh = vHi
             orb.targetUserVoice = (visual == .userSpeaking) ? uMic : 0.0
+        }
+
+        let sessionRunning = (state.phase != "offline")
+        if sessionRunning {
+            showFloatingOrb()
+        } else {
+            hideFloatingOrb()
         }
     }
 
@@ -366,6 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openStageOrb() {
         isClosing = false
         state.refreshPermissions()
+        stageOrb.setRenderingActive(true)
 
         let finalFrame = computeStageFrame()
         var startFrame = finalFrame
@@ -406,6 +709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.isClosing = false
                 self.stagePanel.orderOut(nil)
                 self.stagePanel.alphaValue = 1.0
+                self.stageOrb.setRenderingActive(false)
                 self.syncExcludedWindows()
             }
         })
@@ -455,6 +759,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var ids: [UInt32] = []
         if stagePanel.isVisible, stagePanel.windowNumber > 0 {
             ids.append(UInt32(stagePanel.windowNumber))
+        }
+        if floatingOrbPanel.isVisible, floatingOrbPanel.windowNumber > 0 {
+            ids.append(UInt32(floatingOrbPanel.windowNumber))
         }
         state.updateExcludedWindows(ids)
     }
@@ -513,7 +820,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        if let btn = statusItem.button {
+        if event.window === floatingOrbPanel, let view = floatingOrbPanel.contentView {
+            menu.popUp(positioning: nil, at: event.locationInWindow, in: view)
+        } else if let btn = statusItem.button {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
         }
     }
@@ -533,6 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuRelaunch() { state.relaunchApp() }
     @objc private func menuQuit() {
         closeStageOrb()
+        hideFloatingOrb()
         NSApp.terminate(nil)
     }
 

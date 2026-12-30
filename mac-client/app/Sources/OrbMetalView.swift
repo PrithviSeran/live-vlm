@@ -79,10 +79,12 @@ final class OrbMetalView: MTKView, MTKViewDelegate {
     private var particleBuffer: MTLBuffer!
     private var particleCount: Int = 0
     private let isMiniHeader: Bool
-    private var headerDriveTimer: Timer?
+    private let driveInBackground: Bool
+    private var driveTimer: Timer?
 
-    init(frame: NSRect, isMiniHeader: Bool = false) {
+    init(frame: NSRect, isMiniHeader: Bool = false, driveInBackground: Bool = false) {
         self.isMiniHeader = isMiniHeader
+        self.driveInBackground = isMiniHeader || driveInBackground
         let dev = MTLCreateSystemDefaultDevice()
         super.init(frame: frame, device: dev)
         commonInit()
@@ -90,14 +92,39 @@ final class OrbMetalView: MTKView, MTKViewDelegate {
 
     required init(coder: NSCoder) {
         self.isMiniHeader = false
+        self.driveInBackground = false
         super.init(coder: coder)
         self.device = MTLCreateSystemDefaultDevice()
         commonInit()
     }
 
-    // Pass mouse clicks through to parent button/container when embedded in NSStatusItem or OrbPanel.
+    // Pass mouse clicks through to parent button/container when embedded in NSStatusItem or floating overlay.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        return isMiniHeader ? nil : super.hitTest(point)
+        return (isMiniHeader || driveInBackground) ? nil : super.hitTest(point)
+    }
+
+    /// Starts or pauses GPU rendering cleanly (0% GPU/CPU while a floating overlay is hidden).
+    func setRenderingActive(_ active: Bool) {
+        if active {
+            lastFrameTime = CACurrentMediaTime()
+        }
+        if driveInBackground {
+            isPaused = true
+            if active {
+                if driveTimer == nil {
+                    let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                        self?.draw()
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    driveTimer = timer
+                }
+            } else {
+                driveTimer?.invalidate()
+                driveTimer = nil
+            }
+        } else {
+            isPaused = !active
+        }
     }
 
     private func commonInit() {
@@ -109,7 +136,7 @@ final class OrbMetalView: MTKView, MTKViewDelegate {
         colorPixelFormat = .bgra8Unorm
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         framebufferOnly = true
-        preferredFramesPerSecond = isMiniHeader ? 60 : 120
+        preferredFramesPerSecond = driveInBackground ? 60 : 120
         enableSetNeedsDisplay = false
         delegate = self
 
@@ -117,22 +144,13 @@ final class OrbMetalView: MTKView, MTKViewDelegate {
         buildPipeline(device: dev)
         buildParticles(device: dev)
 
-        if isMiniHeader {
-            // NSStatusBarButton lives in an accessory background window where MTKView's internal
-            // display link can throttle. Drive 60 FPS explicitly on the `.common` runloop mode.
-            isPaused = true
-            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                self?.draw()
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            headerDriveTimer = timer
-        } else {
-            isPaused = false
-        }
+        // NSStatusBarButton & always-on-top accessory overlays can have MTKView's CVDisplayLink
+        // throttled when another app is frontmost; drive 60 FPS explicitly on `.common` RunLoop mode.
+        setRenderingActive(true)
     }
 
     deinit {
-        headerDriveTimer?.invalidate()
+        driveTimer?.invalidate()
     }
 
     private func buildPipeline(device: MTLDevice) {
