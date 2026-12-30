@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="live-vlm" width="128" height="128" />
+  <img src="assets/logo.gif" alt="live-vlm" width="240" height="240" />
 </p>
 
 <h1 align="center">live-vlm</h1>
