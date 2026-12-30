@@ -291,6 +291,24 @@ mod tests {
             .unwrap();
         assert!(eval_out.as_deref().is_some_and(|s| s.contains(',')), "{eval_out:?}");
 
+        // `const el = document.getElementById(id)` must work without parameter-shadowing SyntaxError
+        // and must resolve the mounted card element by its `id`.
+        let shadow_eval = overlay
+            .exec(&CanvasOp {
+                action: "eval".into(),
+                id: Some("calc".into()),
+                r#box: None,
+                title: None,
+                html: None,
+                css: None,
+                js: Some("const el = document.getElementById('calc'); return el ? el.querySelector('#v').textContent : 'missing';".into()),
+                interactive: None,
+                draggable: None,
+                frameless: None,
+            })
+            .unwrap();
+        assert_eq!(shadow_eval.as_deref(), Some("99"));
+
         // Frameless transparent SVG drawing (e.g. drawing directly over a live camera/app with no card box).
         let cat_out = overlay
             .exec(&CanvasOp {

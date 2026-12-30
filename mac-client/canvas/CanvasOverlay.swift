@@ -1359,7 +1359,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
   window.canvas = canvasAPI;
 
   async function runJS(code, el, id) {
-    const fn = new Function("el", "canvas", "emit", code);
+    // Wrap user code in an inner lexical block so `const el = ...` / `let canvas = ...`
+    // safely shadows parameters instead of throwing `SyntaxError: Cannot declare a const variable twice`.
+    const fn = new Function("el", "canvas", "emit", `{\n${code}\n}`);
     const res = fn(el, canvasAPI, (ev, data) => emit(id, ev, data));
     const awaited = res && typeof res.then === "function" ? await res : res;
     if (awaited === undefined || awaited === null) return null;
@@ -1394,6 +1396,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, WKScriptMessageH
         const card = document.createElement("div");
         card.className = "canvas-card";
         card.dataset.id = id;
+        if (id && !document.getElementById(id)) {
+          card.id = id;
+        }
         const interactive = spec.interactive !== undefined && spec.interactive !== null ? !!spec.interactive : true;
         const frameless = spec.frameless !== undefined && spec.frameless !== null
           ? !!spec.frameless

@@ -29,7 +29,7 @@ use crate::vision::Image;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- what goes in and out
@@ -429,6 +429,14 @@ enum EpisodeEntry {
     Refused(String),
 }
 
+/// Pending canvas state mutation applied once the client confirms `Event::Performed` / `PerformedOutput`.
+#[derive(Clone, Debug)]
+enum CanvasMutation {
+    Upsert { id: String, summary: String },
+    Remove(String),
+    Clear,
+}
+
 /// The user's words as they arrive, typed and spoken, in the order they came.
 enum Said {
     Typed(String),
@@ -504,8 +512,13 @@ pub struct Stream<M: Mind> {
     failed_approaches: VecDeque<String>,
     /// Current in-progress spoken utterance buffer (flushed to `conversation` on `Pause`).
     heard_buf: String,
-    /// Most recent substantive user request (retained across mid-task compaction).
-    current_goal: Option<String>,
+    /// Recent distinct substantive user requests / standing preferences (most recent at back; retained across
+    /// compactions so a new request or short preference does not wipe out earlier standing directives).
+    recent_goals: VecDeque<String>,
+    /// Currently live canvas elements confirmed on screen (`id -> concise summary`), preserved across compactions.
+    active_canvas: BTreeMap<String, String>,
+    /// In-flight canvas mutations awaiting `Event::Performed` / `PerformedOutput` (discarded on `Refused`).
+    pending_canvas: Vec<(u32, CanvasMutation)>,
     /// Consecutive crop-only frames read since the last full-screen frame (`Regions` mode).
     crops_since_full: usize,
     /// Next frame read should emit a full-screen refresh even if only a small area changed (or nothing changed).
@@ -629,7 +642,9 @@ impl<M: Mind> Stream<M> {
             action_history: VecDeque::new(),
             failed_approaches: VecDeque::new(),
             heard_buf: String::new(),
-            current_goal: None,
+            recent_goals: VecDeque::new(),
+            active_canvas: BTreeMap::new(),
+            pending_canvas: vec![],
             crops_since_full: 0,
             force_full_frame: false,
             last_compact_openings: 0,
@@ -712,6 +727,7 @@ impl<M: Mind> Stream<M> {
             }
             Event::Performed { id, at } => {
                 if self.reported(id) {
+                    self.apply_pending_canvas(id, true);
                     self.acted_at = self.acted_at.max(at);
                     self.results.push_back(None);
                     let wait = if self.last_action_nonblocking { self.set.patience.min(0.05) } else { self.set.patience };
@@ -729,6 +745,7 @@ impl<M: Mind> Stream<M> {
             }
             Event::PerformedOutput { id, at, output } => {
                 if self.reported(id) {
+                    self.apply_pending_canvas(id, true);
                     self.acted_at = self.acted_at.max(at);
                     let clipped = clip(&output, 1000);
                     if !clipped.is_empty() {
@@ -752,6 +769,7 @@ impl<M: Mind> Stream<M> {
             }
             Event::Refused { id, why } => {
                 if self.reported(id) {
+                    self.apply_pending_canvas(id, false);
                     if let Some((req_id, region_id, padded_box)) = self.pending_zoom_req.take_if(|r| r.0 == id) {
                         let _ = req_id;
                         // Seamless fallback: if client native Retina zoom capture fails, crop locally from `shown`.
@@ -804,6 +822,9 @@ impl<M: Mind> Stream<M> {
                 }
             }
             Event::CanvasEvent { id, event, data } => {
+                if event == "closed" {
+                    self.active_canvas.remove(&id);
+                }
                 self.said.push_back(Said::CanvasEvent { id, event, data });
             }
         }
@@ -1265,11 +1286,68 @@ impl<M: Mind> Stream<M> {
         }
     }
 
-    /// Updates `current_goal` only for substantive utterances (4+ words) or when no goal is set yet, so brief
-    /// acknowledgements or STT fragments (e.g. "Okay, cool.", "Blow the screen.") do not wipe out the active task.
+    /// Records a substantive user request or standing preference (4+ words, or the first request when none
+    /// exist yet), keeping up to 4 recent distinct entries so a newer request or preference does not erase
+    /// earlier standing directives across compaction.
     fn maybe_set_goal(&mut self, text: &str) {
-        if self.current_goal.is_none() || text.split_whitespace().count() >= 4 {
-            self.current_goal = Some(text.to_string());
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.recent_goals.is_empty() || trimmed.split_whitespace().count() >= 4 {
+            let norm = normalize_spoken_for_dup(trimmed);
+            self.recent_goals.retain(|g| normalize_spoken_for_dup(g) != norm);
+            self.recent_goals.push_back(trimmed.to_string());
+            while self.recent_goals.len() > 4 {
+                self.recent_goals.pop_front();
+            }
+        }
+    }
+
+    /// Applies (when confirmed) or discards (when refused) any queued canvas state change for action `req_id`.
+    fn apply_pending_canvas(&mut self, req_id: u32, confirmed: bool) {
+        let Some(pos) = self.pending_canvas.iter().position(|(id, _)| *id == req_id) else {
+            return;
+        };
+        let (_, mutation) = self.pending_canvas.remove(pos);
+        if !confirmed {
+            return;
+        }
+        match mutation {
+            CanvasMutation::Clear => self.active_canvas.clear(),
+            CanvasMutation::Remove(id) => {
+                self.active_canvas.remove(&id);
+            }
+            CanvasMutation::Upsert { id, summary } => {
+                self.active_canvas.insert(id, summary);
+                while self.active_canvas.len() > 12 {
+                    let Some(oldest) = self.active_canvas.keys().next().cloned() else { break };
+                    self.active_canvas.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Appends the current goal, earlier session requests/preferences, and active live canvas elements
+    /// to a compaction handoff block.
+    fn push_session_state_lines(&self, lines: &mut Vec<String>) {
+        if let Some(goal) = self.recent_goals.back() {
+            lines.push(format!("Current goal: {}", sanitize_chat_tags(goal)));
+        }
+        if self.recent_goals.len() > 1 {
+            lines.push("Earlier session requests / preferences (keep in mind):".into());
+            for earlier in self.recent_goals.iter().take(self.recent_goals.len() - 1) {
+                lines.push(format!("- {}", sanitize_chat_tags(earlier)));
+            }
+        }
+        if let Some(app) = &self.active_app {
+            lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
+        }
+        if !self.active_canvas.is_empty() {
+            lines.push("Active canvas elements on screen (still live; use `canvas` patch/eval/remove/clear with these IDs):".into());
+            for (id, summary) in &self.active_canvas {
+                lines.push(format!("- #{}: {}", sanitize_chat_tags(id), sanitize_chat_tags(summary)));
+            }
         }
     }
 
@@ -1374,12 +1452,7 @@ impl<M: Mind> Stream<M> {
         let mut upper_ids: Vec<u32> = vec![];
         if full_reset {
             let mut lines: Vec<String> = vec!["Context compacted (older screenshots cleared). Session handoff:".into()];
-            if let Some(goal) = &self.current_goal {
-                lines.push(format!("Current goal: {}", sanitize_chat_tags(goal)));
-            }
-            if let Some(app) = &self.active_app {
-                lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
-            }
+            self.push_session_state_lines(&mut lines);
             if !self.conversation.is_empty() {
                 lines.push("Recent conversation:".into());
                 for item in &self.conversation {
@@ -1408,6 +1481,14 @@ impl<M: Mind> Stream<M> {
             let mut user_lines: Vec<String> = vec![format!("Context compacted (older screenshots cleared). Episode {}:", self.episode_seq)];
             if let Some(app) = &self.active_app {
                 user_lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
+            }
+            if !self.active_canvas.is_empty() {
+                let ids: Vec<String> = self
+                    .active_canvas
+                    .iter()
+                    .map(|(id, s)| format!("#{} ({})", sanitize_chat_tags(id), sanitize_chat_tags(s)))
+                    .collect();
+                user_lines.push(format!("Active canvas: {}", ids.join(", ")));
             }
             let flush_user = |ids: &mut Vec<u32>, lines: &mut Vec<String>, tok: &Tokenizer| {
                 if !lines.is_empty() {
@@ -1460,12 +1541,7 @@ impl<M: Mind> Stream<M> {
             let mut lines: Vec<String> = vec![
                 "Context compacted mid-task (older screenshots cleared). Continue the current task using the fresh screen below.".into(),
             ];
-            if let Some(goal) = &self.current_goal {
-                lines.push(format!("Current goal: {}", sanitize_chat_tags(goal)));
-            }
-            if let Some(app) = &self.active_app {
-                lines.push(format!("Active app: {}", sanitize_chat_tags(app)));
-            }
+            self.push_session_state_lines(&mut lines);
             if !self.failed_approaches.is_empty() {
                 lines.push("Avoid repeating (previously failed/refused):".into());
                 for item in self.failed_approaches.iter().rev().take(3).rev() {
@@ -2251,8 +2327,54 @@ impl<M: Mind> Stream<M> {
                                         self.held_keys = keys.clone();
                                         self.last_action_nonblocking = true;
                                     }
-                                    Action::CanvasDraw(_) | Action::Canvas(_) => {
+                                    Action::CanvasDraw(draw) => {
                                         self.last_action_nonblocking = true;
+                                        match draw.shape.as_str() {
+                                            "clear" => self.pending_canvas.push((id, CanvasMutation::Clear)),
+                                            "remove" => {
+                                                if let Some(cid) = draw.id.clone() {
+                                                    self.pending_canvas.push((id, CanvasMutation::Remove(cid)));
+                                                }
+                                            }
+                                            other => {
+                                                if let Some(cid) = draw.id.clone() {
+                                                    self.pending_canvas.push((
+                                                        id,
+                                                        CanvasMutation::Upsert {
+                                                            id: cid,
+                                                            summary: format!("draw {other}"),
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Action::Canvas(op) => {
+                                        self.last_action_nonblocking = true;
+                                        let cid = op.id.clone().unwrap_or_else(|| "main".into());
+                                        match op.action.as_str() {
+                                            "clear" => self.pending_canvas.push((id, CanvasMutation::Clear)),
+                                            "remove" => self.pending_canvas.push((id, CanvasMutation::Remove(cid))),
+                                            "mount" | "patch" => {
+                                                let mut parts = vec!["card".to_string()];
+                                                if let Some(title) = &op.title {
+                                                    parts.push(format!("{:?}", clip(title, 48)));
+                                                }
+                                                if let Some([x0, y0, x1, y1]) = op.r#box {
+                                                    parts.push(format!("box [{x0}, {y0}, {x1}, {y1}]"));
+                                                }
+                                                let summary = if op.action == "patch" && parts.len() == 1 {
+                                                    self.active_canvas
+                                                        .get(&cid)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| "card".into())
+                                                } else {
+                                                    parts.join(" ")
+                                                };
+                                                self.pending_canvas.push((id, CanvasMutation::Upsert { id: cid, summary }));
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                     Action::Type(_) | Action::Key(_) | Action::HoldKey(..) => {
                                         self.held_keys.clear();

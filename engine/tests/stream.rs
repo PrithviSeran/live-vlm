@@ -3214,3 +3214,123 @@ fn voice_and_zoom_prompts_guard_against_text_only_and_coordinate_frame_mixup() {
         "ZOOM_INSTRUCTIONS must explicitly warn against Region 0 coords on zoomed regions"
     );
 }
+
+/// Verifies that Sawtooth mid-task compaction preserves multiple recent substantive session goals/preferences
+/// (instead of overwriting a single `current_goal`) and tracks confirmed live canvas elements across compaction
+/// (while ignoring refused ops and clearing removed/closed elements).
+#[test]
+fn compaction_preserves_earlier_session_goals_and_active_canvas_ids() {
+    use engine::action::CanvasOp;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let c = Clock::default();
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let mind = scripted(&c, Speeds::TARGET, move |ctx| {
+        let pre = if ctx.ends_with("<think></think>") { "" } else { "</think>" };
+        let body = after_system(ctx);
+        if body.contains("Context compacted mid-task") {
+            return format!("{pre}Continuing both tasks.<|im_end|>");
+        }
+        match s.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                // Mount #notes card (confirmed).
+                let mount = Action::Canvas(CanvasOp {
+                    action: "mount".into(),
+                    id: Some("notes".into()),
+                    r#box: Some([10, 100, 300, 800]),
+                    title: Some("Session Notes".into()),
+                    html: Some("<div>hello</div>".into()),
+                    css: None,
+                    js: None,
+                    interactive: Some(false),
+                    draggable: None,
+                    frameless: None,
+                });
+                format!("{pre}<tool_call>{}</tool_call><|im_end|>", mount.call())
+            }
+            1 => {
+                // Mount #temp card (will be refused by client -> must NOT appear in active canvas).
+                let mount = Action::Canvas(CanvasOp {
+                    action: "mount".into(),
+                    id: Some("temp".into()),
+                    r#box: Some([400, 100, 600, 300]),
+                    title: Some("Temp".into()),
+                    html: Some("<div>tmp</div>".into()),
+                    css: None,
+                    js: None,
+                    interactive: Some(false),
+                    draggable: None,
+                    frameless: None,
+                });
+                format!("{pre}<tool_call>{}</tool_call><|im_end|>", mount.call())
+            }
+            2 => {
+                // Mount #ephemeral card (confirmed, then closed by user CanvasEvent).
+                let mount = Action::Canvas(CanvasOp {
+                    action: "mount".into(),
+                    id: Some("ephemeral".into()),
+                    r#box: Some([650, 100, 950, 400]),
+                    title: Some("Ephemeral".into()),
+                    html: Some("<div>bye</div>".into()),
+                    css: None,
+                    js: None,
+                    interactive: Some(true),
+                    draggable: None,
+                    frameless: None,
+                });
+                format!("{pre}<tool_call>{}</tool_call><|im_end|>", mount.call())
+            }
+            _ => format!("{pre}<tool_call>{}</tool_call><|im_end|>", Action::Click((500, 500)).call_in(Some(0))),
+        }
+    });
+
+    let mut set = Settings { frame_mode: engine::stream::FrameMode::Regions, ..Settings::default() }.with_live();
+    set.think_mode = engine::stream::ThinkMode::Off;
+    set.compact_hard_tokens = 1200; // Trigger mid-task compaction quickly after several turns.
+    set.compact_idle_tokens = 1200;
+    let mut r = Run::set(
+        mind,
+        &c,
+        vec![
+            frame(0.0, &[]),
+            typed(0.2, "Keep a running summary card on the left side of my screen."),
+            typed(2.0, "Now open Safari and play a game for me."),
+            (
+                3.5,
+                Event::CanvasEvent { id: "ephemeral".into(), event: "closed".into(), data: "{}".into() },
+            ),
+            typed(4.0, "Please stop narrating every click while you play."),
+        ],
+        None,
+        set,
+    );
+    r.world = Box::new(|now, o| match o {
+        Out::Act { id, action: Action::Canvas(op) } if op.id.as_deref() == Some("temp") => {
+            vec![(now + 0.02, Event::Refused { id: *id, why: "simulated refusal".into() })]
+        }
+        Out::Act { id, .. } => vec![(now + 0.02, Event::Performed { id: *id, at: now + 0.02 })],
+        _ => vec![],
+    });
+    r.until(12.0);
+
+    assert!(r.stream.compactions >= 1, "expected mid-task compaction to trigger");
+    let t = r.stream.mind.transcript();
+    assert!(
+        t.contains("Current goal: Please stop narrating every click while you play."),
+        "latest request should be Current goal:\n{t}"
+    );
+    assert!(
+        t.contains("Earlier session requests / preferences (keep in mind):")
+            && t.contains("Keep a running summary card on the left side of my screen.")
+            && t.contains("Now open Safari and play a game for me."),
+        "earlier substantive goals must survive compaction:\n{t}"
+    );
+    assert!(
+        t.contains("Active canvas elements on screen") && t.contains("#notes: card \"Session Notes\" box [10, 100, 300, 800]"),
+        "confirmed mounted canvas card #notes must survive compaction:\n{t}"
+    );
+    assert!(!t.contains("#temp:"), "refused canvas card #temp must not appear as active:\n{t}");
+    assert!(!t.contains("#ephemeral:"), "user-closed canvas card #ephemeral must not appear as active:\n{t}");
+    check_format(&t);
+}
