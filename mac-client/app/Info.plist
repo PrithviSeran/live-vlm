@@ -8,6 +8,8 @@
     <string>LiveVLM</string>
     <key>CFBundleExecutable</key>
     <string>LiveVLM</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>ai.livevlm.mac</string>
     <key>CFBundleInfoDictionaryVersion</key>

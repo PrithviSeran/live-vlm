@@ -10,16 +10,18 @@ set -euo pipefail
 #     Resources/pocket_mlx.py      (Local Kyutai Pocket TTS MLX worker script)
 #
 # Usage:
-#   ./mac-client/app/build_app.sh [--sign "Developer ID Application: ..."]
+#   ./mac-client/app/build_app.sh [--sign "Developer ID Application: ..."] [--dmg]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAC_CLIENT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_APP="${MAC_CLIENT_DIR}/target/LiveVLM.app"
 SIGN_ID="${LIVEVLM_SIGN_IDENTITY:-}"
+BUILD_DMG=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --sign) SIGN_ID="$2"; shift 2 ;;
+        --dmg) BUILD_DMG=1; shift ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +87,24 @@ swiftc \
 
 cp "${MAC_CLIENT_DIR}/pocket_mlx.py" "${OUT_APP}/Contents/Resources/pocket_mlx.py"
 
+ICON_ICNS="${SCRIPT_DIR}/Resources/AppIcon.icns"
+if [[ ! -f "${ICON_ICNS}" && -f "${SCRIPT_DIR}/generate_icon.swift" ]]; then
+    mkdir -p "${SCRIPT_DIR}/Resources"
+    TMP_ICONSET="${MAC_CLIENT_DIR}/target/AppIcon.iconset"
+    TMP_PNG="${MAC_CLIENT_DIR}/target/AppIcon-1024.png"
+    rm -rf "${TMP_ICONSET}" && mkdir -p "${TMP_ICONSET}"
+    swift "${SCRIPT_DIR}/generate_icon.swift" "${TMP_PNG}"
+    for sz in 16 32 128 256 512; do
+        sips -z "${sz}" "${sz}" "${TMP_PNG}" --out "${TMP_ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+        sips -z "$((sz * 2))" "$((sz * 2))" "${TMP_PNG}" --out "${TMP_ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+    done
+    iconutil -c icns "${TMP_ICONSET}" -o "${ICON_ICNS}"
+    rm -rf "${TMP_ICONSET}"
+fi
+if [[ -f "${ICON_ICNS}" ]]; then
+    cp "${ICON_ICNS}" "${OUT_APP}/Contents/Resources/AppIcon.icns"
+fi
+
 echo "[4/4] Signing LiveVLM.app (identity: ${SIGN_ID})..."
 SIGN_FLAGS=(--force --sign "${SIGN_ID}")
 if [[ "${SIGN_ID}" != "-" ]]; then
@@ -93,6 +113,22 @@ fi
 codesign "${SIGN_FLAGS[@]}" "${OUT_APP}/Contents/Helpers/canvas-overlay"
 codesign "${SIGN_FLAGS[@]}" "${OUT_APP}/Contents/Helpers/mac-client"
 codesign "${SIGN_FLAGS[@]}" "${OUT_APP}"
+touch "${OUT_APP}"
 
 echo "Built: ${OUT_APP}"
+if [[ "${BUILD_DMG}" -eq 1 ]]; then
+    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${SCRIPT_DIR}/Info.plist" 2>/dev/null || echo '0.1.0')"
+    OUT_DMG="${MAC_CLIENT_DIR}/target/LiveVLM-${VERSION}-arm64.dmg"
+    DMG_STAGE="${MAC_CLIENT_DIR}/target/dmg-stage"
+    rm -rf "${DMG_STAGE}" "${OUT_DMG}"
+    mkdir -p "${DMG_STAGE}"
+    cp -R "${OUT_APP}" "${DMG_STAGE}/LiveVLM.app"
+    ln -s /Applications "${DMG_STAGE}/Applications"
+    hdiutil create -volname "LiveVLM" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${OUT_DMG}" >/dev/null
+    rm -rf "${DMG_STAGE}"
+    if [[ "${SIGN_ID}" != "-" ]]; then
+        codesign --force --sign "${SIGN_ID}" --timestamp "${OUT_DMG}"
+    fi
+    echo "Packaged DMG: ${OUT_DMG}"
+fi
 echo "Launch with: open \"${OUT_APP}\""
