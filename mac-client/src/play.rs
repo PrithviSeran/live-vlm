@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, mpsc};
 
 /// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
 const FADE_SAMPLES: usize = 120;
-/// Maximum queued playback audio (~30 s @ 24 kHz, ~2.8 MB) so faster-than-real-time TTS (Kyutai
-/// Pocket TTS MLX at ~13-17x real time) never overflows and drops the middle of a multi-second reply.
-/// User barge-in still flushes the entire queue in 5 ms via [`PlaybackQueue::stop`].
-const MAX_QUEUED: usize = RATE * 30;
+/// Maximum queued playback audio (~120 s @ 24 kHz, ~11.5 MB). Local Pocket TTS paces its
+/// reader thread well below this ceiling, and as a last-resort memory guard any overflow drops
+/// excess incoming tail samples rather than draining the live front playhead.
+const MAX_QUEUED: usize = RATE * 120;
 
 /// Epoch-aware audio queue shared between the TCP receiver thread and CoreAudio's render callback.
 pub struct PlaybackQueue {
@@ -75,14 +75,20 @@ impl PlaybackQueue {
         let mut q = self.inner.lock().unwrap();
         if epoch > cur {
             self.epoch.store(epoch, Ordering::Release);
+            q.fade.clear();
+            let take = q.samples.len().min(FADE_SAMPLES);
+            for i in 0..take {
+                let s = q.samples.pop_front().unwrap();
+                let gain = 1.0 - (i as f32 / take as f32);
+                q.fade.push_back(s * gain);
+            }
             q.samples.clear();
         }
-        let excess = (q.samples.len() + pcm.len()).saturating_sub(MAX_QUEUED);
-        if excess > 0 {
-            let drop_n = excess.min(q.samples.len());
-            q.samples.drain(..drop_n);
+        let space = MAX_QUEUED.saturating_sub(q.samples.len());
+        if space > 0 {
+            let take = pcm.len().min(space);
+            q.samples.extend(pcm[..take].iter().copied());
         }
-        q.samples.extend(pcm.iter().copied());
     }
 
     /// Immediately flushes queued audio for any epoch `< new_epoch` with a 5 ms linear fade-out.
@@ -581,6 +587,20 @@ mod tests {
         let burst = vec![0.25; RATE * 6];
         q.push(2, &burst);
         assert_eq!(q.queued_samples(), RATE * 6);
+    }
+
+    #[test]
+    fn overflow_never_corrupts_live_playhead() {
+        let q = PlaybackQueue::new();
+        // Push an initial marker at the front of the playhead, then exceed MAX_QUEUED.
+        q.push(1, &[0.75; 100]);
+        let huge = vec![0.1; MAX_QUEUED + 5000];
+        q.push(1, &huge);
+        assert_eq!(q.queued_samples(), MAX_QUEUED);
+        // The live front samples must remain completely untouched (never drained/fast-forwarded).
+        let mut out = vec![0.0; 100];
+        q.drain_into(&mut out);
+        assert!(out.iter().all(|&s| (s - 0.75).abs() < 1e-6));
     }
 
     #[test]

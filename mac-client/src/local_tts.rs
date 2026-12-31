@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const BACKEND_NAME: &str = "Kyutai Pocket TTS MLX";
@@ -22,6 +22,11 @@ const INTERJECT_GRACE: Duration = Duration::from_millis(1800);
 
 /// Duplicate-audio suppression window for back-to-back identical completed turns with no cancel in between.
 const DUP_WINDOW: Duration = Duration::from_secs(6);
+
+/// Backpressure high-water mark for the local TTS stdout reader (~20 s buffered ahead in
+/// `PlaybackQueue`). Prevents 14-17x real-time synthesis from outrunning CoreAudio and hitting
+/// `PlaybackQueue::MAX_QUEUED`, while waking immediately on barge-in cancel.
+const PACE_HIGH_WATER: usize = RATE * 20;
 
 struct State {
     stdin: Box<dyn Write + Send>,
@@ -51,6 +56,7 @@ pub struct LocalVoice {
     epoch: Arc<AtomicU64>,
     state: Mutex<State>,
     playback: Arc<PlaybackQueue>,
+    pace_wake: Arc<(Mutex<()>, Condvar)>,
     child: Mutex<Option<Child>>,
     speaker: String,
     model_spec: String,
@@ -136,8 +142,10 @@ impl LocalVoice {
         }
 
         let epoch = Arc::new(AtomicU64::new(1));
+        let pace_wake = Arc::new((Mutex::new(()), Condvar::new()));
         let ep_rx = epoch.clone();
         let pb_rx = playback.clone();
+        let wake_rx = pace_wake.clone();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             let mut hdr = [0u8; 12];
@@ -150,6 +158,17 @@ impl LocalVoice {
                 let mut raw = vec![0u8; n_samples * 4];
                 if r.read_exact(&mut raw).is_err() {
                     break;
+                }
+                if chunk_epoch < ep_rx.load(Ordering::Acquire) {
+                    continue;
+                }
+                // Pace faster-than-real-time synthesis once >=20 s of audio is queued so
+                // PlaybackQueue never overflows; wake immediately if a cancel/new epoch arrives.
+                while chunk_epoch >= ep_rx.load(Ordering::Acquire)
+                    && pb_rx.queued_samples() > PACE_HIGH_WATER
+                {
+                    let g = wake_rx.0.lock().unwrap();
+                    let _ = wake_rx.1.wait_timeout(g, Duration::from_millis(25)).unwrap();
                 }
                 if chunk_epoch < ep_rx.load(Ordering::Acquire) {
                     continue;
@@ -168,6 +187,7 @@ impl LocalVoice {
             Box::new(stdin),
             epoch,
             playback,
+            pace_wake,
             child_guard.0.take(),
             speaker.to_string(),
             model_spec.to_string(),
@@ -178,6 +198,7 @@ impl LocalVoice {
         stdin: Box<dyn Write + Send>,
         epoch: Arc<AtomicU64>,
         playback: Arc<PlaybackQueue>,
+        pace_wake: Arc<(Mutex<()>, Condvar)>,
         child: Option<Child>,
         speaker: String,
         model_spec: String,
@@ -196,6 +217,7 @@ impl LocalVoice {
                 interject_until: None,
             }),
             playback,
+            pace_wake,
             child: Mutex::new(child),
             speaker,
             model_spec,
@@ -270,6 +292,13 @@ impl LocalVoice {
         let full = st.full_turn.trim().to_string();
         let is_exact_dup = st.suppress_dup && !full.is_empty() && full == st.last_spoken;
         if !is_exact_dup {
+            loop {
+                let first_chunk = !st.started_speaking;
+                let Some(sentence) = take_ready_sentence(&mut st.turn_buf, first_chunk, false) else {
+                    break;
+                };
+                self.dispatch_sentence(&mut st, &sentence);
+            }
             let first_chunk = !st.started_speaking;
             if let Some(rest) = take_ready_sentence(&mut st.turn_buf, first_chunk, true) {
                 self.dispatch_sentence(&mut st, &rest);
@@ -317,6 +346,7 @@ impl LocalVoice {
         let rem = self.playback.queued_samples();
         let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.playback.stop(new_ep);
+        self.pace_wake.1.notify_all();
         if rem > 0 {
             eprintln!("[local-tts: cancelled ({reason}), cut {:.2}s remaining]", rem as f64 / RATE as f64);
         }
@@ -337,13 +367,15 @@ impl LocalVoice {
         if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
             return;
         }
-        // Let a normal finishing sentence complete cleanly; only replace unplayed backlog if > 4 s of
-        // audio has piled up from rapid back-to-back turns so playback never falls far behind.
+        // Let a normal finishing sentence complete cleanly; only replace unplayed backlog if > 10 s of
+        // audio has piled up from rapid back-to-back turns so playback never falls far behind or
+        // abruptly chops short in-progress replies mid-sentence.
         let ep = if !st.started_speaking {
             st.started_speaking = true;
-            if self.playback.queued_samples() > RATE * 4 {
+            if self.playback.queued_samples() > RATE * 10 {
                 let new_ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 self.playback.stop(new_ep);
+                self.pace_wake.1.notify_all();
                 new_ep
             } else {
                 self.epoch.load(Ordering::Acquire)
@@ -358,6 +390,8 @@ impl LocalVoice {
 
 impl Drop for LocalVoice {
     fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.pace_wake.1.notify_all();
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -457,7 +491,9 @@ fn is_abbreviation_before_dot(before_dot: &str) -> bool {
 ///   `>= 4` words (still coalescing tiny 1-3 word openers like `"Yep!"` or `"Got it."`), on `\n`,
 ///   or on a clause break (`,` / `;` / `:` / `—`) once `>= 8` words are buffered.
 /// - **After first dispatch (`first_chunk = false`):** batches follow-up sentences on `.!?` with
-///   `>= 10` words (or `\n`) so prosody stays smooth while audio is already playing.
+///   `>= 10` words (or `\n`) so prosody stays smooth while audio is already playing, AND also splits
+///   long semicolon/comma-heavy clauses (`;` / `—` at `>= 10` words, `,` / `:` at `>= 20` words)
+///   so Pocket TTS never receives >50-token single sentences where alignment degrades on dense numbers.
 /// - Requires whitespace after `.`, `!`, `?`, `,`, `;`, `:` (after skipping any immediate closing
 ///   quote/bracket `"`, `'`, `”`, `’`, `)`, `]`) so streaming token boundaries never split decimals
 ///   (`3.14`), grouped numbers (`1,000`), times (`3:30`), URLs (`https://...`), ellipses (`...`), or
@@ -478,14 +514,16 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
         if ch == '\n' {
             return Some(end);
         }
-        if first_chunk && ch == '—' {
+        if ch == '—' {
+            let dash_words = if first_chunk { 8 } else { 10 };
             return (buf[end..].chars().next().is_some()
-                && buf[..end].split_whitespace().count() >= 8)
+                && buf[..end].split_whitespace().count() >= dash_words)
                 .then_some(end);
         }
         let is_sent = matches!(ch, '.' | '!' | '?');
-        let is_clause = first_chunk && matches!(ch, ',' | ';' | ':');
-        if !is_sent && !is_clause {
+        let is_semi = ch == ';';
+        let is_soft_clause = matches!(ch, ',' | ':');
+        if !is_sent && !is_semi && !is_soft_clause {
             return None;
         }
         if ch == '.' {
@@ -506,7 +544,15 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
         if !followed_by_ws {
             return None;
         }
-        let threshold = if is_sent { min_sent_words } else { 8 };
+        let threshold = if is_sent {
+            min_sent_words
+        } else if first_chunk {
+            8
+        } else if is_semi {
+            10
+        } else {
+            20
+        };
         (buf[..split_end].split_whitespace().count() >= threshold).then_some(split_end)
     })?;
     Some(buf.drain(..split_at).collect())
@@ -535,6 +581,7 @@ mod tests {
             Box::new(sink.clone()),
             Arc::new(AtomicU64::new(1)),
             Arc::new(PlaybackQueue::new()),
+            Arc::new((Mutex::new(()), Condvar::new())),
             None,
             "fantine".into(),
             "pocket".into(),
@@ -687,6 +734,18 @@ mod tests {
             take_ready_sentence(&mut long, false, true),
             Some(" What would you like to play?".to_string())
         );
+
+        // Long semicolon-separated follow-up list splits cleanly so Pocket TTS stays under ~50 tokens.
+        let mut semi = "Today, Dec 30: standard showings at 2:45, 6:05, 7:15, 7:35, 8:30, 9:30, 10:45, and 11:00 PM; 3D at 2:30, 3:10, 6:15, 6:30, 7:00, 10:00, 10:25, and 10:30 PM; large format at 3:25, 6:45, and 9:30 PM.".to_string();
+        let mut pieces = Vec::new();
+        while let Some(chunk) = take_ready_sentence(&mut semi, false, false) {
+            pieces.push(chunk.trim().to_string());
+        }
+        if let Some(rest) = take_ready_sentence(&mut semi, false, true) {
+            pieces.push(rest.trim().to_string());
+        }
+        assert!(pieces.len() >= 3, "expected semicolon list to split into >=3 chunks, got {pieces:?}");
+        assert!(pieces.iter().all(|p| p.split_whitespace().count() <= 24), "chunks too long: {pieces:?}");
     }
 
     #[test]

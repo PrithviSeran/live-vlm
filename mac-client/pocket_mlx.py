@@ -55,6 +55,47 @@ WARMUP_MEDIUM = (
 )
 
 
+def split_long_clauses(text: str, max_words: int = 24) -> list[str]:
+    """Defense-in-depth clause splitter keeping every Pocket TTS chunk within its ~50-token
+    alignment sweet spot (Pocket TTS's built-in splitter only splits on `.!?`, not `;` or `,`)."""
+    text = text.strip()
+    if not text:
+        return []
+    if len(text.split()) <= max_words:
+        return [text]
+
+    # First split on semicolons (natural boundary in lists).
+    parts = [p.strip() for p in re.split(r";\s+", text) if p.strip()]
+    out: list[str] = []
+    for part in parts:
+        if len(part.split()) <= max_words:
+            out.append(part)
+            continue
+        # Further split long clauses at commas/colons followed by whitespace without breaking numbers/times.
+        sub = part
+        while len(sub.split()) > max_words:
+            words = sub.split()
+            # Prefer a comma/colon boundary between word 10 and max_words.
+            split_idx = None
+            seen_words = 0
+            for m in re.finditer(r"[,:]\s+", sub):
+                w_before = len(sub[: m.start() + 1].split())
+                if 10 <= w_before <= max_words:
+                    split_idx = m.end()
+                    seen_words = w_before
+                elif w_before > max_words:
+                    break
+            if split_idx is not None and seen_words >= 10:
+                out.append(sub[:split_idx].strip())
+                sub = sub[split_idx:].strip()
+            else:
+                out.append(" ".join(words[:max_words]))
+                sub = " ".join(words[max_words:])
+        if sub:
+            out.append(sub)
+    return out
+
+
 def sanitize_text(text: str) -> str:
     text = text.replace("`", "").replace("*", "")
     text = re.sub(r"\s*[—–]\s*", ", ", text)
@@ -214,8 +255,7 @@ def main():
             out.write(struct.pack("<QI", ep, 0))
             out.flush()
             continue
-        # Leading ellipsis prevents Pocket TTS from swallowing short opening words (e.g. "Sure,", "Yep,").
-        prompt = cleaned if cleaned.startswith(".") else f"... {cleaned}"
+        clauses = split_long_clauses(cleaned)
 
         def cancelled() -> bool:
             with lock:
@@ -228,11 +268,16 @@ def main():
         sys.stdout = sys.stderr
         gen = None
         try:
-            reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
-            if not cancelled():
+            for clause_idx, clause in enumerate(clauses):
+                if cancelled():
+                    break
+                # Leading ellipsis prevents Pocket TTS from swallowing short opening words (e.g. "Sure,", "Yep,").
+                prompt = clause if clause.startswith(".") else f"... {clause}"
+                reset_voice_state(voice_state, prompt_num_frames, prefix_kv)
                 gen = model.generate_audio_stream(
                     model_state=voice_state, text_to_generate=prompt
                 )
+                clause_emitted = False
                 for frame in gen:
                     if cancelled():
                         break
@@ -242,12 +287,28 @@ def main():
                     pcm = np.clip(pcm, -1.0, 1.0)
                     last_sample = float(pcm[-1])
                     emitted_any = True
+                    clause_emitted = True
                     raw = pcm.astype("<f4", copy=False).tobytes()
                     out.write(struct.pack("<QI", ep, len(pcm)))
                     out.write(raw)
                     out.flush()
                     if cancelled():
                         break
+                if gen is not None:
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+                    gen = None
+                if clause_emitted and clause_idx + 1 < len(clauses) and not cancelled():
+                    # Smooth 5 ms fade + 35 ms breath gap between split clauses (zero DC pop).
+                    gap = np.zeros(960, dtype=np.float32)
+                    if abs(last_sample) > 1e-5:
+                        gap[:120] = last_sample * np.linspace(1.0, 0.0, 120, dtype=np.float32)
+                    last_sample = 0.0
+                    out.write(struct.pack("<QI", ep, len(gap)))
+                    out.write(gap.astype("<f4", copy=False).tobytes())
+                    out.flush()
         except Exception as exc:
             print(f"[pocket-tts error] {exc}", file=sys.stderr, flush=True)
         finally:
