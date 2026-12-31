@@ -385,13 +385,14 @@ struct BatchPlanBank {
     layout: Arc<CudaStateLayout>,
     plan_2: Option<CudaBatchDecodePlan>,
     plan_4: Option<CudaBatchDecodePlan>,
+    plan_6: Option<CudaBatchDecodePlan>,
     plan_8: Option<CudaBatchDecodePlan>,
 }
 
 #[cfg(feature = "cuda")]
 impl BatchPlanBank {
     fn new(layout: Arc<CudaStateLayout>) -> Self {
-        Self { layout, plan_2: None, plan_4: None, plan_8: None }
+        Self { layout, plan_2: None, plan_4: None, plan_6: None, plan_8: None }
     }
 
     /// Returns a batch decode plan for `needed` lanes, capturing lazily only when missing.
@@ -402,6 +403,8 @@ impl BatchPlanBank {
             (2usize, &mut self.plan_2)
         } else if needed <= 4 {
             (4usize, &mut self.plan_4)
+        } else if needed <= 6 {
+            (6usize, &mut self.plan_6)
         } else {
             (8usize, &mut self.plan_8)
         };
@@ -415,7 +418,12 @@ impl BatchPlanBank {
     /// (invoked only on idle ticks between turns so active decoding never freezes for 150-300 ms).
     fn upgrade_one_stale_plan(&mut self, model: &Model) -> Result<bool> {
         let want_ng = model.ngram_gpu_ready();
-        for (bucket, slot) in [(2usize, &mut self.plan_2), (4usize, &mut self.plan_4), (8usize, &mut self.plan_8)] {
+        for (bucket, slot) in [
+            (2usize, &mut self.plan_2),
+            (4usize, &mut self.plan_4),
+            (6usize, &mut self.plan_6),
+            (8usize, &mut self.plan_8),
+        ] {
             if slot.as_ref().is_some_and(|p| p.has_ngram_gpu() != want_ng) {
                 *slot = Some(model.build_batch_decode_plan(&self.layout, bucket)?);
                 return Ok(true);
