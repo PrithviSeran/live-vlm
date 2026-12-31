@@ -466,7 +466,7 @@ final class AppState: ObservableObject {
             wakeStageLabel = "Waiting for H200 SSH port..."
             wakeProgress = 0.25
             var sshPort: RunPodPort?
-            for _ in 0..<90 {
+            for _ in 0..<240 {
                 try Task.checkCancellation()
                 guard generation == wakeGeneration else { return }
                 guard let info = try await RunPodClient.fetchPod(apiKey: apiKey, podId: podId) else {
@@ -486,7 +486,7 @@ final class AppState: ObservableObject {
                     }
                     break
                 }
-                try await Task.sleep(nanoseconds: 2_000_000_000)
+                try await Task.sleep(nanoseconds: 750_000_000)
             }
             guard let sp = sshPort else {
                 throw NSError(domain: "LiveVLM", code: 3, userInfo: [
@@ -524,7 +524,7 @@ final class AppState: ObservableObject {
             // HF BF16 + LoRA load takes ~100 s; packed `.lvlm` takes ~7 s.
             let healthUrl = "http://127.0.0.1:\(sshTunnel.localHealthPort)/health/status"
             var ready = false
-            for _ in 0..<240 {
+            for _ in 0..<700 {
                 try Task.checkCancellation()
                 guard generation == wakeGeneration else { return }
                 if !sshTunnel.isTunnelRunning {
@@ -543,7 +543,7 @@ final class AppState: ObservableObject {
                         break
                     }
                 }
-                try await Task.sleep(nanoseconds: 1_000_000_000)
+                try await Task.sleep(nanoseconds: 350_000_000)
             }
             guard ready else {
                 throw NSError(domain: "LiveVLM", code: 4, userInfo: [

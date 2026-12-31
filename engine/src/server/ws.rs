@@ -9,9 +9,11 @@ use crate::server::stt_pool::{SttOutput, SttWorker};
 use crate::stream::{Event, Out};
 use crate::wire::{Arrived, Receiver, ToEngine, decode_frame, encode_frame};
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -26,11 +28,15 @@ use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 pub struct WssServerConfig {
     pub bind: SocketAddr,
     pub tls_cert: std::path::PathBuf,
     pub tls_key: std::path::PathBuf,
+    /// Optional pre-built in-memory TLS config (used by `--tls-ephemeral`; overrides `tls_cert`/`tls_key`).
+    pub tls_config: Option<Arc<ServerConfig>>,
     pub verifier: Arc<JwtVerifier>,
     pub progress: Arc<BootProgress>,
     pub drain_timeout: Duration,
@@ -40,6 +46,7 @@ enum SchedCmd {
     Attach {
         claims: JwtClaims,
         egress_tx: tokio_mpsc::Sender<Out>,
+        evict_tx: oneshot::Sender<(u16, String)>,
         voice_mode: Arc<AtomicBool>,
         epoch: Arc<AtomicU64>,
         reply: oneshot::Sender<Result<(AttachOutcome, u64)>>,
@@ -47,6 +54,11 @@ enum SchedCmd {
     Detach {
         slot_id: usize,
         conn_id: u64,
+    },
+    Evict {
+        sid: String,
+        code: u16,
+        reason: String,
     },
     Deliver {
         slot_id: usize,
@@ -67,6 +79,7 @@ enum SchedCmd {
 struct ActiveConn {
     conn_id: u64,
     egress_tx: tokio_mpsc::Sender<Out>,
+    evict_tx: Option<oneshot::Sender<(u16, String)>>,
     voice_mode: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
 }
@@ -82,6 +95,16 @@ pub struct WssServerHandle {
 }
 
 impl WssServerHandle {
+    /// Immediately evicts an active or held session by Control Plane `sid`, sending a WebSocket
+    /// Close frame (e.g., `4002 Payment Required`) and zeroizing its VRAM slot with no sticky hold.
+    pub fn evict_session(&self, sid: impl Into<String>, code: u16, reason: impl Into<String>) {
+        let _ = self.sched_tx.send(SchedCmd::Evict {
+            sid: sid.into(),
+            code,
+            reason: reason.into(),
+        });
+    }
+
     /// Initiates graceful drain: flips `BootStage::Draining` (HTTP 503 for new clients), waits up
     /// to `timeout` for active sessions to finish, then shuts down the GPU scheduler cleanly.
     pub async fn drain_and_shutdown(mut self, timeout: Duration, progress: &BootProgress) {
@@ -129,6 +152,76 @@ pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerCo
     Ok(Arc::new(cfg))
 }
 
+/// Generates an ephemeral in-memory self-signed TLS 1.3 certificate (zero disk writes) and returns
+/// `(ServerConfig, spki_sha256)` formatted as `sha256/<standard-base64>` matching `mac-client`'s
+/// `SpkiPinVerifier`.
+pub fn generate_ephemeral_tls(sans: &[String]) -> Result<(Arc<ServerConfig>, String)> {
+    let mut subject_alt_names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    for s in sans {
+        if !s.is_empty() && !subject_alt_names.iter().any(|x| x == s) {
+            subject_alt_names.push(s.clone());
+        }
+    }
+    let cert = rcgen::generate_simple_self_signed(subject_alt_names).context("generating ephemeral TLS cert")?;
+    let cert_der = cert.cert.der().to_vec();
+    let spki_pin = format_cert_spki_pin(&cert_der)?;
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configuring ephemeral TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der)], key_der)
+        .context("building ephemeral rustls ServerConfig")?;
+    Ok((Arc::new(cfg), spki_pin))
+}
+
+/// Computes `sha256/<standard-base64>` over the DER-encoded `SubjectPublicKeyInfo` TLV of an X.509 cert.
+pub fn format_cert_spki_pin(cert_der: &[u8]) -> Result<String> {
+    let spki = extract_x509_spki(cert_der)?;
+    let digest = Sha256::digest(spki);
+    Ok(format!("sha256/{}", base64::engine::general_purpose::STANDARD.encode(digest)))
+}
+
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn der_next(input: &[u8]) -> Result<DerTlv<'_>> {
+    ensure!(!input.is_empty(), "truncated DER TLV");
+    let tag = input[0];
+    ensure!(input.len() >= 2, "truncated DER length");
+    let (len, hdr) = if input[1] & 0x80 == 0 {
+        (input[1] as usize, 2usize)
+    } else {
+        let n_octets = (input[1] & 0x7F) as usize;
+        ensure!(n_octets > 0 && n_octets <= 4 && input.len() >= 2 + n_octets, "invalid DER length octets");
+        let mut len = 0usize;
+        for &b in &input[2..2 + n_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + n_octets)
+    };
+    ensure!(input.len() >= hdr + len, "DER value exceeds buffer");
+    Ok((tag, &input[..hdr + len], &input[hdr..hdr + len], &input[hdr + len..]))
+}
+
+fn extract_x509_spki(cert_der: &[u8]) -> Result<&[u8]> {
+    let (tag, _, cert_body, _) = der_next(cert_der)?;
+    ensure!(tag == 0x30, "expected Certificate SEQUENCE");
+    let (tbs_tag, _, mut cur, _) = der_next(cert_body)?;
+    ensure!(tbs_tag == 0x30, "expected TBSCertificate SEQUENCE");
+    if cur.first() == Some(&0xA0) {
+        let (_, _, _, rest) = der_next(cur)?;
+        cur = rest;
+    }
+    for _ in 0..5 {
+        let (_, _, _, rest) = der_next(cur)?;
+        cur = rest;
+    }
+    let (spki_tag, spki_full, _, _) = der_next(cur)?;
+    ensure!(spki_tag == 0x30, "expected SubjectPublicKeyInfo SEQUENCE");
+    Ok(spki_full)
+}
+
 /// Starts the production TLS 1.3 WSS `/v1/stream` listener backed by `scheduler` and optional `stt`.
 pub async fn spawn_wss_server(
     cfg: WssServerConfig,
@@ -136,7 +229,10 @@ pub async fn spawn_wss_server(
     stt: Option<Arc<SttWorker>>,
     stt_rx: Option<std_mpsc::Receiver<SttOutput>>,
 ) -> Result<WssServerHandle> {
-    let tls_cfg = load_tls_config(&cfg.tls_cert, &cfg.tls_key)?;
+    let tls_cfg = match cfg.tls_config {
+        Some(c) => c,
+        None => load_tls_config(&cfg.tls_cert, &cfg.tls_key)?,
+    };
     let acceptor = TlsAcceptor::from(tls_cfg);
     let listener = TcpListener::bind(cfg.bind)
         .await
@@ -175,7 +271,7 @@ pub async fn spawn_wss_server(
             for cmd in first.into_iter().chain(sched_rx.try_iter()) {
                 let now = Instant::now();
                 match cmd {
-                    SchedCmd::Attach { claims, egress_tx, voice_mode, epoch, reply } => {
+                    SchedCmd::Attach { claims, egress_tx, evict_tx, voice_mode, epoch, reply } => {
                         let res = scheduler.attach(
                             claims.sub,
                             claims.sid,
@@ -198,7 +294,10 @@ pub async fn spawn_wss_server(
                                     }
                                 }
                                 let _ = egress_tx.try_send(Out::Hello);
-                                conns.insert(slot_id, ActiveConn { conn_id, egress_tx, voice_mode, epoch });
+                                conns.insert(
+                                    slot_id,
+                                    ActiveConn { conn_id, egress_tx, evict_tx: Some(evict_tx), voice_mode, epoch },
+                                );
                                 scheduler.sync_health(&progress);
                                 let _ = reply.send(Ok((outcome, conn_id)));
                             }
@@ -211,6 +310,21 @@ pub async fn spawn_wss_server(
                         if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
                             conns.remove(&slot_id);
                             let _ = scheduler.detach(slot_id, now);
+                            scheduler.sync_health(&progress);
+                        }
+                    }
+                    SchedCmd::Evict { sid, code, reason } => {
+                        if let Some(slot_id) = scheduler.find_slot_by_sid(&sid) {
+                            if let Some(mut conn) = conns.remove(&slot_id)
+                                && let Some(tx) = conn.evict_tx.take()
+                            {
+                                // Dedicated oneshot preempts queued data frames even if egress_tx is full.
+                                let _ = tx.send((code, reason));
+                            }
+                            if let Some(stt_w) = &stt_for_sched {
+                                stt_w.reset_slot(slot_id);
+                            }
+                            let _ = scheduler.close_slot(slot_id);
                             scheduler.sync_health(&progress);
                         }
                     }
@@ -441,6 +555,7 @@ async fn handle_wss_client(
         .context("missing verified JWT claims after handshake")?;
 
     let (egress_tx, mut egress_rx) = tokio_mpsc::channel::<Out>(128);
+    let (evict_tx, mut evict_rx) = oneshot::channel::<(u16, String)>();
     let voice_mode = Arc::new(AtomicBool::new(false));
     let epoch = Arc::new(AtomicU64::new(0));
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -448,6 +563,7 @@ async fn handle_wss_client(
         .send(SchedCmd::Attach {
             claims,
             egress_tx,
+            evict_tx,
             voice_mode: voice_mode.clone(),
             epoch,
             reply: reply_tx,
@@ -464,8 +580,8 @@ async fn handle_wss_client(
                 "attach failed"
             };
             let _ = ws_tx
-                .send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Again,
                     reason: reason.into(),
                 })))
                 .await;
@@ -477,11 +593,31 @@ async fn handle_wss_client(
     };
 
     let (mut ws_tx, mut ws_rx) = ws.split();
+    let (evict_done_tx, mut evict_done_rx) = oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
-        while let Some(out) = egress_rx.recv().await {
-            let Ok(bytes) = encode_frame(&out, &[]) else { break };
-            if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut evict_rx => {
+                    if let Ok((code, reason)) = res {
+                        let _ = ws_tx
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Library(code),
+                                reason: reason.into(),
+                            })))
+                            .await;
+                        let _ = ws_tx.flush().await;
+                        let _ = evict_done_tx.send(());
+                    }
+                    break;
+                }
+                maybe_out = egress_rx.recv() => {
+                    let Some(out) = maybe_out else { break };
+                    let Ok(bytes) = encode_frame(&out, &[]) else { break };
+                    if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -556,7 +692,14 @@ async fn handle_wss_client(
         }
     });
 
-    while let Some(frame_res) = ws_rx.next().await {
+    loop {
+        let frame_res = tokio::select! {
+            _ = &mut evict_done_rx => break,
+            next = ws_rx.next() => match next {
+                Some(r) => r,
+                None => break,
+            },
+        };
         let msg = match frame_res {
             Ok(m) => m,
             Err(_) => break,

@@ -106,6 +106,9 @@ pub struct HealthSnapshot {
     pub components: HealthComponents,
     pub model: HealthModelInfo,
     pub capacity: HealthCapacity,
+    pub spki_sha256: Option<String>,
+    pub active_session_ids: Vec<String>,
+    pub held_session_ids: Vec<String>,
     pub draining: bool,
     pub error: Option<String>,
 }
@@ -118,6 +121,9 @@ struct HealthMeta {
     load_started_at: Option<Instant>,
     model: HealthModelInfo,
     capacity: HealthCapacity,
+    spki_sha256: Option<String>,
+    active_session_ids: Vec<String>,
+    held_session_ids: Vec<String>,
     error: Option<String>,
 }
 
@@ -175,9 +181,32 @@ impl BootProgress {
                 load_started_at: None,
                 model: HealthModelInfo::default(),
                 capacity: HealthCapacity { max_slots: max_slots.max(1), ..Default::default() },
+                spki_sha256: None,
+                active_session_ids: Vec::new(),
+                held_session_ids: Vec::new(),
                 error: None,
             }),
         }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let m = self.meta.read().unwrap_or_else(|e| e.into_inner());
+        m.stage == BootStage::Ready && !self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn active_decoding_count(&self) -> usize {
+        self.active_decoding.load(Ordering::Acquire)
+    }
+
+    pub fn set_spki_sha256(&self, pin: impl Into<String>) {
+        let mut m = self.meta.write().unwrap_or_else(|e| e.into_inner());
+        m.spki_sha256 = Some(pin.into());
+    }
+
+    pub fn set_session_ids(&self, active: Vec<String>, held: Vec<String>) {
+        let mut m = self.meta.write().unwrap_or_else(|e| e.into_inner());
+        m.active_session_ids = active;
+        m.held_session_ids = held;
     }
 
     pub fn set_stage(&self, stage: BootStage) {
@@ -334,6 +363,9 @@ impl BootProgress {
             },
             model: m.model.clone(),
             capacity: cap,
+            spki_sha256: m.spki_sha256.clone(),
+            active_session_ids: m.active_session_ids.clone(),
+            held_session_ids: m.held_session_ids.clone(),
             draining: self.draining.load(Ordering::Acquire),
             error: m.error.clone(),
         }

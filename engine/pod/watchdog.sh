@@ -12,8 +12,9 @@ fi
 
 HEALTH_URL="http://127.0.0.1:${ENGINE_HEALTH_PORT:-7879}/health"
 BOOT_TIMEOUT="${ENGINE_BOOT_TIMEOUT_SECS:-300}"
-IDLE_TIMEOUT="${ENGINE_IDLE_SHUTDOWN_SECS:-1800}"
-IDLE_ACTION="${ENGINE_IDLE_ACTION:-stop}" # stop | terminate
+IDLE_TIMEOUT="${ENGINE_IDLE_SHUTDOWN_SECS:-900}"
+MAX_LIFETIME="${ENGINE_MAX_LIFETIME_SECS:-21600}"
+IDLE_ACTION="${ENGINE_IDLE_ACTION:-terminate}" # stop | terminate
 POLL_SECS=30
 
 start_ts=$(date +%s)
@@ -36,16 +37,17 @@ stop_pod() {
     fi
   fi
   if [ -n "${RUNPOD_POD_ID:-}" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
-    # Use api.runpod.io/graphql directly (rest.runpod.io can fail DNS in some networks).
+    # Use api.runpod.io/graphql with Bearer header passed via stdin config so the key never appears in /proc/cmdline or logs.
     if [ "$IDLE_ACTION" = "terminate" ]; then
-      curl -sS -X POST "https://api.runpod.io/graphql?api_key=${RUNPOD_API_KEY}" \
-        -H "Content-Type: application/json" -H "User-Agent: live-vlm-watchdog/1.0" \
-        -d "{\"query\":\"mutation { podTerminate(input: { podId: \\\"${RUNPOD_POD_ID}\\\" }) }\"}" || true
+      gql_body="{\"query\":\"mutation { podTerminate(input: { podId: \\\"${RUNPOD_POD_ID}\\\" }) }\"}"
     else
-      curl -sS -X POST "https://api.runpod.io/graphql?api_key=${RUNPOD_API_KEY}" \
-        -H "Content-Type: application/json" -H "User-Agent: live-vlm-watchdog/1.0" \
-        -d "{\"query\":\"mutation { podStop(input: { podId: \\\"${RUNPOD_POD_ID}\\\" }) { id desiredStatus } }\"}" || true
+      gql_body="{\"query\":\"mutation { podStop(input: { podId: \\\"${RUNPOD_POD_ID}\\\" }) { id desiredStatus } }\"}"
     fi
+    curl -sS --config - -X POST "https://api.runpod.io/graphql" \
+      -H "Content-Type: application/json" -H "User-Agent: live-vlm-watchdog/1.0" \
+      -d "$gql_body" <<EOF || true
+header = "Authorization: Bearer ${RUNPOD_API_KEY}"
+EOF
   elif [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null 2>&1; then
     if [ "$IDLE_ACTION" = "terminate" ]; then
       runpodctl remove pod "$RUNPOD_POD_ID" || true
@@ -59,6 +61,9 @@ stop_pod() {
 while true; do
   sleep "$POLL_SECS"
   now=$(date +%s)
+  if [ "$MAX_LIFETIME" -gt 0 ] && [ $((now - start_ts)) -ge "$MAX_LIFETIME" ]; then
+    stop_pod "max_lifetime_${MAX_LIFETIME}s"
+  fi
   body=$(curl -sS --max-time 5 "$HEALTH_URL" 2>/dev/null || true)
 
   if [ -z "$body" ]; then

@@ -2,7 +2,7 @@
 //! without loading the whole checkpoint into host RAM.
 
 use crate::health::{BootProgress, HealthModelInfo};
-use crate::lvlm::{ChunkSource, NgramManifestEntry, PackedCheckpoint};
+use crate::lvlm::{ChunkSource, NgramManifestEntry, PackedCheckpoint, RemoteNgram};
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::{DType, Device, Tensor, safetensors::MmapedSafetensors};
 use memmap2::Mmap;
@@ -95,12 +95,23 @@ impl MappedTensor {
 
     /// Releases host page cache for this mapping after async GPU upload (`MADV_DONTNEED`).
     pub fn advise_dontneed(&self) {
+        self.advise_dontneed_range(0, self.len);
+    }
+
+    /// Releases host page cache for a `[offset, offset + len)` sub-range (`MADV_DONTNEED`).
+    pub fn advise_dontneed_range(&self, offset: usize, len: usize) {
         #[cfg(unix)]
-        if self.len > 0 {
-            unsafe {
-                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+        {
+            let clamped_off = offset.min(self.len);
+            let clamped_len = len.min(self.len - clamped_off);
+            if clamped_len > 0 {
+                unsafe {
+                    libc::madvise(self.ptr.add(clamped_off) as *mut libc::c_void, clamped_len, libc::MADV_DONTNEED);
+                }
             }
         }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
     }
 }
 
@@ -277,6 +288,15 @@ impl Weights {
         verify_sha256: bool,
     ) -> Result<Self> {
         let ckpt = PackedCheckpoint::open_source(source, device, dtype, progress, verify_sha256)?;
+        if let Some(p) = progress {
+            p.set_model_info(HealthModelInfo {
+                format: "lvlm-v1".into(),
+                revision: ckpt.manifest.source_model_revision.clone(),
+                adapter_sha256: ckpt.manifest.source_adapter_sha256.clone(),
+                dtype: format!("{dtype:?}").to_ascii_lowercase(),
+                mtp_k: 0,
+            });
+        }
         Ok(Self {
             backend: WeightsBackend::Packed(Box::new(ckpt)),
             adapter: HashMap::new(),
@@ -381,10 +401,18 @@ impl Weights {
         }
     }
 
-    /// Returns the zero-copy contiguous `ngram.lvlm` table and metadata for `.lvlm` checkpoints.
+    /// Returns the zero-copy contiguous `ngram.lvlm` table and metadata for local `.lvlm` checkpoints.
     pub fn packed_ngram(&self) -> Option<(&NgramManifestEntry, &MappedTensor)> {
         match &self.backend {
             WeightsBackend::Packed(ckpt) => ckpt.ngram_mapped(),
+            WeightsBackend::Safetensors { .. } => None,
+        }
+    }
+
+    /// Returns the remote `ngram.lvlm` backing and metadata for HTTP/HTTPS `.lvlm` checkpoints.
+    pub fn packed_remote_ngram(&self) -> Option<(&NgramManifestEntry, &Arc<RemoteNgram>)> {
+        match &self.backend {
+            WeightsBackend::Packed(ckpt) => ckpt.ngram_remote(),
             WeightsBackend::Safetensors { .. } => None,
         }
     }

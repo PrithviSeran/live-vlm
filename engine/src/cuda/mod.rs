@@ -1473,6 +1473,80 @@ fn ngram_launch(
     Ok(out_slice)
 }
 
+/// 64-bit GPU-side N-gram table gather (`qwen4_ngram_gather_gpu`) supporting `1..=128` GPU shards
+/// without 32-bit `index_select` overflow on the 40.96 GB (`20.48e9` BF16 elements) Qwen4 table.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_gather_gpu(
+    ids: &[u32],
+    last: [u32; 2],
+    gpu_parts: &[Tensor],
+    multipliers: &[i64],
+    sizes: &[i64],
+    offsets: &[i64],
+    per_ngram: usize,
+    width: usize,
+    part_rows: usize,
+    eos: u32,
+    dev: &CudaDevice,
+    dtype: DType,
+) -> Result<Tensor> {
+    let tokens = ids.len();
+    let num_heads = sizes.len();
+    ensure!(tokens > 0 && num_heads > 0 && !gpu_parts.is_empty(), "invalid ngram_gather_gpu inputs");
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "ngram_gather_gpu supports F32/BF16, got {dtype:?}");
+    set_device(dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut shard_ptrs_host = Vec::with_capacity(gpu_parts.len());
+    for part in gpu_parts {
+        ensure!(part.dtype() == dtype && part.is_contiguous(), "ngram_gather_gpu shard dtype/contiguity mismatch");
+        let (st, ly) = part.storage_and_layout();
+        let sc = as_cuda(&st, "ngram_gather_gpu")?;
+        check_same_device(dev, &[sc], "ngram_gather_gpu")?;
+        let (ptr, _g) = storage_const_ptr(sc, ly, &stream, dtype)?;
+        shard_ptrs_host.push(ptr as u64);
+    }
+
+    let d_ids = dev.memcpy_stod(ids)?;
+    let d_last2 = dev.memcpy_stod(&last)?;
+    let d_ptrs = dev.memcpy_stod(&shard_ptrs_host)?;
+    let d_mult = dev.memcpy_stod(multipliers)?;
+    let d_sizes = dev.memcpy_stod(sizes)?;
+    let d_offsets = dev.memcpy_stod(offsets)?;
+    let mut out_slice = alloc_slice(dev, dtype, tokens * num_heads * width)?;
+
+    {
+        let (p_ids, _g1) = d_ids.device_ptr(&stream);
+        let (p_last2, _g2) = d_last2.device_ptr(&stream);
+        let (p_ptrs, _g3) = d_ptrs.device_ptr(&stream);
+        let (p_mult, _g4) = d_mult.device_ptr(&stream);
+        let (p_sizes, _g5) = d_sizes.device_ptr(&stream);
+        let (p_offsets, _g6) = d_offsets.device_ptr(&stream);
+        let (p_out, _g7) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_ngram_gather_gpu(
+                dtype,
+                p_ids as *const u32,
+                p_last2 as *const u32,
+                p_ptrs as *const u64,
+                p_mult as *const i64,
+                p_sizes as *const i64,
+                p_offsets as *const i64,
+                p_out,
+                tokens as c_int,
+                num_heads as c_int,
+                per_ngram as c_int,
+                width as c_int,
+                part_rows,
+                eos,
+                stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_ngram_gather_gpu")?;
+    }
+    Ok(cuda_tensor(dev, out_slice, (tokens, num_heads * width)))
+}
+
 /// Fused Layer-1 Ngram gating + 3× RmsNorm + dilated causal depthwise conv1d + silu + residual.
 /// Returns `(out[T, wide], new_past[keep, wide])`.
 #[allow(clippy::too_many_arguments)]

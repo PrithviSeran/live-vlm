@@ -333,7 +333,7 @@ final class SshTunnelManager {
         let fullFramesFlag = fullFrames ? "--full-frames" : ""
 
         let remoteCmd = """
-        if pgrep -x engine >/dev/null 2>&1 || curl -sf http://127.0.0.1:8000/ping >/dev/null 2>&1; then
+        if pgrep -x engine >/dev/null 2>&1 || curl -sf http://127.0.0.1:7879/ping >/dev/null 2>&1; then
             echo ALREADY_RUNNING
             exit 0
         fi
@@ -348,7 +348,7 @@ final class SshTunnelManager {
         MODEL="/workspace/qwen4"
         ADAPTER_ARG="--adapter /workspace/e8-clean-sft/adapter-e8-clean.safetensors"
         for packed in /workspace/qwen4-e8-packed /workspace/qwen4-bf16.lvlm; do
-            if [ -f "$packed/manifest.lvlm.json" ] || [ -f "$packed/manifest.json" ] || [ -f "$packed/model.lvlm" ]; then
+            if [ -f "$packed/manifest.lvlm.json" ]; then
                 MODEL="$packed"
                 ADAPTER_ARG=""
                 break
@@ -358,18 +358,20 @@ final class SshTunnelManager {
             ADAPTER_ARG=""
         fi
         TOK_ARG=""
-        if [ -d "/workspace/engine/assets/qwen4" ]; then
-            TOK_ARG="--tokenizer /workspace/engine/assets/qwen4"
-        fi
+        for tp in /opt/live-vlm/assets/qwen4 /workspace/engine/assets/qwen4; do
+            if [ -d "$tp" ]; then TOK_ARG="--tokenizer $tp"; break; fi
+        done
         EARS_ARG=""
-        if [ -d "/workspace/engine/assets/stt" ]; then
-            EARS_ARG="--ears /workspace/engine/assets/stt"
-        fi
+        for ep in /opt/live-vlm/assets/stt /workspace/engine/assets/stt; do
+            if [ -d "$ep" ]; then EARS_ARG="--ears $ep"; break; fi
+        done
         setsid "$BIN" --model "$MODEL" $ADAPTER_ARG $TOK_ARG $EARS_ARG \
-            --device cuda --dtype bf16 --live --regions \(fullFramesFlag) --zoom --canvas --voice-mode --macos-prompt --prewarm \
-            --trace-dir /tmp/traces --port 7878 --health-port 8000 >/tmp/livevlm-engine.log 2>&1 < /dev/null &
+            --device cuda --dtype bf16 --ngram-gpu --ngram-gpu-async \
+            --live --regions \(fullFramesFlag) --zoom --canvas --voice-mode --macos-prompt --prewarm \
+            --trace-dir /tmp/traces --port 7878 --health-port 7879 >/tmp/livevlm-engine.log 2>&1 < /dev/null &
+        echo $! > /tmp/engine.pid
         if [ -x "/workspace/engine/pod/watchdog.sh" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
-            setsid env MAX_BOOT_S=300 IDLE_STOP_S=900 /workspace/engine/pod/watchdog.sh >/tmp/livevlm-watchdog.log 2>&1 < /dev/null &
+            setsid env ENGINE_HEALTH_PORT=7879 ENGINE_BOOT_TIMEOUT_SECS=300 ENGINE_IDLE_SHUTDOWN_SECS=900 ENGINE_MAX_LIFETIME_SECS=\(clampedLifetime) /workspace/engine/pod/watchdog.sh >/tmp/livevlm-watchdog.log 2>&1 < /dev/null &
         else
             setsid sh -c 'sleep \(clampedLifetime) && pkill -TERM -x engine' >/dev/null 2>&1 < /dev/null &
         fi
@@ -460,7 +462,7 @@ final class SshTunnelManager {
             "-o", "ServerAliveCountMax=3",
             "-o", "LogLevel=ERROR",
             "-L", "127.0.0.1:\(localEnginePort):127.0.0.1:7878",
-            "-L", "127.0.0.1:\(localHealthPort):127.0.0.1:8000",
+            "-L", "127.0.0.1:\(localHealthPort):127.0.0.1:7879",
             "--",
             "root@\(host)",
         ]
