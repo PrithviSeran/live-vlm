@@ -497,8 +497,14 @@ final class AppState: ObservableObject {
             if autoLaunchRemoteEngine {
                 wakeStageLabel = "Starting engine on H200..."
                 wakeProgress = 0.40
-                let useFullFrames = ProcessInfo.processInfo.environment["LIVEVLM_FULL_FRAMES"] == "1"
-                    || UserDefaults.standard.bool(forKey: "fullFramesEnabled")
+                let envFullFrames = ProcessInfo.processInfo.environment["LIVEVLM_FULL_FRAMES"]
+                let useFullFrames: Bool = {
+                    if let v = envFullFrames { return v != "0" }
+                    if UserDefaults.standard.object(forKey: "fullFramesEnabled") != nil {
+                        return UserDefaults.standard.bool(forKey: "fullFramesEnabled")
+                    }
+                    return true
+                }()
                 try await sshTunnel.ensureRemoteEngineStarted(
                     host: sp.ip,
                     sshPort: sp.publicPort,

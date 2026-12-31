@@ -324,7 +324,7 @@ final class SshTunnelManager {
         keyPath: String,
         autoLaunch: Bool,
         maxLifetimeSeconds: Int,
-        fullFrames: Bool = false
+        fullFrames: Bool = true
     ) async throws {
         guard autoLaunch else { return }
         try Self.validateEndpoint(host: host, port: sshPort)
