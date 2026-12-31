@@ -346,25 +346,26 @@ final class SessionCapsuleButton: NSView {
         }
         CATransaction.commit()
 
-        let labelH = ceil(fontSize * 1.35)
+        let labelH = ceil(fontSize * 1.4)
         let labelY = (bounds.height - labelH) / 2
         if glyph.icon == .none {
             glyph.isHidden = true
             label.alignment = .center
-            label.frame = NSRect(x: 10, y: labelY, width: max(0, bounds.width - 20), height: labelH)
+            label.frame = NSRect(x: 12, y: labelY, width: max(0, bounds.width - 24), height: labelH)
         } else {
             glyph.isHidden = false
             let iconSize: CGFloat = 15
-            let gap: CGFloat = 7
-            let textSize = label.attributedStringValue.size()
-            let totalW = min(bounds.width - 20, iconSize + gap + ceil(textSize.width))
-            let startX = (bounds.width - totalW) / 2
+            let gap: CGFloat = 8
+            let fitted = label.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: labelH))
+            let textW = ceil(fitted.width) + 2
+            let contentW = min(bounds.width - 24, iconSize + gap + textW)
+            let startX = floor((bounds.width - contentW) / 2)
             glyph.frame = NSRect(x: startX, y: (bounds.height - iconSize) / 2, width: iconSize, height: iconSize)
             label.alignment = .left
             label.frame = NSRect(
                 x: startX + iconSize + gap,
                 y: labelY,
-                width: max(0, totalW - iconSize - gap + 2),
+                width: max(0, contentW - iconSize - gap),
                 height: labelH
             )
         }
@@ -470,13 +471,24 @@ final class OrbTapView: NSView {
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
 }
 
+/// Container view for the Liquid Glass orb stage that re-lays out all subviews cleanly from `bounds`
+/// on every frame (works identically under macOS 26 `NSGlassEffectView` and macOS 15 `NSVisualEffectView`).
+final class StageContentView: NSView {
+    var onLayout: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var state: AppState!
     private var statusItem: NSStatusItem!
     private var headerOrb: OrbMetalView!
     private var stagePanel: OrbStagePanel!
-    private var stageHolder: NSView!
+    private var stageHolder: StageContentView!
     private var stageOrb: OrbMetalView!
     private var stageTapOverlay: OrbTapView!
     private var stageStatusLabel: NSTextField!
@@ -494,12 +506,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var confirmedQuit = false
     private var isClosing = false
 
-    private let panelWidth: CGFloat = 232
+    private let panelWidth: CGFloat = 248
     private var currentPanelHeight: CGFloat = 266
     private var currentShowSecondary = false
     private var currentShowStatus = false
-    private let orbSize: CGFloat = 196
-    private let orbTopInset: CGFloat = 12
+    private let orbSize: CGFloat = 192
+    private let orbTopInset: CGFloat = 10
     private let floatingOrbSize: CGFloat = 88
     private let floatingMenuWidth: CGFloat = 104
     private let floatingMenuHeight: CGFloat = 30
@@ -597,10 +609,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        let holder = NSView(frame: NSRect(origin: .zero, size: size))
+        let holder = StageContentView(frame: NSRect(origin: .zero, size: size))
         holder.wantsLayer = true
         holder.layer?.backgroundColor = NSColor.clear.cgColor
         holder.autoresizingMask = [.width, .height]
+        holder.onLayout = { [weak self] in
+            self?.applyStageSubviewFrames()
+        }
         stageHolder = holder
 
         // 1. 3D Metal Particle Orb (always anchored at the top across Auth -> Upgrade -> Permissions -> Ready)
@@ -612,13 +627,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let orb = OrbMetalView(frame: orbRect, isMiniHeader: false)
         orb.visualState = .idle
-        orb.autoresizingMask = [.minYMargin]
         orb.setRenderingActive(false)
         holder.addSubview(orb)
         stageOrb = orb
 
         let tapOverlay = OrbTapView(frame: orbRect)
-        tapOverlay.autoresizingMask = [.minYMargin]
         tapOverlay.onClick = { [weak self] in
             guard let self, self.state.onboardingStage == .ready else { return }
             self.handlePrimaryAction()
@@ -642,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stageStatusLabel = status
 
         // 3. Primary Capsule Button (Continue with Google / Upgrade to Start / Allow Accessibility / Start Session)
-        let btnW: CGFloat = 188
+        let btnW: CGFloat = 212
         let btnH: CGFloat = 36
         let btn = SessionCapsuleButton(frame: NSRect(x: (panelWidth - btnW) / 2, y: 18, width: btnW, height: btnH))
         btn.onClick = { [weak self] in self?.handlePrimaryAction() }
@@ -677,7 +690,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         stagePanel = panel
-        layoutStageControls(targetHeight: currentPanelHeight, showSecondary: false, showStatus: false, animated: false)
+        applyStageSubviewFrames()
+    }
+
+    private func applyStageSubviewFrames() {
+        guard stageHolder != nil, stageOrb != nil, actionButton != nil, secondaryButton != nil else { return }
+        let w = stageHolder.bounds.width > 0 ? stageHolder.bounds.width : panelWidth
+        let h = stageHolder.bounds.height > 0 ? stageHolder.bounds.height : currentPanelHeight
+
+        let orbRect = NSRect(
+            x: (w - orbSize) / 2,
+            y: h - orbSize - orbTopInset,
+            width: orbSize,
+            height: orbSize
+        )
+        stageOrb.frame = orbRect
+        stageTapOverlay.frame = orbRect
+
+        let btnW: CGFloat = currentShowSecondary ? 212 : (currentShowStatus ? 196 : 176)
+        let btnH: CGFloat = 36
+        let btnX = (w - btnW) / 2
+
+        if currentShowSecondary {
+            // Stage 1 (Auth): Continue with Google (top) + Continue with GitHub (bottom)
+            secondaryButton.isHidden = false
+            secondaryButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
+            actionButton.frame = NSRect(x: btnX, y: 18 + btnH + 10, width: btnW, height: btnH)
+            stageStatusLabel.isHidden = !currentShowStatus
+            if currentShowStatus {
+                stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH * 2 + 18, width: w - 32, height: 16)
+            }
+        } else {
+            secondaryButton.isHidden = true
+            actionButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
+            stageStatusLabel.isHidden = !currentShowStatus
+            if currentShowStatus {
+                stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH + 8, width: w - 32, height: 16)
+            }
+        }
     }
 
     /// Keeps the 3D Metal orb locked to the exact same top screen coordinate while smoothly breathing
@@ -691,35 +741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentShowSecondary = showSecondary
         currentShowStatus = showStatus
 
-        let btnW: CGFloat = showSecondary ? 188 : 176
-        let btnH: CGFloat = 36
-        let btnX = (panelWidth - btnW) / 2
-
-        let applyBottomControls = {
-            if showSecondary {
-                // Stage 1 (Auth): Continue with Google (top) + Continue with GitHub (bottom)
-                self.secondaryButton.isHidden = false
-                self.secondaryButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
-                self.actionButton.frame = NSRect(x: btnX, y: 18 + btnH + 10, width: btnW, height: btnH)
-                self.stageStatusLabel.isHidden = !showStatus
-                if showStatus {
-                    self.stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH * 2 + 18, width: self.panelWidth - 32, height: 15)
-                }
-            } else {
-                self.secondaryButton.isHidden = true
-                self.actionButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
-                self.stageStatusLabel.isHidden = !showStatus
-                if showStatus {
-                    self.stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH + 8, width: self.panelWidth - 32, height: 16)
-                }
-            }
-        }
-
-        applyBottomControls()
-
         if heightChanged {
-            // Preserve top edge; `stageOrb.autoresizingMask = [.minYMargin]` keeps the orb pinned
-            // seamlessly to the top edge on every frame of the resize animation without jumping or clipping.
             var frame = stagePanel.frame
             let topY = frame.maxY
             frame.size = NSSize(width: panelWidth, height: targetHeight)
@@ -733,8 +755,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else {
                 stagePanel.setFrame(frame, display: stagePanel.isVisible)
+                stagePanel.contentView?.frame = NSRect(origin: .zero, size: frame.size)
+                stageHolder.frame = NSRect(origin: .zero, size: frame.size)
             }
         }
+        applyStageSubviewFrames()
     }
 
     // MARK: - Always-On-Top Floating Metal Orb Overlay (Visible Only While Running)
@@ -1141,7 +1166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statusText = "Complete sign in in browser…"
                 targetHeight = 336
             } else {
-                targetHeight = 308
+                targetHeight = 312
             }
 
         case .checkingAccount:
