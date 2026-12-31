@@ -507,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isClosing = false
 
     private let panelWidth: CGFloat = 248
-    private var currentPanelHeight: CGFloat = 266
+    private let panelHeight: CGFloat = 312
     private var currentShowSecondary = false
     private var currentShowStatus = false
     private let orbSize: CGFloat = 192
@@ -594,7 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - On-Screen Liquid Glass Stage (3D Orb Always Visible + Staged Controls Underneath)
 
     private func setupStageOrbPanel() {
-        let size = NSSize(width: panelWidth, height: currentPanelHeight)
+        let size = NSSize(width: panelWidth, height: panelHeight)
         let panel = OrbStagePanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -618,10 +618,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         stageHolder = holder
 
-        // 1. 3D Metal Particle Orb (always anchored at the top across Auth -> Upgrade -> Permissions -> Ready)
+        // 1. 3D Metal Particle Orb (always anchored at the exact same spot across all stages)
         let orbRect = NSRect(
             x: (panelWidth - orbSize) / 2,
-            y: currentPanelHeight - orbSize - orbTopInset,
+            y: panelHeight - orbSize - orbTopInset,
             width: orbSize,
             height: orbSize
         )
@@ -698,7 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyStageSubviewFrames() {
         guard stageHolder != nil, stageOrb != nil, actionButton != nil, secondaryButton != nil else { return }
         let w = stageHolder.bounds.width > 0 ? stageHolder.bounds.width : panelWidth
-        let h = stageHolder.bounds.height > 0 ? stageHolder.bounds.height : currentPanelHeight
+        let h = stageHolder.bounds.height > 0 ? stageHolder.bounds.height : panelHeight
 
         let orbRect = NSRect(
             x: (w - orbSize) / 2,
@@ -720,47 +720,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actionButton.frame = NSRect(x: btnX, y: 18 + btnH + 10, width: btnW, height: btnH)
             stageStatusLabel.isHidden = !currentShowStatus
             if currentShowStatus {
-                stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH * 2 + 18, width: w - 32, height: 16)
+                // Quiet status tucked cleanly right under the orb without shifting the panel.
+                stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH * 2 + 13, width: w - 32, height: 15)
             }
         } else {
             secondaryButton.isHidden = true
-            actionButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
             stageStatusLabel.isHidden = !currentShowStatus
             if currentShowStatus {
-                stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH + 8, width: w - 32, height: 16)
+                // Centered vertically inside the same 0..110 footer zone so every view shares one fixed frame.
+                actionButton.frame = NSRect(x: btnX, y: 28, width: btnW, height: btnH)
+                stageStatusLabel.frame = NSRect(x: 16, y: 28 + btnH + 10, width: w - 32, height: 16)
+            } else {
+                actionButton.frame = NSRect(x: btnX, y: 38, width: btnW, height: btnH)
             }
         }
     }
 
-    /// Keeps the 3D Metal orb locked to the exact same top screen coordinate while smoothly breathing
-    /// the bottom edge of the Liquid Glass stage between Sign In (2 pills), Upgrade/Permissions, and Ready.
-    private func layoutStageControls(targetHeight: CGFloat, showSecondary: Bool, showStatus: Bool, animated: Bool) {
-        let heightChanged = abs(currentPanelHeight - targetHeight) > 0.5
-        if !heightChanged && showSecondary == currentShowSecondary && showStatus == currentShowStatus {
+    /// Keeps the Liquid Glass panel and 3D Metal orb locked to the EXACT same size and screen
+    /// position across Sign In, Upgrade, Permissions, and Ready views (zero vertical jump).
+    private func layoutStageControls(showSecondary: Bool, showStatus: Bool) {
+        if showSecondary == currentShowSecondary && showStatus == currentShowStatus {
             return
         }
-        currentPanelHeight = targetHeight
         currentShowSecondary = showSecondary
         currentShowStatus = showStatus
-
-        if heightChanged {
-            var frame = stagePanel.frame
-            let topY = frame.maxY
-            frame.size = NSSize(width: panelWidth, height: targetHeight)
-            frame.origin.y = topY - targetHeight
-
-            if stagePanel.isVisible && !isClosing && animated {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.20
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-                    stagePanel.animator().setFrame(frame, display: true)
-                }
-            } else {
-                stagePanel.setFrame(frame, display: stagePanel.isVisible)
-                stagePanel.contentView?.frame = NSRect(origin: .zero, size: frame.size)
-                stageHolder.frame = NSRect(origin: .zero, size: frame.size)
-            }
-        }
         applyStageSubviewFrames()
     }
 
@@ -1152,7 +1135,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func syncStageUI() {
         var statusText: String? = nil
         var showSecondary = false
-        var targetHeight: CGFloat = 266
 
         switch state.onboardingStage {
         case .signedOut:
@@ -1163,12 +1145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             secondaryButton?.setTitle("Continue with GitHub", filled: false, icon: .github)
             if let banner = state.bannerMessage, !banner.isEmpty {
                 statusText = banner
-                targetHeight = 336
             } else if state.awaitingOAuth {
                 statusText = "Complete sign in in browser…"
-                targetHeight = 336
-            } else {
-                targetHeight = 312
             }
 
         case .checkingAccount:
@@ -1176,11 +1154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 actionButton?.isEnabled = true
                 actionButton?.setTitle("Retry", filled: true)
                 statusText = state.bannerMessage ?? "Could not reach LiveVLM Cloud"
-                targetHeight = 286
             } else {
                 actionButton?.isEnabled = false
                 actionButton?.setTitle("Signing in…", filled: false)
-                targetHeight = 266
             }
 
         case .needsSubscription:
@@ -1194,13 +1170,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 statusText = "Monthly plan required"
             }
-            targetHeight = 286
 
         case .needsAccessibility:
             actionButton?.isEnabled = true
             actionButton?.setTitle("Allow Accessibility", filled: true)
             statusText = "Enable Accessibility to continue"
-            targetHeight = 286
 
         case .needsScreenRecording:
             actionButton?.isEnabled = true
@@ -1211,7 +1185,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 actionButton?.setTitle("Allow Screen Recording", filled: true)
                 statusText = "Enable Screen Recording to continue"
             }
-            targetHeight = 286
 
         case .ready:
             actionButton?.isEnabled = true
@@ -1219,26 +1192,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "paused":
                 actionButton?.setTitle("Resume", filled: true)
                 statusText = "Paused"
-                targetHeight = 286
             case "waking":
                 let pct = Int((state.wakeProgress * 100).rounded())
                 actionButton?.setTitle(pct > 10 ? "Starting \(pct)%" : "Starting…", filled: false)
                 statusText = state.wakeStageLabel ?? "Starting GPU…"
-                targetHeight = 286
             case "connecting":
                 actionButton?.setTitle("Connecting…", filled: false)
                 statusText = state.wakeStageLabel ?? "Connecting…"
-                targetHeight = 286
             case "connected":
                 actionButton?.setTitle("End Session", filled: false)
-                targetHeight = 266
             default:
                 actionButton?.setTitle("Start Session", filled: true)
                 if let banner = state.bannerMessage, !banner.isEmpty {
                     statusText = banner
-                    targetHeight = 286
-                } else {
-                    targetHeight = 266
                 }
             }
         }
@@ -1248,10 +1214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stageStatusLabel?.stringValue = cleanStatus
         }
         layoutStageControls(
-            targetHeight: targetHeight,
             showSecondary: showSecondary,
-            showStatus: !cleanStatus.isEmpty,
-            animated: true
+            showStatus: !cleanStatus.isEmpty
         )
 
         let sessionRunning = (state.phase != "offline")
@@ -1314,13 +1278,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openStageOrb() {
+        let wasClosing = isClosing
         isClosing = false
         state.refreshPermissions()
         syncStageUI()
         syncOrbAudioOnly()
         stageOrb.setRenderingActive(true)
 
-        if stagePanel.isVisible {
+        let finalFrame = computeStageFrame()
+        if stagePanel.isVisible && !wasClosing {
+            stagePanel.setFrame(finalFrame, display: true)
+            stagePanel.alphaValue = 1.0
             stagePanel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             syncExcludedWindows()
@@ -1328,7 +1296,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let finalFrame = computeStageFrame()
         var startFrame = finalFrame
         startFrame.origin.y += 10
 
@@ -1381,12 +1348,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button, let btnWin = btn.window {
             let btnFrame = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
             x = min(max(btnFrame.midX - panelWidth / 2, vis.minX + 12), vis.maxX - panelWidth - 12)
-            y = btnFrame.minY - currentPanelHeight - 10
+            y = btnFrame.minY - panelHeight - 10
         } else {
             x = vis.maxX - panelWidth - 16
-            y = vis.maxY - currentPanelHeight - 12
+            y = vis.maxY - panelHeight - 12
         }
-        return NSRect(x: x, y: max(vis.minY + 12, y), width: panelWidth, height: currentPanelHeight)
+        return NSRect(x: x, y: max(vis.minY + 12, y), width: panelWidth, height: panelHeight)
     }
 
     private func installOutsideClickMonitor() {
