@@ -292,7 +292,9 @@ impl CudaMtpPlan {
         // Optional lossless FR-Spec shortlist for draft `lm_head` (`[hidden, draft_vocab]` contiguous slice).
         let draft_lm_head_p = if draft_vocab < vocab {
             let shortlist_w = spec.lm_head_w.narrow(1, 0, draft_vocab)?.contiguous()?;
-            pin(&shortlist_w, dtype)?
+            let (kept, ptr) = tensor_dev_ptr(&shortlist_w, dtype, &dev)?;
+            pinned.keep_alive.push(kept);
+            ptr
         } else {
             pinned.lm_head_p
         };

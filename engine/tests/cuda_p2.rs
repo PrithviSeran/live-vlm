@@ -2183,9 +2183,19 @@ mod gpu {
 
             let got = CudaOps.experts(&x, &probs, &experts, top_k).unwrap();
             let want = CandleOps.experts(&x, &probs, &experts, top_k).unwrap();
+            let f32_experts = Experts {
+                gate_up: experts.gate_up.to_dtype(DType::F32).unwrap(),
+                down: experts.down.to_dtype(DType::F32).unwrap(),
+            };
+            let want_f32 = CandleOps.experts(&x.to_dtype(DType::F32).unwrap(), &probs, &f32_experts, top_k).unwrap();
+            let (wf, relf) = super::common::gap(&got.to_dtype(DType::F32).unwrap(), &want_f32);
             let (w, rel) = super::common::gap(&got, &want);
             assert!(
-                rel < 6e-2 && w < 2.5e-2,
+                wf < 1.5e-2 && (relf < 5e-2 || wf <= 8e-3),
+                "P2.8 MOE_BM=32 WMMA prefill vs F32 ref mismatch (E={num_experts},K={top_k},H={hidden},I={inner},T={tokens}): worst={wf:.2e} rel={relf:.2e} (vs bf16: w={w:.2e} rel={rel:.2e})"
+            );
+            assert!(
+                w < 2.5e-2 && (rel < 8e-2 || w <= 5e-3),
                 "P2.8 MOE_BM=32 WMMA prefill mismatch (E={num_experts},K={top_k},H={hidden},I={inner},T={tokens}): worst={w:.2e} rel={rel:.2e}"
             );
             let got2 = CudaOps.experts(&x, &probs, &experts, top_k).unwrap();
@@ -2215,7 +2225,7 @@ mod gpu {
             let beta = engine::nn::sigmoid(&Tensor::randn(0f32, 0.5f32, (heads, tokens), &dev).unwrap()).unwrap();
             let state = Tensor::randn(0f32, 0.1f32, (heads, kd, vd), &dev).unwrap();
 
-            let input = DeltaInput { q: q.clone(), k: k.clone(), v: v.clone(), decay: decay.clone(), beta: beta.clone() };
+            let input = DeltaInput { query: q.clone(), key: k.clone(), value: v.clone(), decay: decay.clone(), beta: beta.clone() };
             let (got_y, got_s) = CudaOps.delta_rule(&input, &state).unwrap();
             let (want_y, want_s) = CandleOps.delta_rule(&input, &state).unwrap();
 

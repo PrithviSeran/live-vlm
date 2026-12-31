@@ -1540,12 +1540,16 @@ impl SttLmCudaGraph {
         }
         let logits_f32 = match self.dtype {
             DType::F32 => raw_logits
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect(),
             DType::BF16 => raw_logits
-                .chunks_exact(2)
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
                 .collect(),
             _ => unreachable!(),
         };

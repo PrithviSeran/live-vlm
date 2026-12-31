@@ -272,6 +272,7 @@ impl BatchSharedResources {
         let dummy_idx_slab = dev.alloc_zeros::<f32>(64)?;
 
         let mut arena = ScratchArena::default();
+        let (p_inv_axis, p_inv_freq) = arena.upload_inv_freq(dev, &spec.inv_freq)?;
         let mut tracked_bytes = layout.total_fixed_bytes + 4096 + 64 * 4;
         let mut alloc = |bytes: usize| -> Result<u64> {
             let n = bytes.max(256);
@@ -280,7 +281,6 @@ impl BatchSharedResources {
         };
 
         let p_cublas_ws = alloc(CUBLAS_WORKSPACE_BYTES)?;
-        let (p_inv_axis, p_inv_freq) = arena.upload_inv_freq(dev, &spec.inv_freq)?;
 
         let p_h_a = alloc(max_b * wide * dt_b)?;
         let p_h_b = alloc(max_b * wide * dt_b)?;
@@ -592,7 +592,7 @@ impl CudaBatchDecodePlan {
             check_cuda(rc, "batch add_back_hc_norm")
         };
 
-        let exec = CudaGraphExec::capture(raw_stream, "batch_decode", || {
+        CudaGraphExec::capture(raw_stream, "batch_decode", || {
             let rc = unsafe {
                 match dtype {
                     DType::F32 => qwen4_batch_embed_rope_f32(
