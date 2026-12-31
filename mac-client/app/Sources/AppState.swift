@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AuthenticationServices
 import AVFoundation
 import Combine
 import CoreGraphics
@@ -11,6 +12,15 @@ enum ConnectionMode: String, CaseIterable, Identifiable {
     case liveCloud = "Live Cloud"
 
     var id: String { rawValue }
+}
+
+enum OnboardingStage: Equatable {
+    case signedOut
+    case checkingAccount
+    case needsSubscription
+    case needsAccessibility
+    case needsScreenRecording
+    case ready
 }
 
 struct TranscriptItem: Identifiable, Hashable {
@@ -80,6 +90,16 @@ final class AppState: ObservableObject {
     @Published var wakeProgress: Double = 0.0
     @Published var wakeEtaSeconds: Double?
 
+    // LiveVLM Cloud auth, billing & staged onboarding
+    @Published var cloudBaseURL: String
+    @Published var cloudAccount: CloudAccount?
+    @Published var onboardingStage: OnboardingStage = .signedOut
+    @Published var awaitingOAuth: Bool = false
+    @Published var awaitingCheckout: Bool = false
+    @Published var accountCheckFailed: Bool = false
+    @Published var screenRecordingRequested: Bool = false
+    @Published var activeCloudSessionId: String?
+
     // Live session state
     @Published var phase: String = "offline"     // offline | waking | connecting | connected | paused
     @Published var activity: String = "idle"     // idle | listening | thinking | speaking | acting
@@ -146,19 +166,32 @@ final class AppState: ObservableObject {
     private var burnTimer: Timer?
     private var sessionClockTimer: Timer?
     private var permissionPollTimer: Timer?
+    private var checkoutPollTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var autoTerminateTask: Task<Void, Never>?
     private var excludedWindowIds: [UInt32] = []
     private var actReminderShown = false
     private var lastTurnEnded = true
     private var managedPodIds: Set<String> = []
     private var coreRestartAttempts = 0
+    private var cloudAuthToken: String?
+    private var pendingAuthState: String?
+    private var pendingAuthStartedAt: Date?
+    private var webAuthSession: ASWebAuthenticationSession?
+    private var webAuthContextProvider: WebAuthAnchorProvider?
+    private var isAttemptingCloudReconnect = false
+    private var cloudReconnectAttempts = 0
+    private let isLocalDevOverride: Bool
 
     var onOpenOnboarding: (() -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onOAuthCompleted: (() -> Void)?
 
     init() {
         let ud = UserDefaults.standard
-        self.mode = ConnectionMode(rawValue: ud.string(forKey: "mode") ?? "") ?? .byoRunPod
+        self.cloudBaseURL = CloudClient.defaultBaseURL
+        self.isLocalDevOverride = (ProcessInfo.processInfo.environment["LIVEVLM_LOCAL_DEV"] == "1")
+        self.mode = ConnectionMode(rawValue: ud.string(forKey: "mode") ?? "") ?? .liveCloud
         self.localHost = ud.string(forKey: "localHost") ?? "127.0.0.1"
         let savedPort = ud.integer(forKey: "localPort")
         self.localPort = savedPort > 0 ? savedPort : 7878
@@ -175,15 +208,281 @@ final class AppState: ObservableObject {
         if let savedManaged = ud.stringArray(forKey: "managedPodIds") {
             self.managedPodIds = Set(savedManaged)
         }
-        self.hasRunPodKey = ((Keychain.load(account: .runpodApiKey) ?? Keychain.importRunPodKeyFromLocalConfig()) != nil)
+        self.hasRunPodKey = false
+        self.cloudAuthToken = Keychain.load(account: .cloudAuthToken)
 
         startBridge()
         startHotKeys()
         observeSleepAndDisplayNotifications()
-        startBurnTicker()
         refreshPermissions()
-        if hasRunPodKey {
-            Task { await refreshRunPodAccount() }
+        recomputeOnboardingStage()
+
+        if !isLocalDevOverride, cloudAuthToken != nil {
+            Task { await refreshCloudAccount() }
+        }
+    }
+
+    // MARK: - LiveVLM Cloud Onboarding (Auth -> Monthly Subscription -> Accessibility -> Ready)
+
+    func recomputeOnboardingStage() {
+        let next: OnboardingStage
+        if isLocalDevOverride {
+            if !hasAccessibilityPermission {
+                next = .needsAccessibility
+            } else if !hasScreenPermission {
+                next = .needsScreenRecording
+            } else {
+                next = .ready
+            }
+        } else if cloudAuthToken == nil {
+            next = .signedOut
+        } else if let acct = cloudAccount {
+            if !acct.canStartSession {
+                next = .needsSubscription
+            } else if !hasAccessibilityPermission {
+                next = .needsAccessibility
+            } else if !hasScreenPermission {
+                next = .needsScreenRecording
+            } else {
+                next = .ready
+            }
+        } else {
+            next = .checkingAccount
+        }
+
+        if onboardingStage != next {
+            onboardingStage = next
+        }
+
+        if next == .needsAccessibility || next == .needsScreenRecording {
+            startPermissionPolling()
+        } else {
+            stopPermissionPolling()
+        }
+    }
+
+    func beginOAuth(provider: CloudAuthProvider, presentationAnchor: NSWindow?) {
+        clearBanner()
+        let nonce: String
+        do {
+            nonce = try CloudClient.generateOAuthState()
+        } catch {
+            showBanner(error.localizedDescription, isError: true)
+            return
+        }
+        pendingAuthState = nonce
+        pendingAuthStartedAt = Date()
+        awaitingOAuth = true
+        do {
+            let url = try CloudClient.authURL(baseURL: cloudBaseURL, provider: provider, state: nonce)
+            // Prefer system-isolated ASWebAuthenticationSession so no other local app can hijack `livevlm://`.
+            if let anchor = presentationAnchor {
+                webAuthSession?.cancel()
+                let providerCtx = WebAuthAnchorProvider(window: anchor)
+                let session = ASWebAuthenticationSession(
+                    url: url,
+                    callbackURLScheme: "livevlm"
+                ) { [weak self] callbackURL, error in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.webAuthSession = nil
+                        self.webAuthContextProvider = nil
+                        if let callbackURL {
+                            if self.handleDeepLink(callbackURL) {
+                                self.onOAuthCompleted?()
+                            }
+                        } else {
+                            self.awaitingOAuth = false
+                            self.pendingAuthState = nil
+                            self.pendingAuthStartedAt = nil
+                            if let err = error as? ASWebAuthenticationSessionError,
+                               err.code == .canceledLogin
+                            {
+                                return
+                            }
+                            if let error {
+                                self.showBanner(error.localizedDescription, isError: true)
+                            }
+                        }
+                    }
+                }
+                session.presentationContextProvider = providerCtx
+                session.prefersEphemeralWebBrowserSession = false
+                webAuthContextProvider = providerCtx
+                webAuthSession = session
+                if !session.start() {
+                    webAuthSession = nil
+                    webAuthContextProvider = nil
+                    NSWorkspace.shared.open(url)
+                }
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+        } catch {
+            awaitingOAuth = false
+            pendingAuthState = nil
+            pendingAuthStartedAt = nil
+            showBanner(error.localizedDescription, isError: true)
+        }
+    }
+
+    @discardableResult
+    func handleDeepLink(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "livevlm" else { return false }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let items = comps?.queryItems ?? []
+
+        if host == "auth" && (path == "/callback" || path.isEmpty) {
+            // Silently ignore stray external auth callbacks if no login is in progress.
+            guard let expectedState = pendingAuthState,
+                  let started = pendingAuthStartedAt
+            else {
+                return false
+            }
+            let token = items.first(where: { $0.name == "token" })?.value ?? ""
+            let returnedState = items.first(where: { $0.name == "state" })?.value ?? ""
+            guard Date().timeIntervalSince(started) <= 900,
+                  Self.constantTimeEquals(returnedState, expectedState),
+                  !token.isEmpty
+            else {
+                pendingAuthState = nil
+                pendingAuthStartedAt = nil
+                awaitingOAuth = false
+                showBanner("Sign-in verification expired. Please try again.", isError: true)
+                return true
+            }
+            pendingAuthState = nil
+            pendingAuthStartedAt = nil
+            awaitingOAuth = false
+            clearBanner()
+            if Keychain.save(token, account: .cloudAuthToken) {
+                cloudAuthToken = token
+                accountCheckFailed = false
+                recomputeOnboardingStage()
+                Task { await refreshCloudAccount() }
+            } else {
+                showBanner("Could not store session in Keychain.", isError: true)
+            }
+            return true
+        } else if host == "billing" {
+            if path == "/cancel" {
+                checkoutPollTask?.cancel()
+                checkoutPollTask = nil
+                awaitingCheckout = false
+                clearBanner()
+                return true
+            }
+            clearBanner()
+            Task { await refreshCloudAccount() }
+            return true
+        }
+        return false
+    }
+
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    func refreshCloudAccount() async {
+        guard !isLocalDevOverride else {
+            recomputeOnboardingStage()
+            return
+        }
+        guard let token = cloudAuthToken, !token.isEmpty else {
+            cloudAccount = nil
+            recomputeOnboardingStage()
+            return
+        }
+        do {
+            let acct = try await CloudClient.fetchMe(baseURL: cloudBaseURL, token: token)
+            cloudAccount = acct
+            accountCheckFailed = false
+            if acct.canStartSession {
+                awaitingCheckout = false
+                checkoutPollTask?.cancel()
+                checkoutPollTask = nil
+                clearBanner()
+            }
+            refreshPermissions()
+            recomputeOnboardingStage()
+        } catch CloudClientError.unauthorized {
+            clearCloudSession()
+            showBanner("Session expired. Sign in again.", isError: false)
+        } catch {
+            accountCheckFailed = true
+            if cloudAccount == nil {
+                showBanner("Could not reach LiveVLM Cloud.", isError: true)
+            }
+            recomputeOnboardingStage()
+        }
+    }
+
+    func clearCloudSession() {
+        checkoutPollTask?.cancel()
+        checkoutPollTask = nil
+        awaitingCheckout = false
+        awaitingOAuth = false
+        pendingAuthState = nil
+        pendingAuthStartedAt = nil
+        Keychain.delete(account: .cloudAuthToken)
+        cloudAuthToken = nil
+        cloudAccount = nil
+        accountCheckFailed = false
+        recomputeOnboardingStage()
+    }
+
+    func openCloudCheckout() {
+        clearBanner()
+        guard let token = cloudAuthToken, !token.isEmpty else {
+            clearCloudSession()
+            return
+        }
+        let plan: String
+        if let acct = cloudAccount, acct.subscriptionStatus == "active", acct.balanceSeconds < 60 {
+            plan = "topup"
+        } else {
+            plan = "starter"
+        }
+        awaitingCheckout = true
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await CloudClient.createCheckoutURL(baseURL: self.cloudBaseURL, token: token, plan: plan)
+                NSWorkspace.shared.open(url)
+                self.startCheckoutPolling()
+            } catch CloudClientError.unauthorized {
+                self.clearCloudSession()
+            } catch {
+                self.awaitingCheckout = false
+                self.showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func startCheckoutPolling() {
+        checkoutPollTask?.cancel()
+        checkoutPollTask = Task { [weak self] in
+            for _ in 0..<200 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                await self.refreshCloudAccount()
+                if self.cloudAccount?.canStartSession == true || self.onboardingStage == .signedOut {
+                    return
+                }
+            }
+            await MainActor.run { [weak self] in
+                self?.awaitingCheckout = false
+            }
         }
     }
 
@@ -241,15 +540,6 @@ final class AppState: ObservableObject {
                 self?.handleSystemSleep()
             }
         }
-        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.phase == "offline", let podId = self.activeManagedPodId {
-                    self.showBanner("Mac woke from sleep — H200 pod \(podId) may still be running ($5.32/hr).", isError: false)
-                    Task { await self.refreshRunPodAccount() }
-                }
-            }
-        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -282,6 +572,9 @@ final class AppState: ObservableObject {
     func refreshPermissions() {
         hasScreenPermission = CGPreflightScreenCaptureAccess()
         hasAccessibilityPermission = AXIsProcessTrusted()
+        if hasScreenPermission {
+            screenRecordingRequested = false
+        }
         bridge?.sendCommand(["cmd": "probe"])
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: micPermission = "granted"
@@ -289,10 +582,12 @@ final class AppState: ObservableObject {
         case .notDetermined: micPermission = "not_determined"
         @unknown default: micPermission = "not_determined"
         }
+        recomputeOnboardingStage()
     }
 
     func requestScreenRecordingAccess() {
         // Registers LiveVLM.app in System Settings -> Screen & System Audio Recording and shows native prompt.
+        screenRecordingRequested = true
         _ = CGRequestScreenCaptureAccess()
         openSystemSettings("Privacy_ScreenCapture")
         refreshPermissions()
@@ -332,10 +627,15 @@ final class AppState: ObservableObject {
     }
 
     func startPermissionPolling() {
-        permissionPollTimer?.invalidate()
+        guard permissionPollTimer == nil else { return }
         permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshPermissions()
+                guard let self else { return }
+                let nextScreen = CGPreflightScreenCaptureAccess()
+                let nextAccess = AXIsProcessTrusted()
+                if nextScreen != self.hasScreenPermission || nextAccess != self.hasAccessibilityPermission {
+                    self.refreshPermissions()
+                }
             }
         }
     }
@@ -363,10 +663,9 @@ final class AppState: ObservableObject {
 
     func connect() {
         clearBanner()
+        refreshPermissions()
         guard ensureBridgeRunning() else { return }
-        if !hasScreenPermission {
-            showPermissionsSection = true
-            showBanner("Allow Screen Recording, then relaunch to activate.", isError: true)
+        guard onboardingStage == .ready else {
             return
         }
 
@@ -376,17 +675,23 @@ final class AppState: ObservableObject {
         wakeGeneration &+= 1
         let gen = wakeGeneration
         wakeTask?.cancel()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isAttemptingCloudReconnect = false
+        cloudReconnectAttempts = 0
+        if let staleSid = activeCloudSessionId, let tok = cloudAuthToken, !tok.isEmpty {
+            activeCloudSessionId = nil
+            let base = cloudBaseURL
+            Task { await CloudClient.endSession(baseURL: base, token: tok, sessionId: staleSid) }
+        }
 
-        // 1. If a local engine is already listening on 127.0.0.1:localPort, connect immediately (0 s).
-        if isLocalEngineListening(host: localHost, port: localPort) {
+        if isLocalDevOverride && isLocalEngineListening(host: localHost, port: localPort) {
             sendCoreConnect(url: "tcp://\(localHost):\(localPort)", jwt: nil, spki: nil)
             return
         }
 
-        // 2. Otherwise, check Keychain or local `~/.runpod/config.toml` (auto-managed H200 until Cloud backend is wired).
-        let apiKey = Keychain.load(account: .runpodApiKey) ?? Keychain.importRunPodKeyFromLocalConfig()
-        guard let apiKey, !apiKey.isEmpty else {
-            showBanner("No local engine running and LiveVLM Cloud backend is not connected yet.", isError: true)
+        guard let token = cloudAuthToken, !token.isEmpty else {
+            clearCloudSession()
             return
         }
 
@@ -394,12 +699,118 @@ final class AppState: ObservableObject {
         activity = "idle"
         wakeStageLabel = "Starting GPU…"
         wakeProgress = 0.08
-        wakeEtaSeconds = 30
+        wakeEtaSeconds = 35
 
         wakeTask = Task { [weak self] in
             guard let self else { return }
-            await self.wakeAndConnectBYORunPod(apiKey: apiKey, generation: gen)
+            await self.wakeAndConnectLiveCloud(token: token, generation: gen)
         }
+    }
+
+    private func wakeAndConnectLiveCloud(token: String, generation: UInt64) async {
+        do {
+            let nonce = UUID().uuidString
+            let start = try await CloudClient.createSession(
+                baseURL: cloudBaseURL,
+                token: token,
+                clientNonce: nonce,
+                traceOptIn: false
+            )
+            guard generation == wakeGeneration else { return }
+
+            switch start {
+            case .ready(let sid, _, let wssUrl, let spki, let jwt):
+                activeCloudSessionId = sid
+                wakeStageLabel = nil
+                wakeProgress = 1.0
+                wakeEtaSeconds = nil
+                sendCoreConnect(url: wssUrl, jwt: jwt, spki: spki)
+
+            case .booting(let sid, _, let eventsUrl):
+                activeCloudSessionId = sid
+                try await streamCloudBootEvents(token: token, eventsUrl: eventsUrl, generation: generation)
+
+            case .queued(let sid, let pos, let eventsUrl):
+                activeCloudSessionId = sid
+                wakeStageLabel = "Queue #\(pos)…"
+                wakeProgress = 0.05
+                try await streamCloudBootEvents(token: token, eventsUrl: eventsUrl, generation: generation)
+            }
+        } catch is CancellationError {
+            if generation == wakeGeneration {
+                wakeStageLabel = nil
+                phase = "offline"
+            }
+        } catch CloudClientError.unauthorized {
+            if generation == wakeGeneration {
+                wakeStageLabel = nil
+                phase = "offline"
+                activeCloudSessionId = nil
+                clearCloudSession()
+                showBanner("Session expired. Sign in again.", isError: false)
+            }
+        } catch CloudClientError.paymentRequired(let msg) {
+            if generation == wakeGeneration {
+                wakeStageLabel = nil
+                phase = "offline"
+                activeCloudSessionId = nil
+                await refreshCloudAccount()
+                showBanner(msg, isError: false)
+            }
+        } catch {
+            if generation == wakeGeneration {
+                wakeStageLabel = nil
+                phase = "offline"
+                if let sid = activeCloudSessionId {
+                    activeCloudSessionId = nil
+                    Task { await CloudClient.endSession(baseURL: self.cloudBaseURL, token: token, sessionId: sid) }
+                }
+                showBanner(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func streamCloudBootEvents(token: String, eventsUrl: String, generation: UInt64) async throws {
+        let stream = CloudClient.streamEvents(baseURL: cloudBaseURL, token: token, eventsPath: eventsUrl)
+        var connected = false
+        for try await ev in stream {
+            try Task.checkCancellation()
+            guard generation == wakeGeneration else { return }
+            switch ev {
+            case .stage(_, let bootStage, let pct, let eta):
+                wakeProgress = max(0.08, min(0.98, pct / 100.0))
+                wakeEtaSeconds = eta
+                wakeStageLabel = Self.friendlyBootStage(bootStage)
+            case .queue(let pos):
+                wakeStageLabel = "Queue #\(pos)…"
+                wakeProgress = 0.05
+            case .ready(_, let wssUrl, let spki, let jwt):
+                connected = true
+                wakeStageLabel = nil
+                wakeProgress = 1.0
+                wakeEtaSeconds = nil
+                sendCoreConnect(url: wssUrl, jwt: jwt, spki: spki)
+                return
+            case .error(let code, let message):
+                if code == "payment_required" {
+                    throw CloudClientError.paymentRequired(message)
+                }
+                throw CloudClientError.serverError(500, message)
+            }
+        }
+        if !connected && generation == wakeGeneration {
+            throw CloudClientError.invalidResponse("Boot stream closed before session became ready.")
+        }
+    }
+
+    private static func friendlyBootStage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("allocating") { return "Starting GPU…" }
+        if lower.contains("container") { return "Starting container…" }
+        if lower.contains("weight") || lower.contains("load") { return "Loading model…" }
+        if lower.contains("warm") || lower.contains("graph") { return "Warming up…" }
+        if lower.contains("stt") { return "Preparing audio…" }
+        return "Starting…"
     }
 
     private func isLocalEngineListening(host: String, port: Int) -> Bool {
@@ -606,7 +1017,17 @@ final class AppState: ObservableObject {
         wakeGeneration &+= 1
         wakeTask?.cancel()
         wakeTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isAttemptingCloudReconnect = false
         wakeStageLabel = nil
+        if let sid = activeCloudSessionId {
+            activeCloudSessionId = nil
+            if let token = cloudAuthToken, !token.isEmpty {
+                let base = cloudBaseURL
+                Task { await CloudClient.endSession(baseURL: base, token: token, sessionId: sid) }
+            }
+        }
         bridge?.sendCommand(["cmd": "disconnect", "reason": reason])
         sshTunnel.stop()
         phase = "offline"
@@ -619,6 +1040,12 @@ final class AppState: ObservableObject {
         voiceHigh = 0
         userSpeakingActive = false
         stopSessionClock()
+    }
+
+    func detachActiveCloudSession() -> (baseURL: String, token: String, sessionId: String)? {
+        guard let sid = activeCloudSessionId, let token = cloudAuthToken, !token.isEmpty else { return nil }
+        activeCloudSessionId = nil
+        return (cloudBaseURL, token, sid)
     }
 
     /// Strictly idempotent stop-only Emergency Stop (safe to panic-mash `⌘⇧Space` or `Esc×2`!).
@@ -828,9 +1255,22 @@ final class AppState: ObservableObject {
         case .probeResult(let screen, let access, let list):
             hasScreenPermission = screen || CGPreflightScreenCaptureAccess()
             hasAccessibilityPermission = access || AXIsProcessTrusted()
+            if hasScreenPermission {
+                screenRecordingRequested = false
+            }
             displays = list
             if selectedDisplay >= list.count { selectedDisplay = 0 }
+            recomputeOnboardingStage()
         case .state(let p, let a, let rtt, let actOn, let paused, let muted):
+            if p == "connected" {
+                isAttemptingCloudReconnect = false
+                cloudReconnectAttempts = 0
+                wakeStageLabel = nil
+            }
+            if isAttemptingCloudReconnect && p == "offline" {
+                // Keep UI in "connecting" while sticky 30 s reconnect is in flight.
+                return
+            }
             if phase != "waking" || p == "connected" || p == "paused" {
                 phase = p
             }
@@ -878,10 +1318,52 @@ final class AppState: ObservableObject {
             let modelAudible = (vLo + vMi + vHi) > 0.06
             // User-speaking color triggers cleanly when mic energy rises above ambient noise while model isn't talking.
             userSpeakingActive = (phase == "connected") && !modelAudible && (mic > 0.025)
-        case .warning(_, let msg):
-            showBanner(msg, isError: false)
-        case .error(_, let msg):
-            showBanner(msg, isError: true)
+        case .warning(let code, let msg):
+            if code == "ws_dropped",
+               let sid = activeCloudSessionId,
+               let token = cloudAuthToken,
+               !isAttemptingCloudReconnect,
+               cloudReconnectAttempts < 2
+            {
+                attemptStickyCloudReconnect(sessionId: sid, token: token)
+            } else {
+                if code == "ws_dropped", let sid = activeCloudSessionId, let token = cloudAuthToken {
+                    activeCloudSessionId = nil
+                    isAttemptingCloudReconnect = false
+                    let base = cloudBaseURL
+                    Task { await CloudClient.endSession(baseURL: base, token: token, sessionId: sid) }
+                }
+                showBanner(msg, isError: false)
+            }
+        case .error(let code, let msg):
+            if code == "payment_required" {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                isAttemptingCloudReconnect = false
+                cloudReconnectAttempts = 0
+                activeCloudSessionId = nil
+                phase = "offline"
+                activity = "idle"
+                stopSessionClock()
+                showBanner("Credits exhausted.", isError: false)
+                Task { await refreshCloudAccount() }
+            } else if code == "connect_failed" {
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                isAttemptingCloudReconnect = false
+                cloudReconnectAttempts = 0
+                if let sid = activeCloudSessionId, let token = cloudAuthToken {
+                    activeCloudSessionId = nil
+                    let base = cloudBaseURL
+                    Task { await CloudClient.endSession(baseURL: base, token: token, sessionId: sid) }
+                }
+                phase = "offline"
+                activity = "idle"
+                stopSessionClock()
+                showBanner(msg, isError: true)
+            } else {
+                showBanner(msg, isError: true)
+            }
         case .processExited(let status):
             let wasActive = (phase != "offline")
             phase = "offline"
@@ -937,15 +1419,64 @@ final class AppState: ObservableObject {
         return String(format: "%02d:%02d", m, s)
     }
 
+    private func attemptStickyCloudReconnect(sessionId: String, token: String) {
+        isAttemptingCloudReconnect = true
+        cloudReconnectAttempts += 1
+        let gen = wakeGeneration
+        phase = "connecting"
+        wakeStageLabel = "Reconnecting…"
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, gen == self.wakeGeneration, self.activeCloudSessionId == sessionId else { return }
+            do {
+                let grant = try await CloudClient.reconnectSession(
+                    baseURL: self.cloudBaseURL,
+                    token: token,
+                    sessionId: sessionId
+                )
+                guard gen == self.wakeGeneration else { return }
+                // Keep `isAttemptingCloudReconnect = true` until `phase == "connected"` or `connect_failed`.
+                self.sendCoreConnect(url: grant.wssUrl, jwt: grant.jwt, spki: grant.spkiSha256)
+            } catch {
+                guard gen == self.wakeGeneration else { return }
+                self.isAttemptingCloudReconnect = false
+                self.cloudReconnectAttempts = 0
+                self.wakeStageLabel = nil
+                self.activeCloudSessionId = nil
+                self.phase = "offline"
+                self.activity = "idle"
+                self.stopSessionClock()
+                self.showBanner("Session disconnected.", isError: false)
+                await self.refreshCloudAccount()
+            }
+        }
+    }
+
     func shutdownForQuit() {
         wakeGeneration &+= 1
         wakeTask?.cancel()
+        checkoutPollTask?.cancel()
+        reconnectTask?.cancel()
         autoTerminateTask?.cancel()
+        webAuthSession?.cancel()
+        webAuthSession = nil
+        webAuthContextProvider = nil
         burnTimer?.invalidate()
         sessionClockTimer?.invalidate()
         permissionPollTimer?.invalidate()
         hotKeyManager?.stop()
         sshTunnel.stop()
         bridge?.stop()
+    }
+}
+
+@MainActor
+private final class WebAuthAnchorProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private weak var window: NSWindow?
+    init(window: NSWindow) { self.window = window }
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        window ?? NSApp.keyWindow ?? NSWindow()
     }
 }

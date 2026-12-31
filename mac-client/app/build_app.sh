@@ -53,6 +53,7 @@ swiftc \
     -target arm64-apple-macosx15.0 \
     -framework AppKit \
     -framework ApplicationServices \
+    -framework AuthenticationServices \
     -framework Security \
     -framework Carbon \
     -framework AVFoundation \
@@ -64,6 +65,7 @@ swiftc \
     "${SCRIPT_DIR}/Sources/Keychain.swift" \
     "${SCRIPT_DIR}/Sources/HotKeyManager.swift" \
     "${SCRIPT_DIR}/Sources/CoreBridge.swift" \
+    "${SCRIPT_DIR}/Sources/CloudClient.swift" \
     "${SCRIPT_DIR}/Sources/RunPodClient.swift" \
     "${SCRIPT_DIR}/Sources/AppState.swift" \
     "${SCRIPT_DIR}/Sources/LiveVLMApp.swift" \

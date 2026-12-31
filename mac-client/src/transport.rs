@@ -316,7 +316,16 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
                                 Some(Ok(Message::Pong(_))) => {
                                     last_pong = tokio::time::Instant::now();
                                 }
-                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Ok(Message::Close(Some(frame)))) => {
+                                    let code = u16::from(frame.code);
+                                    if code == 4002 {
+                                        let _ = in_tx.send(Err(anyhow!("WSS closed 4002: payment_required")));
+                                    } else if code >= 4000 {
+                                        let _ = in_tx.send(Err(anyhow!("WSS closed {code}: {}", frame.reason)));
+                                    }
+                                    break;
+                                }
+                                Some(Ok(Message::Close(None))) | None => break,
                                 Some(Ok(Message::Text(_))) => {
                                     last_pong = tokio::time::Instant::now();
                                 }

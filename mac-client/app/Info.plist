@@ -26,6 +26,17 @@
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>ai.livevlm.mac.auth</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>livevlm</string>
+            </array>
+        </dict>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

@@ -1043,28 +1043,37 @@ impl ControlDaemon {
             std::thread::Builder::new()
                 .name("control-reader".into())
                 .spawn(move || {
-                    while let Ok((out, _payload)) = reader.recv_msg::<Out>() {
-                        if flags_r.stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if handle_engine_out(
-                            out,
-                            start,
-                            (width, height),
-                            is_screen,
-                            &writer_r,
-                            &dims_r,
-                            &source_r,
-                            &canvas_r,
-                            &lv_r,
-                            &pb_r,
-                            &flags_r,
-                            &sink,
-                            trace_r.as_ref(),
-                        )
-                        .is_err()
-                        {
-                            break;
+                    let mut close_err: Option<String> = None;
+                    loop {
+                        match reader.recv_msg::<Out>() {
+                            Ok((out, _payload)) => {
+                                if flags_r.stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if handle_engine_out(
+                                    out,
+                                    start,
+                                    (width, height),
+                                    is_screen,
+                                    &writer_r,
+                                    &dims_r,
+                                    &source_r,
+                                    &canvas_r,
+                                    &lv_r,
+                                    &pb_r,
+                                    &flags_r,
+                                    &sink,
+                                    trace_r.as_ref(),
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                close_err = Some(format!("{e:#}"));
+                                break;
+                            }
                         }
                     }
                     if !flags_r.stop.swap(true, Ordering::AcqRel) {
@@ -1073,7 +1082,11 @@ impl ControlDaemon {
                         if let Some(lv) = lv_r.lock().unwrap().as_ref() {
                             lv.cancel("disconnect");
                         }
-                        sink.emit_warning("ws_dropped", "Connection to engine closed.");
+                        if close_err.as_deref().is_some_and(|s| s.contains("WSS closed 4002")) {
+                            sink.emit_error("payment_required", "Credits exhausted. Upgrade or top up to continue.");
+                        } else {
+                            sink.emit_warning("ws_dropped", "Connection to engine closed.");
+                        }
                         flags_r.set_phase_activity(&sink, "offline", "idle");
                     }
                 })

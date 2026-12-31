@@ -152,10 +152,123 @@ final class FloatingOrbInteractionView: NSView {
     }
 }
 
+/// Crisp vector provider marks drawn in AppKit (zero external raster assets, razor-sharp on Retina).
+enum CapsuleIcon {
+    case none
+    case google
+    case github
+}
+
+final class ProviderGlyphView: NSView {
+    var icon: CapsuleIcon = .none {
+        didSet { needsDisplay = true }
+    }
+    var tintColor: NSColor = .white {
+        didSet { needsDisplay = true }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard icon != .none, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        let s = min(bounds.width, bounds.height)
+        let ox = (bounds.width - s) / 2
+        let oy = (bounds.height - s) / 2
+
+        switch icon {
+        case .none:
+            break
+        case .google:
+            // Classic 4-color Google "G" ring + bar on 24x24 normalized grid.
+            let scale = s / 24.0
+            ctx.translateBy(x: ox, y: oy)
+            ctx.scaleBy(x: scale, y: scale)
+            let center = CGPoint(x: 12, y: 12)
+            let radius: CGFloat = 8.4
+            let lineW: CGFloat = 3.5
+            ctx.setLineWidth(lineW)
+            ctx.setLineCap(.butt)
+
+            // Red top arc (-145° to -40°)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.918, green: 0.263, blue: 0.208, alpha: 1.0).cgColor)
+            ctx.addArc(center: center, radius: radius, startAngle: -145 * .pi / 180, endAngle: -40 * .pi / 180, clockwise: false)
+            ctx.strokePath()
+
+            // Yellow left arc (145° to 215°)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.984, green: 0.737, blue: 0.016, alpha: 1.0).cgColor)
+            ctx.addArc(center: center, radius: radius, startAngle: 145 * .pi / 180, endAngle: 215 * .pi / 180, clockwise: false)
+            ctx.strokePath()
+
+            // Green bottom arc (38° to 145°)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.204, green: 0.659, blue: 0.325, alpha: 1.0).cgColor)
+            ctx.addArc(center: center, radius: radius, startAngle: 38 * .pi / 180, endAngle: 145 * .pi / 180, clockwise: false)
+            ctx.strokePath()
+
+            // Blue right arc (-10° to 42°) + matching blue horizontal bar
+            let googleBlue = NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1.0).cgColor
+            ctx.setStrokeColor(googleBlue)
+            ctx.addArc(center: center, radius: radius, startAngle: -10 * .pi / 180, endAngle: 42 * .pi / 180, clockwise: false)
+            ctx.strokePath()
+
+            ctx.setFillColor(googleBlue)
+            ctx.fill(CGRect(x: 12.0, y: 10.45, width: 9.6, height: 3.2))
+
+        case .github:
+            // Clean monochrome GitHub Octocat silhouette normalized to 24x24.
+            let scale = s / 24.0
+            ctx.translateBy(x: ox, y: oy)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.setFillColor(tintColor.cgColor)
+
+            let path = CGMutablePath()
+            // Outer circular silhouette with classic bottom cutout & ears.
+            path.move(to: CGPoint(x: 12, y: 2.0))
+            path.addCurve(to: CGPoint(x: 2.0, y: 12.25), control1: CGPoint(x: 6.48, y: 2.0), control2: CGPoint(x: 2.0, y: 6.59))
+            path.addCurve(to: CGPoint(x: 8.84, y: 21.98), control1: CGPoint(x: 2.0, y: 16.78), control2: CGPoint(x: 4.86, y: 20.62))
+            path.addCurve(to: CGPoint(x: 9.51, y: 21.53), control1: CGPoint(x: 9.34, y: 22.07), control2: CGPoint(x: 9.51, y: 21.76))
+            path.addLine(to: CGPoint(x: 9.51, y: 19.86))
+            path.addCurve(to: CGPoint(x: 6.13, y: 18.88), control1: CGPoint(x: 6.73, y: 20.47), control2: CGPoint(x: 6.14, y: 18.50))
+            path.addCurve(to: CGPoint(x: 4.98, y: 17.56), control1: CGPoint(x: 5.68, y: 17.71), control2: CGPoint(x: 5.02, y: 17.40))
+            path.addCurve(to: CGPoint(x: 5.10, y: 17.16), control1: CGPoint(x: 4.07, y: 16.93), control2: CGPoint(x: 5.05, y: 16.94))
+            path.addCurve(to: CGPoint(x: 6.63, y: 18.18), control1: CGPoint(x: 6.11, y: 17.23), control2: CGPoint(x: 6.63, y: 18.18))
+            path.addCurve(to: CGPoint(x: 9.56, y: 18.73), control1: CGPoint(x: 7.52, y: 19.74), control2: CGPoint(x: 8.97, y: 19.29))
+            path.addCurve(to: CGPoint(x: 10.17, y: 17.34), control1: CGPoint(x: 9.65, y: 18.07), control2: CGPoint(x: 9.91, y: 17.61))
+            path.addCurve(to: CGPoint(x: 5.63, y: 12.16), control1: CGPoint(x: 7.95, y: 17.08), control2: CGPoint(x: 5.63, y: 16.21))
+            path.addCurve(to: CGPoint(x: 6.69, y: 9.31), control1: CGPoint(x: 5.63, y: 11.00), control2: CGPoint(x: 6.03, y: 10.05))
+            path.addCurve(to: CGPoint(x: 6.79, y: 6.50), control1: CGPoint(x: 6.58, y: 9.04), control2: CGPoint(x: 6.23, y: 7.97))
+            path.addCurve(to: CGPoint(x: 9.54, y: 7.58), control1: CGPoint(x: 6.79, y: 6.50), control2: CGPoint(x: 7.65, y: 6.22))
+            path.addCurve(to: CGPoint(x: 14.46, y: 7.58), control1: CGPoint(x: 11.16, y: 7.13), control2: CGPoint(x: 12.84, y: 7.13))
+            path.addCurve(to: CGPoint(x: 17.21, y: 6.50), control1: CGPoint(x: 16.35, y: 6.22), control2: CGPoint(x: 17.21, y: 6.50))
+            path.addCurve(to: CGPoint(x: 17.31, y: 9.31), control1: CGPoint(x: 17.77, y: 7.97), control2: CGPoint(x: 17.42, y: 9.04))
+            path.addCurve(to: CGPoint(x: 18.37, y: 12.16), control1: CGPoint(x: 17.97, y: 10.05), control2: CGPoint(x: 18.37, y: 11.00))
+            path.addCurve(to: CGPoint(x: 13.82, y: 17.33), control1: CGPoint(x: 18.37, y: 16.22), control2: CGPoint(x: 16.04, y: 17.08))
+            path.addCurve(to: CGPoint(x: 14.51, y: 19.24), control1: CGPoint(x: 14.20, y: 17.66), control2: CGPoint(x: 14.51, y: 18.32))
+            path.addLine(to: CGPoint(x: 14.51, y: 21.53))
+            path.addCurve(to: CGPoint(x: 15.19, y: 21.98), control1: CGPoint(x: 14.51, y: 21.77), control2: CGPoint(x: 14.68, y: 22.07))
+            path.addCurve(to: CGPoint(x: 22.0, y: 12.25), control1: CGPoint(x: 19.15, y: 20.62), control2: CGPoint(x: 22.0, y: 16.78))
+            path.addCurve(to: CGPoint(x: 12.0, y: 2.0), control1: CGPoint(x: 22.0, y: 6.59), control2: CGPoint(x: 17.52, y: 2.0))
+            path.closeSubpath()
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
+    }
+}
+
 /// Tactile sculpted capsule button rendered cleanly in AppKit (zero SwiftUI macro overhead, smooth hover/press).
 final class SessionCapsuleButton: NSView {
     var onClick: (() -> Void)?
+    var isEnabled: Bool = true {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            applyVisualStyle(animated: true)
+        }
+    }
     private let label = NSTextField(labelWithString: "Start Session")
+    private let glyph = ProviderGlyphView(frame: .zero)
     private let bgLayer = CALayer()
     private let rimLayer = CAGradientLayer()
     private let rimMask = CAShapeLayer()
@@ -163,19 +276,22 @@ final class SessionCapsuleButton: NSView {
     private var isHovered = false
     private var isPressed = false
     private var isFilledStyle = true
+    private var currentTitle: String = "Start Session"
+    private var currentIcon: CapsuleIcon = .none
+    private let showRim: Bool
+    private let fontSize: CGFloat
 
     init(frame frameRect: NSRect, fontSize: CGFloat = 12.5, showRim: Bool = true) {
+        self.fontSize = fontSize
+        self.showRim = showRim
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = false
 
-        bgLayer.frame = bounds
-        bgLayer.cornerRadius = bounds.height / 2
         layer?.addSublayer(bgLayer)
 
         if showRim {
             // Specular glass rim highlight along top edge
-            rimLayer.frame = bounds
             rimLayer.colors = [
                 NSColor.white.withAlphaComponent(0.38).cgColor,
                 NSColor.white.withAlphaComponent(0.06).cgColor,
@@ -185,12 +301,6 @@ final class SessionCapsuleButton: NSView {
             rimMask.lineWidth = 1.0
             rimMask.fillColor = NSColor.clear.cgColor
             rimMask.strokeColor = NSColor.white.cgColor
-            rimMask.path = CGPath(
-                roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                cornerWidth: bounds.height / 2,
-                cornerHeight: bounds.height / 2,
-                transform: nil
-            )
             rimLayer.mask = rimMask
             layer?.addSublayer(rimLayer)
         }
@@ -201,15 +311,63 @@ final class SessionCapsuleButton: NSView {
         label.drawsBackground = false
         label.isEditable = false
         label.isSelectable = false
-        let labelH = ceil(fontSize * 1.35)
-        label.frame = NSRect(x: 6, y: (bounds.height - labelH) / 2, width: bounds.width - 12, height: labelH)
+        label.lineBreakMode = .byTruncatingTail
         addSubview(label)
 
+        glyph.isHidden = true
+        addSubview(glyph)
+
+        layoutChrome()
         applyVisualStyle(animated: false)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutChrome()
+    }
+
+    private func layoutChrome() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgLayer.frame = bounds
+        bgLayer.cornerRadius = bounds.height / 2
+        if showRim {
+            rimLayer.frame = bounds
+            rimMask.path = CGPath(
+                roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                cornerWidth: bounds.height / 2,
+                cornerHeight: bounds.height / 2,
+                transform: nil
+            )
+        }
+        CATransaction.commit()
+
+        let labelH = ceil(fontSize * 1.35)
+        let labelY = (bounds.height - labelH) / 2
+        if glyph.icon == .none {
+            glyph.isHidden = true
+            label.alignment = .center
+            label.frame = NSRect(x: 10, y: labelY, width: max(0, bounds.width - 20), height: labelH)
+        } else {
+            glyph.isHidden = false
+            let iconSize: CGFloat = 15
+            let gap: CGFloat = 7
+            let textSize = label.attributedStringValue.size()
+            let totalW = min(bounds.width - 20, iconSize + gap + ceil(textSize.width))
+            let startX = (bounds.width - totalW) / 2
+            glyph.frame = NSRect(x: startX, y: (bounds.height - iconSize) / 2, width: iconSize, height: iconSize)
+            label.alignment = .left
+            label.frame = NSRect(
+                x: startX + iconSize + gap,
+                y: labelY,
+                width: max(0, totalW - iconSize - gap + 2),
+                height: labelH
+            )
+        }
     }
 
     override func updateTrackingAreas() {
@@ -225,13 +383,19 @@ final class SessionCapsuleButton: NSView {
         tracking = area
     }
 
-    func setTitle(_ title: String, filled: Bool) {
+    func setTitle(_ title: String, filled: Bool, icon: CapsuleIcon = .none) {
+        guard title != currentTitle || filled != isFilledStyle || icon != currentIcon else { return }
+        currentTitle = title
+        currentIcon = icon
         label.stringValue = title
         isFilledStyle = filled
+        glyph.icon = icon
+        layoutChrome()
         applyVisualStyle(animated: true)
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHovered = true
         applyVisualStyle(animated: true)
     }
@@ -243,6 +407,7 @@ final class SessionCapsuleButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         isPressed = true
         applyVisualStyle(animated: true)
     }
@@ -252,7 +417,7 @@ final class SessionCapsuleButton: NSView {
         let wasPressed = isPressed
         isPressed = false
         applyVisualStyle(animated: true)
-        if wasPressed && inside {
+        if isEnabled && wasPressed && inside {
             onClick?()
         }
     }
@@ -262,15 +427,21 @@ final class SessionCapsuleButton: NSView {
         CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
 
-        if isFilledStyle {
-            bgLayer.backgroundColor = NSColor(white: isHovered ? 0.99 : 0.93, alpha: isHovered ? 0.95 : 0.88).cgColor
+        if !isEnabled {
+            bgLayer.backgroundColor = NSColor(white: 1.0, alpha: 0.07).cgColor
+            label.textColor = NSColor(white: 0.90, alpha: 0.55)
+            glyph.tintColor = NSColor(white: 0.90, alpha: 0.55)
+        } else if isFilledStyle {
+            bgLayer.backgroundColor = NSColor(white: isHovered ? 0.99 : 0.93, alpha: isHovered ? 0.96 : 0.90).cgColor
             label.textColor = NSColor(white: 0.06, alpha: 1.0)
+            glyph.tintColor = NSColor(white: 0.06, alpha: 1.0)
         } else {
-            bgLayer.backgroundColor = NSColor(white: 1.0, alpha: isHovered ? 0.16 : 0.09).cgColor
+            bgLayer.backgroundColor = NSColor(white: 1.0, alpha: isHovered ? 0.17 : 0.10).cgColor
             label.textColor = NSColor(white: 0.96, alpha: 0.95)
+            glyph.tintColor = NSColor(white: 0.96, alpha: 0.95)
         }
 
-        let s: CGFloat = isPressed ? 0.96 : (isHovered ? 1.02 : 1.0)
+        let s: CGFloat = (!isEnabled) ? 1.0 : (isPressed ? 0.96 : (isHovered ? 1.02 : 1.0))
         if let rootLayer = layer {
             let cx = bounds.midX, cy = bounds.midY
             var t = CATransform3DIdentity
@@ -305,7 +476,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var headerOrb: OrbMetalView!
     private var stagePanel: OrbStagePanel!
+    private var stageHolder: NSView!
     private var stageOrb: OrbMetalView!
+    private var stageTapOverlay: OrbTapView!
+    private var stageStatusLabel: NSTextField!
     private var floatingOrbPanel: FloatingOrbPanel!
     private var floatingOrb: OrbMetalView!
     private var floatingMenuPanel: FloatingOrbPanel!
@@ -314,13 +488,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var floatingOrbVisible = false
     private var floatingOrbClosing = false
     private var actionButton: SessionCapsuleButton!
+    private var secondaryButton: SessionCapsuleButton!
     private var outsideClickMonitor: Any?
     private var cancellables: Set<AnyCancellable> = []
     private var confirmedQuit = false
     private var isClosing = false
 
-    private let panelWidth: CGFloat = 224
-    private let panelHeight: CGFloat = 266
+    private let panelWidth: CGFloat = 232
+    private var currentPanelHeight: CGFloat = 266
+    private var currentShowSecondary = false
+    private var currentShowStatus = false
+    private let orbSize: CGFloat = 196
+    private let orbTopInset: CGFloat = 12
     private let floatingOrbSize: CGFloat = 88
     private let floatingMenuWidth: CGFloat = 104
     private let floatingMenuHeight: CGFloat = 30
@@ -328,11 +507,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         state = AppState()
+        state.onOAuthCompleted = { [weak self] in
+            self?.openStageOrb()
+        }
 
         setupHeaderOrb()
         setupStageOrbPanel()
         setupFloatingOrbOverlay()
         observeState()
+        syncStageUI()
+        syncOrbAudioOnly()
+
+        // First-launch ergonomics: auto-open ONLY when user action is required (never flashing "Signing in..."
+        // for returning onboarded users whose Keychain session restores in the background).
+        let needsActionNow = (state.onboardingStage == .signedOut
+            || state.onboardingStage == .needsSubscription
+            || state.onboardingStage == .needsAccessibility
+            || state.onboardingStage == .needsScreenRecording)
+        if needsActionNow {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self else { return }
+                if self.state.onboardingStage != .ready && self.state.onboardingStage != .checkingAccount {
+                    self.openStageOrb()
+                }
+            }
+        }
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -347,6 +546,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 self.floatingOrbPanel.setFrameOrigin(clamped)
             }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        var handled = false
+        for url in urls {
+            if state?.handleDeepLink(url) == true {
+                handled = true
+            }
+        }
+        if handled && stagePanel != nil {
+            openStageOrb()
         }
     }
 
@@ -368,10 +579,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - On-Screen Liquid Glass Stage (3D Orb + One Button Underneath)
+    // MARK: - On-Screen Liquid Glass Stage (3D Orb Always Visible + Staged Controls Underneath)
 
     private func setupStageOrbPanel() {
-        let size = NSSize(width: panelWidth, height: panelHeight)
+        let size = NSSize(width: panelWidth, height: currentPanelHeight)
         let panel = OrbStagePanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -389,33 +600,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let holder = NSView(frame: NSRect(origin: .zero, size: size))
         holder.wantsLayer = true
         holder.layer?.backgroundColor = NSColor.clear.cgColor
+        holder.autoresizingMask = [.width, .height]
+        stageHolder = holder
 
-        // 1. 3D Metal Particle Orb (top 200x200 centered)
-        let orbSize: CGFloat = 196
+        // 1. 3D Metal Particle Orb (always anchored at the top across Auth -> Upgrade -> Permissions -> Ready)
         let orbRect = NSRect(
             x: (panelWidth - orbSize) / 2,
-            y: panelHeight - orbSize - 12,
+            y: currentPanelHeight - orbSize - orbTopInset,
             width: orbSize,
             height: orbSize
         )
         let orb = OrbMetalView(frame: orbRect, isMiniHeader: false)
         orb.visualState = .idle
+        orb.autoresizingMask = [.minYMargin]
         orb.setRenderingActive(false)
         holder.addSubview(orb)
         stageOrb = orb
 
         let tapOverlay = OrbTapView(frame: orbRect)
-        tapOverlay.onClick = { [weak self] in self?.handleSessionToggle() }
+        tapOverlay.autoresizingMask = [.minYMargin]
+        tapOverlay.onClick = { [weak self] in
+            guard let self, self.state.onboardingStage == .ready else { return }
+            self.handlePrimaryAction()
+        }
         tapOverlay.onRightClick = { [weak self] ev in self?.showContextMenu(from: ev) }
         holder.addSubview(tapOverlay)
+        stageTapOverlay = tapOverlay
 
-        // 2. Single Start / End Session Capsule Button underneath the orb
-        let btnW: CGFloat = 156
+        // 2. Quiet single-line status caption (shown during Subscription / Permissions / Boot progress)
+        let status = NSTextField(labelWithString: "")
+        status.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        status.textColor = NSColor(white: 1.0, alpha: 0.62)
+        status.alignment = .center
+        status.isBezeled = false
+        status.drawsBackground = false
+        status.isEditable = false
+        status.isSelectable = false
+        status.lineBreakMode = .byTruncatingTail
+        status.isHidden = true
+        holder.addSubview(status)
+        stageStatusLabel = status
+
+        // 3. Primary Capsule Button (Continue with Google / Upgrade to Start / Allow Accessibility / Start Session)
+        let btnW: CGFloat = 188
         let btnH: CGFloat = 36
         let btn = SessionCapsuleButton(frame: NSRect(x: (panelWidth - btnW) / 2, y: 18, width: btnW, height: btnH))
-        btn.onClick = { [weak self] in self?.handleSessionToggle() }
+        btn.onClick = { [weak self] in self?.handlePrimaryAction() }
         holder.addSubview(btn)
         actionButton = btn
+
+        // 4. Secondary Capsule Button (ONLY visible during Sign In for "Continue with GitHub")
+        let secBtn = SessionCapsuleButton(frame: NSRect(x: (panelWidth - btnW) / 2, y: 18, width: btnW, height: btnH))
+        secBtn.setTitle("Continue with GitHub", filled: false, icon: .github)
+        secBtn.isHidden = true
+        secBtn.onClick = { [weak self] in self?.handleSecondaryAction() }
+        holder.addSubview(secBtn)
+        secondaryButton = secBtn
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
@@ -437,6 +677,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         stagePanel = panel
+        layoutStageControls(targetHeight: currentPanelHeight, showSecondary: false, showStatus: false, animated: false)
+    }
+
+    /// Keeps the 3D Metal orb locked to the exact same top screen coordinate while smoothly breathing
+    /// the bottom edge of the Liquid Glass stage between Sign In (2 pills), Upgrade/Permissions, and Ready.
+    private func layoutStageControls(targetHeight: CGFloat, showSecondary: Bool, showStatus: Bool, animated: Bool) {
+        let heightChanged = abs(currentPanelHeight - targetHeight) > 0.5
+        if !heightChanged && showSecondary == currentShowSecondary && showStatus == currentShowStatus {
+            return
+        }
+        currentPanelHeight = targetHeight
+        currentShowSecondary = showSecondary
+        currentShowStatus = showStatus
+
+        let btnW: CGFloat = showSecondary ? 188 : 176
+        let btnH: CGFloat = 36
+        let btnX = (panelWidth - btnW) / 2
+
+        let applyBottomControls = {
+            if showSecondary {
+                // Stage 1 (Auth): Continue with Google (top) + Continue with GitHub (bottom)
+                self.secondaryButton.isHidden = false
+                self.secondaryButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
+                self.actionButton.frame = NSRect(x: btnX, y: 18 + btnH + 10, width: btnW, height: btnH)
+                self.stageStatusLabel.isHidden = !showStatus
+                if showStatus {
+                    self.stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH * 2 + 18, width: self.panelWidth - 32, height: 15)
+                }
+            } else {
+                self.secondaryButton.isHidden = true
+                self.actionButton.frame = NSRect(x: btnX, y: 18, width: btnW, height: btnH)
+                self.stageStatusLabel.isHidden = !showStatus
+                if showStatus {
+                    self.stageStatusLabel.frame = NSRect(x: 16, y: 18 + btnH + 8, width: self.panelWidth - 32, height: 16)
+                }
+            }
+        }
+
+        applyBottomControls()
+
+        if heightChanged {
+            // Preserve top edge; `stageOrb.autoresizingMask = [.minYMargin]` keeps the orb pinned
+            // seamlessly to the top edge on every frame of the resize animation without jumping or clipping.
+            var frame = stagePanel.frame
+            let topY = frame.maxY
+            frame.size = NSSize(width: panelWidth, height: targetHeight)
+            frame.origin.y = topY - targetHeight
+
+            if stagePanel.isVisible && !isClosing && animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                    stagePanel.animator().setFrame(frame, display: true)
+                }
+            } else {
+                stagePanel.setFrame(frame, display: stagePanel.isVisible)
+            }
+        }
     }
 
     // MARK: - Always-On-Top Floating Metal Orb Overlay (Visible Only While Running)
@@ -715,61 +1013,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Live State & Audio Sync to Both Orbs + Button
 
     private func observeState() {
+        // Fast 30 Hz path: ONLY updates Metal orb audio uniforms & speaking state (zero layout/CALayer churn).
         Publishers.CombineLatest4(
-            state.$phase,
-            state.$activity,
-            state.$userSpeakingActive,
-            state.$voiceLow
+            state.$voiceLow,
+            state.$voiceMid,
+            state.$voiceHigh,
+            state.$micRms
         )
         .receive(on: RunLoop.main)
         .sink { [weak self] _, _, _, _ in
-            self?.syncOrbsAndButton()
+            self?.syncOrbAudioOnly()
+        }
+        .store(in: &cancellables)
+
+        state.$userSpeakingActive
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncOrbAudioOnly()
+            }
+            .store(in: &cancellables)
+
+        // Infrequent UI state path: stage transitions, buttons, status labels, floating orb visibility.
+        Publishers.CombineLatest4(
+            state.$phase.removeDuplicates(),
+            state.$activity.removeDuplicates(),
+            state.$wakeProgress.map { Int(($0 * 100).rounded()) }.removeDuplicates(),
+            state.$wakeStageLabel.removeDuplicates()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _, _ in
+            self?.syncStageUI()
+            self?.syncOrbAudioOnly()
         }
         .store(in: &cancellables)
 
         Publishers.CombineLatest4(
-            state.$voiceMid,
-            state.$voiceHigh,
-            state.$micRms,
-            state.$wakeProgress
+            state.$onboardingStage.removeDuplicates(),
+            state.$awaitingCheckout.removeDuplicates(),
+            state.$screenRecordingRequested.removeDuplicates(),
+            state.$bannerMessage.removeDuplicates()
         )
         .receive(on: RunLoop.main)
         .sink { [weak self] _, _, _, _ in
-            self?.syncOrbsAndButton()
+            self?.syncStageUI()
+            self?.syncOrbAudioOnly()
+        }
+        .store(in: &cancellables)
+
+        Publishers.CombineLatest(
+            state.$accountCheckFailed.removeDuplicates(),
+            state.$awaitingOAuth.removeDuplicates()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _ in
+            self?.syncStageUI()
+            self?.syncOrbAudioOnly()
         }
         .store(in: &cancellables)
     }
 
-    private func syncOrbsAndButton() {
+    private func computeOrbVisualState() -> OrbMetalView.VisualState {
         let modelAudible = (state.voiceLow + state.voiceMid + state.voiceHigh) > 0.05
-        let visual: OrbMetalView.VisualState
-        switch state.phase {
-        case "paused":
-            visual = .paused
-            actionButton?.setTitle("Resume", filled: true)
-        case "waking":
-            visual = .waking
-            let pct = Int((state.wakeProgress * 100).rounded())
-            actionButton?.setTitle(pct > 10 ? "Starting \(pct)%" : "Starting…", filled: false)
-        case "connecting":
-            visual = .waking
-            actionButton?.setTitle("Connecting…", filled: false)
-        case "connected":
-            actionButton?.setTitle("End Session", filled: false)
-            if modelAudible || state.activity == "speaking" {
-                visual = .modelSpeaking
-            } else if state.activity == "thinking" {
-                visual = .thinking
-            } else if state.userSpeakingActive {
-                visual = .userSpeaking
-            } else {
-                visual = .listening
+        switch state.onboardingStage {
+        case .signedOut:
+            return state.awaitingOAuth ? .waking : .idle
+        case .checkingAccount:
+            return state.accountCheckFailed ? .idle : .waking
+        case .needsSubscription:
+            return state.awaitingCheckout ? .waking : .idle
+        case .needsAccessibility, .needsScreenRecording:
+            return .idle
+        case .ready:
+            switch state.phase {
+            case "paused":
+                return .paused
+            case "waking", "connecting":
+                return .waking
+            case "connected":
+                if modelAudible || state.activity == "speaking" {
+                    return .modelSpeaking
+                } else if state.activity == "thinking" {
+                    return .thinking
+                } else if state.userSpeakingActive {
+                    return .userSpeaking
+                } else {
+                    return .listening
+                }
+            default:
+                return .idle
             }
-        default:
-            visual = .idle
-            actionButton?.setTitle("Start Session", filled: true)
         }
+    }
 
+    private func syncOrbAudioOnly() {
+        let visual = computeOrbVisualState()
         let vLo = Float(state.voiceLow)
         let vMi = Float(state.voiceMid)
         let vHi = Float(state.voiceHigh)
@@ -782,6 +1120,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             orb.targetVoiceHigh = vHi
             orb.targetUserVoice = (visual == .userSpeaking) ? uMic : 0.0
         }
+    }
+
+    private func syncStageUI() {
+        var statusText: String? = nil
+        var showSecondary = false
+        var targetHeight: CGFloat = 266
+
+        switch state.onboardingStage {
+        case .signedOut:
+            showSecondary = true
+            actionButton?.isEnabled = true
+            secondaryButton?.isEnabled = true
+            actionButton?.setTitle("Continue with Google", filled: true, icon: .google)
+            secondaryButton?.setTitle("Continue with GitHub", filled: false, icon: .github)
+            if let banner = state.bannerMessage, !banner.isEmpty {
+                statusText = banner
+                targetHeight = 336
+            } else if state.awaitingOAuth {
+                statusText = "Complete sign in in browser…"
+                targetHeight = 336
+            } else {
+                targetHeight = 308
+            }
+
+        case .checkingAccount:
+            if state.accountCheckFailed {
+                actionButton?.isEnabled = true
+                actionButton?.setTitle("Retry", filled: true)
+                statusText = state.bannerMessage ?? "Could not reach LiveVLM Cloud"
+                targetHeight = 286
+            } else {
+                actionButton?.isEnabled = false
+                actionButton?.setTitle("Signing in…", filled: false)
+                targetHeight = 266
+            }
+
+        case .needsSubscription:
+            actionButton?.isEnabled = true
+            let isTopup = (state.cloudAccount?.subscriptionStatus == "active" && (state.cloudAccount?.balanceSeconds ?? 0) < 60)
+            actionButton?.setTitle(isTopup ? "Top Up to Continue" : "Upgrade to Start", filled: true)
+            if state.awaitingCheckout {
+                statusText = "Complete checkout in browser…"
+            } else if isTopup {
+                statusText = "Out of credits"
+            } else {
+                statusText = "Monthly plan required"
+            }
+            targetHeight = 286
+
+        case .needsAccessibility:
+            actionButton?.isEnabled = true
+            actionButton?.setTitle("Allow Accessibility", filled: true)
+            statusText = "Enable Accessibility to continue"
+            targetHeight = 286
+
+        case .needsScreenRecording:
+            actionButton?.isEnabled = true
+            if state.screenRecordingRequested {
+                actionButton?.setTitle("Relaunch LiveVLM", filled: true)
+                statusText = "Relaunch to enable screen capture"
+            } else {
+                actionButton?.setTitle("Allow Screen Recording", filled: true)
+                statusText = "Enable Screen Recording to continue"
+            }
+            targetHeight = 286
+
+        case .ready:
+            actionButton?.isEnabled = true
+            switch state.phase {
+            case "paused":
+                actionButton?.setTitle("Resume", filled: true)
+                statusText = "Paused"
+                targetHeight = 286
+            case "waking":
+                let pct = Int((state.wakeProgress * 100).rounded())
+                actionButton?.setTitle(pct > 10 ? "Starting \(pct)%" : "Starting…", filled: false)
+                statusText = state.wakeStageLabel ?? "Starting GPU…"
+                targetHeight = 286
+            case "connecting":
+                actionButton?.setTitle("Connecting…", filled: false)
+                statusText = state.wakeStageLabel ?? "Connecting…"
+                targetHeight = 286
+            case "connected":
+                actionButton?.setTitle("End Session", filled: false)
+                targetHeight = 266
+            default:
+                actionButton?.setTitle("Start Session", filled: true)
+                if let banner = state.bannerMessage, !banner.isEmpty {
+                    statusText = banner
+                    targetHeight = 286
+                } else {
+                    targetHeight = 266
+                }
+            }
+        }
+
+        let cleanStatus = statusText ?? ""
+        if stageStatusLabel?.stringValue != cleanStatus {
+            stageStatusLabel?.stringValue = cleanStatus
+        }
+        layoutStageControls(
+            targetHeight: targetHeight,
+            showSecondary: showSecondary,
+            showStatus: !cleanStatus.isEmpty,
+            animated: true
+        )
 
         let sessionRunning = (state.phase != "offline")
         if sessionRunning {
@@ -805,23 +1249,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func handleSessionToggle() {
-        state.refreshPermissions()
-        if !state.hasScreenPermission {
-            state.requestScreenRecordingAccess()
-            return
+    private func handlePrimaryAction() {
+        switch state.onboardingStage {
+        case .signedOut:
+            state.beginOAuth(provider: .google, presentationAnchor: stagePanel)
+        case .checkingAccount:
+            if state.accountCheckFailed {
+                state.accountCheckFailed = false
+                state.clearBanner()
+                Task { await state.refreshCloudAccount() }
+            }
+        case .needsSubscription:
+            state.openCloudCheckout()
+        case .needsAccessibility:
+            state.requestAccessibilityAccess()
+        case .needsScreenRecording:
+            if state.screenRecordingRequested {
+                state.relaunchApp()
+            } else {
+                state.requestScreenRecordingAccess()
+            }
+        case .ready:
+            state.refreshPermissions()
+            guard state.onboardingStage == .ready else { return }
+            if state.phase == "paused" {
+                state.resumeFromPause()
+            } else {
+                state.toggleConnect()
+            }
         }
-        if state.phase == "paused" {
-            state.resumeFromPause()
-        } else {
-            state.toggleConnect()
+    }
+
+    private func handleSecondaryAction() {
+        if state.onboardingStage == .signedOut {
+            state.beginOAuth(provider: .github, presentationAnchor: stagePanel)
         }
     }
 
     private func openStageOrb() {
         isClosing = false
         state.refreshPermissions()
+        syncStageUI()
+        syncOrbAudioOnly()
         stageOrb.setRenderingActive(true)
+
+        if stagePanel.isVisible {
+            stagePanel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            syncExcludedWindows()
+            installOutsideClickMonitor()
+            return
+        }
 
         let finalFrame = computeStageFrame()
         var startFrame = finalFrame
@@ -876,12 +1354,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button, let btnWin = btn.window {
             let btnFrame = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
             x = min(max(btnFrame.midX - panelWidth / 2, vis.minX + 12), vis.maxX - panelWidth - 12)
-            y = btnFrame.minY - panelHeight - 10
+            y = btnFrame.minY - currentPanelHeight - 10
         } else {
             x = vis.maxX - panelWidth - 16
-            y = vis.maxY - panelHeight - 12
+            y = vis.maxY - currentPanelHeight - 12
         }
-        return NSRect(x: x, y: max(vis.minY + 12, y), width: panelWidth, height: panelHeight)
+        return NSRect(x: x, y: max(vis.minY + 12, y), width: panelWidth, height: currentPanelHeight)
     }
 
     private func installOutsideClickMonitor() {
@@ -943,21 +1421,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuQuit() {
-        closeStageOrb()
-        hideFloatingOrb()
         NSApp.terminate(nil)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         state?.refreshPermissions()
+        if let st = state, st.onboardingStage == .needsSubscription || st.onboardingStage == .checkingAccount {
+            Task { await st.refreshCloudAccount() }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if confirmedQuit {
             return .terminateNow
         }
-        let hasActiveSession = (state.phase != "offline") || (state.activeManagedPodId != nil)
+        let hasActiveSession = (state.phase != "offline") || (state.activeCloudSessionId != nil)
         guard hasActiveSession else {
+            closeStageOrb()
+            hideFloatingOrb()
             state.shutdownForQuit()
             return .terminateNow
         }
@@ -971,17 +1452,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else {
             return .terminateCancel
         }
-        if state.activeManagedPodId != nil {
+
+        // Immediately stop capture, mic, and Live Control BEFORE waiting on network cleanup.
+        confirmedQuit = true
+        closeStageOrb()
+        hideFloatingOrb()
+        let pendingSession = state.detachActiveCloudSession()
+        state.shutdownForQuit()
+
+        if let s = pendingSession {
             Task { @MainActor in
-                _ = await state.stopManagedPod(terminate: true)
-                confirmedQuit = true
-                state.shutdownForQuit()
+                await CloudClient.endSession(baseURL: s.baseURL, token: s.token, sessionId: s.sessionId)
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
         }
-        confirmedQuit = true
-        state.shutdownForQuit()
         return .terminateNow
     }
 
