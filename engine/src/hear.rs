@@ -35,6 +35,8 @@ const RESET_AFTER_QUIET: usize = 250;
 const RESET_AFTER_IDLE_STEPS: usize = 1500;
 /// RMS threshold below which an already-quiet slot short-circuits Mimi + STT LM to 0 ms GPU compute.
 const SILENT_MIC_RMS_THRESHOLD: f32 = 0.002;
+/// Maximum simultaneous speakers grouped into one batched Mimi + STT LM pass.
+pub const MAX_STT_BATCH: usize = 8;
 
 /// Shared multi-user Kyutai STT factory: holds `Arc<SttWeights>` (~2.0 GB VRAM loaded once on a
 /// dedicated non-blocking CUDA stream) and mints isolated per-slot [`Ears`] instances (~102 MiB/slot).
@@ -70,7 +72,7 @@ impl EarsPool {
             behind: (delay * 12.5) as usize + 1,
             pause_frames: DEFAULT_PAUSE_FRAMES,
         });
-        // Warm up CUDA/Metal kernels once via a scratch slot.
+        // Warm up CUDA/Metal kernels (and capture B=1 SttLmCudaGraph) once via a scratch slot.
         let mut warmup = pool.new_slot()?;
         warmup.step(&[0.0; CHUNK])?;
         Ok(pool)
@@ -203,6 +205,16 @@ impl Ears {
         self.pause_frames
     }
 
+    /// Appends 24 kHz mono f32 PCM samples into the slot's 80 ms framing buffer without running GPU yet.
+    pub fn push_samples(&mut self, sound: &[f32]) {
+        self.rest.extend_from_slice(sound);
+    }
+
+    /// Returns true when at least one full 80 ms (`CHUNK = 1920`) frame is buffered and ready.
+    pub fn has_ready_chunk(&self) -> bool {
+        self.rest.len() >= CHUNK
+    }
+
     /// Forgets everything heard so far. For a new conversation.
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
@@ -222,89 +234,203 @@ impl Ears {
     /// (~240 ms, ahead of the ~500 ms `audio_delay_seconds` word latency) so live TTS playback can cut
     /// promptly on barge-in without false-triggering on brief speaker echo transients or clicks.
     pub fn hear_with_vad(&mut self, sound: &[f32]) -> Result<(Vec<Event>, Option<f32>)> {
-        self.rest.extend(sound);
-        let (mut out, mut at, mut speech_onset_rms) = (vec![], 0, None);
-        while at + CHUNK <= self.rest.len() {
-            let slice = &self.rest[at..at + CHUNK];
-            let chunk_peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-            let chunk_rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
+        self.rest.extend_from_slice(sound);
+        self.drain_ready_with_vad()
+    }
+
+    /// Processes all buffered 80 ms chunks on this single slot (`B = 1` fast path).
+    pub fn drain_ready_with_vad(&mut self) -> Result<(Vec<Event>, Option<f32>)> {
+        let (mut out, mut speech_onset_rms) = (vec![], None);
+        while self.rest.len() >= CHUNK {
+            let (chunk_peak, chunk_rms) = chunk_stats(&self.rest[..CHUNK]);
             // Silent-mic short-circuit (multi-user pool slots): once a quiet-idle reset has occurred
             // and the mic stays near-zero RMS (< 0.002), skip Mimi + STT LM (0.00 ms GPU work).
             if self.silent_short_circuit && self.silent_idle {
                 if chunk_rms < SILENT_MIC_RMS_THRESHOLD {
-                    at += CHUNK;
+                    self.rest.drain(..CHUNK);
                     self.speech_onset_steps = 0;
                     self.speech_barge_armed = true;
                     continue;
                 }
                 self.silent_idle = false;
             }
-            let chunk = Tensor::from_slice(slice, (1, 1, CHUNK), &self.device)?;
-            at += CHUNK;
+            let chunk = Tensor::from_slice(&self.rest[..CHUNK], (1, 1, CHUNK), &self.device)?;
+            self.rest.drain(..CHUNK);
             let (words, finished_prob) = self.step_tensor(&chunk, 1)?;
-            let finished = finished_prob > 0.5;
-            if finished_prob < 0.15 && chunk_rms > 0.060 {
-                self.speech_onset_steps += 1;
-                if self.speech_onset_steps >= 3 && self.speech_barge_armed {
-                    speech_onset_rms = Some(chunk_rms);
-                    self.speech_barge_armed = false;
+            self.apply_step_outcome(words, finished_prob, chunk_rms, chunk_peak, &mut out, &mut speech_onset_rms)?;
+        }
+        Ok((out, speech_onset_rms))
+    }
+
+    /// Processes all buffered 80 ms chunks across `slots` (all sharing the same `SttWeights`) by
+    /// batching up to `MAX_STT_BATCH` (`8`) simultaneously ready speakers into one `step_batch` pass.
+    ///
+    /// Uses the `B = 1` fast path directly when `slots.len() == 1` (or only 1 slot is ready), and
+    /// routes every slot through the exact same VAD/pause/flush/reset state machine as [`hear_with_vad`].
+    pub fn step_batch_with_vad(slots: &mut [&mut Ears]) -> Result<Vec<(Vec<Event>, Option<f32>)>> {
+        let n = slots.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 1 {
+            return Ok(vec![slots[0].drain_ready_with_vad()?]);
+        }
+
+        let weights = slots[0].state.shared_weights();
+        let mut results: Vec<(Vec<Event>, Option<f32>)> = (0..n).map(|_| (Vec::new(), None)).collect();
+
+        loop {
+            let mut active_indices: Vec<usize> = Vec::with_capacity(n.min(MAX_STT_BATCH));
+            let mut active_mask = vec![false; n];
+            let mut active_tensors: Vec<Tensor> = Vec::with_capacity(n.min(MAX_STT_BATCH));
+            let mut active_rms: Vec<f32> = Vec::with_capacity(n.min(MAX_STT_BATCH));
+            let mut active_peak: Vec<f32> = Vec::with_capacity(n.min(MAX_STT_BATCH));
+            let mut any_ready = false;
+
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if slot.rest.len() < CHUNK {
+                    continue;
                 }
-            } else {
-                self.speech_onset_steps = 0;
-            }
-            self.talking |= !words.is_empty();
-            out.extend(words.into_iter().map(Event::Word));
-            if finished && self.talking {
-                self.pause_steps += 1;
-                if self.pause_steps >= self.pause_frames {
-                    // `pause_steps` chunks of real silence have already flowed through Kyutai's
-                    // `audio_delay_seconds` lookahead; batch the remaining silence flush into a
-                    // single `step_pcm` call to avoid `flush_chunks` redundant encoder launches.
-                    let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
-                    let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), DType::F32, &self.device)?;
-                    out.extend(self.step_tensor(&silence, flush_chunks)?.0.into_iter().map(Event::Word));
-                    self.talking = false;
-                    self.quiet_steps = 0;
-                    self.pause_steps = 0;
-                    self.speech_onset_steps = 0;
-                    self.speech_barge_armed = true;
-                    out.push(Event::Pause);
-                    if self.steps > FRESH_AFTER {
-                        let tail = self.rest.split_off(at);
-                        self.fresh()?;
-                        self.rest = tail;
-                        at = 0;
+                any_ready = true;
+                if active_indices.len() >= MAX_STT_BATCH {
+                    continue;
+                }
+                let (chunk_peak, chunk_rms) = chunk_stats(&slot.rest[..CHUNK]);
+                if slot.silent_short_circuit && slot.silent_idle {
+                    if chunk_rms < SILENT_MIC_RMS_THRESHOLD {
+                        slot.rest.drain(..CHUNK);
+                        slot.speech_onset_steps = 0;
+                        slot.speech_barge_armed = true;
                         continue;
                     }
+                    slot.silent_idle = false;
                 }
-            } else if !self.talking {
-                self.pause_steps = 0;
-                if finished {
-                    self.quiet_steps += 1;
-                    if self.quiet_steps >= 4 {
-                        self.speech_barge_armed = true;
+                let tensor = Tensor::from_slice(&slot.rest[..CHUNK], (1, 1, CHUNK), &slot.device)?;
+                slot.rest.drain(..CHUNK);
+                active_indices.push(idx);
+                active_mask[idx] = true;
+                active_tensors.push(tensor);
+                active_rms.push(chunk_rms);
+                active_peak.push(chunk_peak);
+            }
+
+            if !any_ready {
+                break;
+            }
+            if active_indices.is_empty() {
+                continue;
+            }
+
+            let step_outs = {
+                let mut states: Vec<&mut crate::stt::AsrSessionState> = Vec::with_capacity(active_indices.len());
+                for (idx, slot) in slots.iter_mut().enumerate() {
+                    if active_mask[idx] {
+                        states.push(slot.state.session_mut());
                     }
-                } else {
-                    self.quiet_steps = 0;
                 }
-                // Guard the 2-minute hard backstop with VAD-finished or near-silent audio so it never fires during
-                // the ~0.5 s audio_delay_seconds lookahead right after a user starts speaking.
-                let safe_hard_reset = self.steps >= RESET_AFTER_IDLE_STEPS && (finished || chunk_peak < 0.01);
-                if (self.quiet_steps >= RESET_AFTER_QUIET && self.steps > RESET_AFTER_QUIET) || safe_hard_reset {
-                    let tail = self.rest.split_off(at);
+                let pcm_refs: Vec<&Tensor> = active_tensors.iter().collect();
+                weights.step_batch(&mut states, &pcm_refs)?
+            };
+
+            for (pos, (&slot_idx, step_out)) in active_indices.iter().zip(step_outs).enumerate() {
+                let slot = &mut slots[slot_idx];
+                slot.steps += 1;
+                let words = slot.decode_words(step_out.words);
+                let (ref mut evs, ref mut onset) = results[slot_idx];
+                slot.apply_step_outcome(
+                    words,
+                    step_out.finished_prob,
+                    active_rms[pos],
+                    active_peak[pos],
+                    evs,
+                    onset,
+                )?;
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Shared post-step VAD / barge-in / pause-flush / idle-reset state machine used by BOTH
+    /// `drain_ready_with_vad` (`B = 1`) and `step_batch_with_vad` (`B = 1..8`).
+    fn apply_step_outcome(
+        &mut self,
+        words: Vec<String>,
+        finished_prob: f32,
+        chunk_rms: f32,
+        chunk_peak: f32,
+        out: &mut Vec<Event>,
+        speech_onset_rms: &mut Option<f32>,
+    ) -> Result<()> {
+        let finished = finished_prob > 0.5;
+        if finished_prob < 0.15 && chunk_rms > 0.060 {
+            self.speech_onset_steps += 1;
+            if self.speech_onset_steps >= 3 && self.speech_barge_armed {
+                *speech_onset_rms = Some(chunk_rms);
+                self.speech_barge_armed = false;
+            }
+        } else {
+            self.speech_onset_steps = 0;
+        }
+        self.talking |= !words.is_empty();
+        out.extend(words.into_iter().map(Event::Word));
+        if finished && self.talking {
+            self.pause_steps += 1;
+            if self.pause_steps >= self.pause_frames {
+                // `pause_steps` chunks of real silence have already flowed through Kyutai's
+                // `audio_delay_seconds` lookahead; batch the remaining silence flush into a
+                // single `step_pcm` call (chained on-device with 1 D2H sync on CUDA!).
+                let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
+                let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), DType::F32, &self.device)?;
+                out.extend(self.step_tensor(&silence, flush_chunks)?.0.into_iter().map(Event::Word));
+                self.talking = false;
+                self.quiet_steps = 0;
+                self.pause_steps = 0;
+                self.speech_onset_steps = 0;
+                self.speech_barge_armed = true;
+                out.push(Event::Pause);
+                if self.steps > FRESH_AFTER {
+                    let tail = std::mem::take(&mut self.rest);
                     self.fresh()?;
-                    self.silent_idle = self.silent_short_circuit && chunk_rms < SILENT_MIC_RMS_THRESHOLD;
                     self.rest = tail;
-                    at = 0;
-                    continue;
+                }
+            }
+        } else if !self.talking {
+            self.pause_steps = 0;
+            if finished {
+                self.quiet_steps += 1;
+                if self.quiet_steps >= 4 {
+                    self.speech_barge_armed = true;
                 }
             } else {
                 self.quiet_steps = 0;
-                self.pause_steps = 0;
+            }
+            // Guard the 2-minute hard backstop with VAD-finished or near-silent audio so it never fires during
+            // the ~0.5 s audio_delay_seconds lookahead right after a user starts speaking.
+            let safe_hard_reset = self.steps >= RESET_AFTER_IDLE_STEPS && (finished || chunk_peak < 0.01);
+            if (self.quiet_steps >= RESET_AFTER_QUIET && self.steps > RESET_AFTER_QUIET) || safe_hard_reset {
+                let tail = std::mem::take(&mut self.rest);
+                self.fresh()?;
+                self.silent_idle = self.silent_short_circuit && chunk_rms < SILENT_MIC_RMS_THRESHOLD;
+                self.rest = tail;
+            }
+        } else {
+            self.quiet_steps = 0;
+            self.pause_steps = 0;
+        }
+        Ok(())
+    }
+
+    fn decode_words(&self, token_seqs: Vec<Vec<u32>>) -> Vec<String> {
+        let mut words = Vec::with_capacity(token_seqs.len());
+        for tokens in token_seqs {
+            let word: String = tokens.iter().map(|&t| self.pieces[t as usize].as_str()).collect();
+            let word = word.replace('\u{2581}', " ");
+            if !word.trim().is_empty() {
+                words.push(word.trim().to_string());
             }
         }
-        self.rest.drain(..at);
-        Ok((out, speech_onset_rms))
+        words
     }
 
     /// One piece of sound through the model: the words that came out, and the VAD "speaker finished" probability.
@@ -316,16 +442,19 @@ impl Ears {
     fn step_tensor(&mut self, chunk: &Tensor, n_chunks: usize) -> Result<(Vec<String>, f32)> {
         self.steps += n_chunks;
         let out = self.state.step_pcm(chunk)?;
-        let mut words = Vec::with_capacity(out.words.len());
-        for tokens in out.words {
-            let word: String = tokens.iter().map(|&t| self.pieces[t as usize].as_str()).collect();
-            let word = word.replace('\u{2581}', " ");
-            if !word.trim().is_empty() {
-                words.push(word.trim().to_string());
-            }
-        }
-        Ok((words, out.finished_prob))
+        Ok((self.decode_words(out.words), out.finished_prob))
     }
+}
+
+#[inline]
+fn chunk_stats(slice: &[f32]) -> (f32, f32) {
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for &s in slice {
+        peak = peak.max(s.abs());
+        sum_sq += s * s;
+    }
+    (peak, (sum_sq / slice.len() as f32).sqrt())
 }
 
 /// The word pieces of a SentencePiece model, in order. The file is a list of entries, each a piece of text with a score
@@ -501,6 +630,57 @@ mod tests {
         ears.fresh()?;
         let second = run(&mut ears)?;
         assert_eq!(first, second, "Ears::fresh() must produce identical deterministic output");
+        Ok(())
+    }
+
+    #[test]
+    fn step_batch_with_vad_matches_serial_hear_with_vad() -> Result<()> {
+        let folder = Path::new("assets/stt");
+        let wav_path = folder.join("try.wav");
+        if !folder.join("model.safetensors").exists() || !wav_path.exists() {
+            return Ok(());
+        }
+        let device = if cfg!(feature = "metal") { "metal" } else { "cpu" };
+        let pool = EarsPool::load(folder, device)?;
+        let mut sound = wav(&std::fs::read(&wav_path)?)?;
+        sound.truncate(RATE * 2 + CHUNK * 3);
+        sound.resize(sound.len() + RATE, 0.0);
+
+        // Two streams: stream 0 starts at t=0, stream 1 starts at t=0.4s (staggered) + silence.
+        let mut s1_audio = vec![0.0f32; CHUNK * 5];
+        s1_audio.extend_from_slice(&sound[..sound.len().saturating_sub(CHUNK * 5)]);
+        let streams = [&sound[..], &s1_audio[..]];
+
+        let mut serial_slots = [pool.new_slot()?, pool.new_slot()?];
+        let mut batch_slots = [pool.new_slot()?, pool.new_slot()?];
+        let n_chunks = sound.len() / CHUNK;
+
+        for idx in 0..n_chunks {
+            let c0 = &streams[0][idx * CHUNK..(idx + 1) * CHUNK];
+            let c1 = &streams[1][idx * CHUNK..(idx + 1) * CHUNK];
+
+            let (se0, sv0) = serial_slots[0].hear_with_vad(c0)?;
+            let (se1, sv1) = serial_slots[1].hear_with_vad(c1)?;
+
+            batch_slots[0].push_samples(c0);
+            batch_slots[1].push_samples(c1);
+            let mut refs: Vec<&mut Ears> = batch_slots.iter_mut().collect();
+            let batch_res = Ears::step_batch_with_vad(&mut refs)?;
+
+            let fmt_evs = |evs: &[Event]| -> Vec<String> {
+                evs.iter()
+                    .filter_map(|e| match e {
+                        Event::Word(w) => Some(format!("W:{w}")),
+                        Event::Pause => Some("PAUSE".to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(fmt_evs(&se0), fmt_evs(&batch_res[0].0), "chunk {idx} lane 0 event mismatch");
+            assert_eq!(fmt_evs(&se1), fmt_evs(&batch_res[1].0), "chunk {idx} lane 1 event mismatch");
+            assert_eq!(sv0.is_some(), batch_res[0].1.is_some(), "chunk {idx} lane 0 VAD onset mismatch");
+            assert_eq!(sv1.is_some(), batch_res[1].1.is_some(), "chunk {idx} lane 1 VAD onset mismatch");
+        }
         Ok(())
     }
 }
