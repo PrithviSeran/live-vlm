@@ -3511,3 +3511,76 @@ fn alternating_think_loop_compacts_and_grace_window_finishes_sentence() {
     assert_eq!(said_out, "Clicking e3.");
     check_format(&st.mind.transcript());
 }
+
+#[test]
+fn full_frames_mode_emits_full_screens_skips_unchanged_and_compacts_fresh_region0() {
+    let clock = Clock::default();
+    let mind = scripted(&clock, Speeds::TARGET, move |ctx| {
+        if ctx.ends_with("<think>") {
+            "Checking screen.</think>Done.<|im_end|>"
+        } else {
+            "Done.<|im_end|>"
+        }
+        .into()
+    });
+    let mut set = Settings::default().with_live();
+    set.frame_mode = engine::stream::FrameMode::Regions;
+    set.full_frames = true;
+    set.passive_frame_cooldown_s = 0.0;
+    set.passive_min_squares = 2;
+    set.compact_idle_tokens = 250; // force quick idle compaction after a couple full frames
+    set.compact_hard_tokens = 0;
+
+    let mut st = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    let step_until = |st: &mut Stream<Scripted>, clock: &Clock, start_t: f64, end_t: f64| {
+        let mut t = start_t;
+        while t <= end_t {
+            clock.jump(t);
+            let (worked, _) = st.step(clock.now()).unwrap();
+            if !worked {
+                t += 0.02;
+            }
+        }
+    };
+
+    // 1. Initial frame -> Region 0 [0, 0, 1000, 1000]
+    let img0 = screen(&[]);
+    st.deliver(Event::Frame(Frame { at: 0.0, image: img0.clone() }), 0.0).unwrap();
+    step_until(&mut st, &clock, 0.0, 0.4);
+    let t0 = st.mind.transcript();
+    assert!(t0.contains("Region 0 [0, 0, 1000, 1000]:"), "expected Region 0 in {t0:?}");
+
+    // 2. Identical frame -> skipped completely (0 new reads)
+    let reads_before_dup = st.frames_read;
+    st.deliver(Event::Frame(Frame { at: 0.5, image: img0 }), 0.5).unwrap();
+    step_until(&mut st, &clock, 0.5, 0.8);
+    assert_eq!(st.frames_read, reads_before_dup, "unchanged frame must be skipped in full_frames mode");
+
+    // 3. Real screen change (with user request active) -> Full screen (region N), NEVER Changed region!
+    let img1 = screen(&[(100, 100, 220), (300, 300, 200), (500, 200, 180)]);
+    st.deliver(Event::Typed("Check the new window.".into()), 1.0).unwrap();
+    st.deliver(Event::Frame(Frame { at: 1.05, image: img1 }), 1.05).unwrap();
+    step_until(&mut st, &clock, 1.0, 2.5);
+    let t1 = st.mind.transcript();
+    assert!(
+        !t1.contains("Changed region "),
+        "full_frames mode must never emit incremental Changed region crops: {t1:?}"
+    );
+    assert!(
+        t1.contains("Full screen (region ") || st.compactions > 0,
+        "expected Full screen update (or compaction refresh) in {t1:?}"
+    );
+
+    // 4. Trigger compaction and verify the current live frame is injected as Region 0 immediately after!
+    let img2 = screen(&[(600, 400, 240), (650, 420, 240), (700, 440, 240)]);
+    st.deliver(Event::Frame(Frame { at: 3.0, image: img2 }), 3.0).unwrap();
+    step_until(&mut st, &clock, 3.0, 4.5);
+    assert!(st.compactions >= 1, "expected compaction to fire");
+    let t2 = st.mind.transcript();
+    assert!(
+        t2.contains("Region 0 [0, 0, 1000, 1000]:"),
+        "post-compaction context must inject fresh live Region 0: {t2:?}"
+    );
+    assert!(!t2.contains("Changed region "), "no Changed region crops after compaction either: {t2:?}");
+    check_format(&t2);
+}

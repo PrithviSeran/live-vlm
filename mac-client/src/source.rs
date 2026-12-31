@@ -6,8 +6,11 @@ use engine::vision::{Image, fit};
 use screencapturekit::cg::CGRect;
 use screencapturekit::cm::{CMSampleBufferExt, SCFrameStatus};
 use screencapturekit::cv::CVPixelBufferLockFlags;
+use screencapturekit::error::SCError;
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::SCScreenshotManager;
+use screencapturekit::stream::delegate_trait::SCStreamDelegateTrait;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -33,6 +36,11 @@ pub trait Source {
     fn capture_initial_frame(&self) -> Option<Captured> {
         None
     }
+    /// Captures an on-demand full-screen snapshot via `SCScreenshotManager` (used for Frame 0 and
+    /// `SCStream` liveness fallback if macOS silently stalls stream delivery).
+    fn capture_snapshot(&self) -> Option<Captured> {
+        self.capture_initial_frame()
+    }
 }
 
 /// Holds one picture and its active capture dimensions together so readers never observe torn dimensions.
@@ -55,14 +63,29 @@ impl Slot {
 
 // ---------------------------------------------------------------- the real screen
 
+struct ScreenDelegate {
+    stopped: Arc<AtomicBool>,
+}
+
+impl SCStreamDelegateTrait for ScreenDelegate {
+    fn did_stop_with_error(&self, error: SCError) {
+        eprintln!("[screen] SCStream stopped with error: {error}");
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
 pub struct Screen {
     slot: Arc<Slot>,
     start: Instant,
     size: (usize, usize),
     capture: (usize, usize),
     display_index: usize,
-    filter: Mutex<SCContentFilter>,
-    stream: SCStream,
+    sound: Option<mpsc::Sender<Vec<f32>>>,
+    excluded_app_pids: Vec<i32>,
+    excluded_ids: Mutex<Vec<u32>>,
+    filter: Mutex<Arc<SCContentFilter>>,
+    stream: Mutex<Option<(SCStream, Arc<AtomicBool>)>>,
+    last_stream_frame_ms: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -143,6 +166,7 @@ fn seconds_since(ticks: u64) -> f64 {
 struct Receiver {
     slot: Arc<Slot>,
     start: Instant,
+    last_frame_ms: Arc<AtomicU64>,
 }
 
 fn bgra_sample_to_padded_image(sample: &CMSampleBuffer) -> Option<(Image, (usize, usize))> {
@@ -173,8 +197,10 @@ impl SCStreamOutputTrait for Receiver {
             return;
         }
         let Some((image, cap)) = bgra_sample_to_padded_image(&sample) else { return };
+        let elapsed = self.start.elapsed();
+        self.last_frame_ms.store(elapsed.as_millis().max(1) as u64, Ordering::Release);
         let age = sample.display_time().map_or(0.0, seconds_since);
-        self.slot.put(self.start.elapsed().as_secs_f64() - age, image, cap);
+        self.slot.put(elapsed.as_secs_f64() - age, image, cap);
     }
 }
 
@@ -256,16 +282,18 @@ impl Screen {
     /// captured too, and what it picks up is sent there. When `max_width > 0`, ScreenCaptureKit downscales frames on
     /// the Apple GPU while preserving aspect ratio.
     pub fn start(start: Instant, index: usize, max_width: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
-        Self::start_with_excluded(start, index, max_width, sound, &[])
+        Self::start_with_excluded(start, index, max_width, sound, &[], &[])
     }
 
-    /// Starts screen capture while explicitly excluding `excluded_window_ids` (e.g. `LiveVLM.app`'s floating
-    /// Control Panel and Activity Drawer) from `SCContentFilter` so the UI never creates visual self-feedback.
+    /// Starts screen capture while excluding `excluded_app_pids` (preferred on macOS 15+: excludes all
+    /// current and future windows of `LiveVLM.app` cleanly without live `update_content_filter` calls,
+    /// while leaving the separate `canvas-overlay` helper process visible) or `excluded_window_ids`.
     pub fn start_with_excluded(
         start: Instant,
         index: usize,
         max_width: usize,
         sound: Option<mpsc::Sender<Vec<f32>>>,
+        excluded_app_pids: &[i32],
         excluded_window_ids: &[u32],
     ) -> Result<Self> {
         if !has_screen_permission() {
@@ -282,45 +310,157 @@ impl Screen {
         } else {
             size
         };
+        let mut canonical_pids = excluded_app_pids.to_vec();
+        canonical_pids.sort_unstable();
+        canonical_pids.dedup();
+        let mut canonical_excl = excluded_window_ids.to_vec();
+        canonical_excl.sort_unstable();
+        canonical_excl.dedup();
+        let filter = Arc::new(Self::build_filter(&content, &display, &canonical_pids, &canonical_excl)?);
+        let slot = Arc::new(Slot::default());
+        let last_stream_frame_ms = Arc::new(AtomicU64::new(0));
+        let (stream, stopped) = Self::create_and_start_stream(
+            &filter,
+            cap,
+            slot.clone(),
+            start,
+            sound.clone(),
+            last_stream_frame_ms.clone(),
+        )?;
+        Ok(Self {
+            slot,
+            start,
+            size,
+            capture: cap,
+            display_index: index,
+            sound,
+            excluded_app_pids: canonical_pids,
+            excluded_ids: Mutex::new(canonical_excl),
+            filter: Mutex::new(filter),
+            stream: Mutex::new(Some((stream, stopped))),
+            last_stream_frame_ms,
+        })
+    }
+
+    fn build_filter(
+        content: &SCShareableContent,
+        display: &SCDisplay,
+        excluded_app_pids: &[i32],
+        excluded_window_ids: &[u32],
+    ) -> Result<SCContentFilter> {
+        if !excluded_app_pids.is_empty() {
+            let all_apps = content.applications();
+            let excl_apps: Vec<_> = all_apps
+                .iter()
+                .filter(|a| excluded_app_pids.contains(&a.process_id()))
+                .collect();
+            if !excl_apps.is_empty() {
+                return Ok(SCContentFilter::create()
+                    .with_display(display)
+                    .with_excluding_applications(&excl_apps, &[])
+                    .build()?);
+            }
+        }
         let all_windows = content.windows();
         let excl_refs: Vec<_> = all_windows
             .iter()
             .filter(|w| excluded_window_ids.contains(&w.window_id()))
             .collect();
-        let filter = SCContentFilter::create()
-            .with_display(&display)
+        Ok(SCContentFilter::create()
+            .with_display(display)
             .with_excluding_windows(&excl_refs)
-            .build()?;
-        let slot = Arc::new(Slot::default());
-        let settings = settings(cap)?.with_fps(30).with_captures_microphone(sound.is_some())?;
-        let mut stream = SCStream::new(&filter, &settings)?;
-        stream.add_output_handler(Receiver { slot: slot.clone(), start }, SCStreamOutputType::Screen)?;
+            .build()?)
+    }
+
+    fn create_and_start_stream(
+        filter: &SCContentFilter,
+        cap: (usize, usize),
+        slot: Arc<Slot>,
+        start: Instant,
+        sound: Option<mpsc::Sender<Vec<f32>>>,
+        last_frame_ms: Arc<AtomicU64>,
+    ) -> Result<(SCStream, Arc<AtomicBool>)> {
+        let cfg = settings(cap)?.with_fps(30).with_captures_microphone(sound.is_some())?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let delegate = ScreenDelegate { stopped: stopped.clone() };
+        let mut stream = SCStream::new_with_delegate(filter, &cfg, delegate)?;
+        stream.add_output_handler(Receiver { slot, start, last_frame_ms }, SCStreamOutputType::Screen)?;
         if let Some(to) = sound {
             stream.add_output_handler(Microphone { to: Mutex::new((to, None)) }, SCStreamOutputType::Microphone)?;
         }
         stream.start_capture()?;
-        Ok(Self { slot, start, size, capture: cap, display_index: index, filter: Mutex::new(filter), stream })
+        Ok((stream, stopped))
     }
 
-    /// Dynamically updates excluded window IDs (e.g. when `LiveVLM.app` opens/closes its Activity Drawer)
-    /// without restarting the ScreenCaptureKit stream.
+    /// Returns true if no active `SCStream` is installed or macOS reported `didStopWithError` on it.
+    pub fn stream_stopped(&self) -> bool {
+        match self.stream.lock().unwrap().as_ref() {
+            Some((_, stopped)) => stopped.load(Ordering::Acquire),
+            None => true,
+        }
+    }
+
+    /// Elapsed milliseconds (since session start) of the most recent frame pushed by `SCStream` (`0` if none yet).
+    pub fn last_stream_frame_ms(&self) -> u64 {
+        self.last_stream_frame_ms.load(Ordering::Acquire)
+    }
+
+    /// Tears down and drops the old `SCStream` completely before recreating a fresh `SCStream` with its own
+    /// isolated delegate flag (preventing overlapping `Microphone` taps or stale late `didStopWithError` callbacks).
+    pub fn restart_stream(&self) -> Result<()> {
+        let content = SCShareableContent::get()?;
+        let displays = content.displays();
+        let display = displays
+            .into_iter()
+            .nth(self.display_index)
+            .with_context(|| format!("display {} disappeared during stream restart", self.display_index))?;
+        let excl = self.excluded_ids.lock().unwrap().clone();
+        let new_filter = Arc::new(Self::build_filter(&content, &display, &self.excluded_app_pids, &excl)?);
+
+        let mut stream_guard = self.stream.lock().unwrap();
+        // Stop and drop the old stream completely before starting a replacement so two streams never overlap.
+        if let Some((old_stream, _)) = stream_guard.take() {
+            let _ = old_stream.stop_capture();
+            drop(old_stream);
+        }
+        let (new_stream, new_stopped) = Self::create_and_start_stream(
+            &new_filter,
+            self.capture,
+            self.slot.clone(),
+            self.start,
+            self.sound.clone(),
+            self.last_stream_frame_ms.clone(),
+        )?;
+        *stream_guard = Some((new_stream, new_stopped));
+        *self.filter.lock().unwrap() = new_filter;
+        Ok(())
+    }
+
+    /// Dynamically updates excluded window IDs when app-level PID exclusion is not active.
+    /// Commits `excluded_ids` only after `update_content_filter` succeeds and holds the `stream` lock
+    /// across updating `filter` to stay race-free with `restart_stream`.
     pub fn update_excluded_windows(&self, excluded_window_ids: &[u32]) -> Result<()> {
+        if !self.excluded_app_pids.is_empty() {
+            return Ok(());
+        }
+        let mut canonical = excluded_window_ids.to_vec();
+        canonical.sort_unstable();
+        canonical.dedup();
+        if *self.excluded_ids.lock().unwrap() == canonical {
+            return Ok(());
+        }
         let content = SCShareableContent::get()?;
         let displays = content.displays();
         let Some(display) = displays.into_iter().nth(self.display_index) else {
             return Ok(());
         };
-        let all_windows = content.windows();
-        let excl_refs: Vec<_> = all_windows
-            .iter()
-            .filter(|w| excluded_window_ids.contains(&w.window_id()))
-            .collect();
-        let new_filter = SCContentFilter::create()
-            .with_display(&display)
-            .with_excluding_windows(&excl_refs)
-            .build()?;
-        self.stream.update_content_filter(&new_filter)?;
+        let new_filter = Arc::new(Self::build_filter(&content, &display, &self.excluded_app_pids, &canonical)?);
+        let stream_guard = self.stream.lock().unwrap();
+        if let Some((stream, _)) = stream_guard.as_ref() {
+            stream.update_content_filter(&new_filter)?;
+        }
         *self.filter.lock().unwrap() = new_filter;
+        *self.excluded_ids.lock().unwrap() = canonical;
         Ok(())
     }
 
@@ -395,10 +535,9 @@ impl Screen {
             .with_pixel_format(PixelFormat::BGRA)
             .with_shows_cursor(false);
 
-        let filter = self.filter.lock().unwrap();
+        let filter = self.filter.lock().unwrap().clone();
         let sample = SCScreenshotManager::capture_sample_buffer(&filter, &cfg)
             .map_err(|e| anyhow::anyhow!("SCScreenshotManager zoom capture failed: {e}"))?;
-        drop(filter);
         let buffer = sample.pixel_buffer().context("zoom capture returned no pixel buffer")?;
         let pixels = buffer.lock(CVPixelBufferLockFlags::READ_ONLY).map_err(|e| anyhow::anyhow!("lock zoom buffer: {e:?}"))?;
         let (w, h, stride) = (pixels.width(), pixels.height(), pixels.bytes_per_row());
@@ -426,7 +565,11 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.stream.stop_capture();
+        if let Ok(mut guard) = self.stream.lock()
+            && let Some((stream, _)) = guard.take()
+        {
+            let _ = stream.stop_capture();
+        }
     }
 }
 
@@ -449,9 +592,8 @@ impl Source for Screen {
 
     fn capture_initial_frame(&self) -> Option<Captured> {
         let cfg = settings(self.capture).ok()?;
-        let filter = self.filter.lock().unwrap();
+        let filter = self.filter.lock().unwrap().clone();
         let sample = SCScreenshotManager::capture_sample_buffer(&filter, &cfg).ok()?;
-        drop(filter);
         let (image, cap) = bgra_sample_to_padded_image(&sample)?;
         Some((self.start.elapsed().as_secs_f64(), image, cap))
     }

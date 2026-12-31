@@ -381,6 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.sharingType = .none
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
@@ -452,6 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.sharingType = .none
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
@@ -522,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.sharingType = .none
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
@@ -906,6 +909,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncExcludedWindows() {
+        // All three LiveVLM panels already set `sharingType = .none`, so macOS WindowServer
+        // excludes them from ScreenCaptureKit natively without needing live `SCStream.updateContentFilter`
+        // mutations (which can stall `SCStream` frame delivery on macOS). Keep initial exclusion IDs
+        // updated only while offline so `connect` passes them on stream startup.
+        guard state.phase == "offline" else { return }
         var ids: [UInt32] = []
         if stagePanel.isVisible, stagePanel.windowNumber > 0 {
             ids.append(UInt32(stagePanel.windowNumber))

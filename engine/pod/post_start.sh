@@ -68,6 +68,7 @@ fi
 [ "${ENGINE_NGRAM_GPU:-1}" = "1" ] && ARGS+=(--ngram-gpu)
 [ "${ENGINE_NGRAM_GPU_ASYNC:-1}" = "1" ] && ARGS+=(--ngram-gpu-async)
 [ "${ENGINE_PREWARM:-1}" = "1" ] && ARGS+=(--prewarm)
+[ "${ENGINE_FULL_FRAMES:-0}" = "1" ] && ARGS+=(--full-frames)
 
 # Start pod-local dead-man's switch watchdog.
 /opt/live-vlm/watchdog.sh >> /tmp/watchdog.log 2>&1 &

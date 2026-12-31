@@ -323,12 +323,14 @@ final class SshTunnelManager {
         sshPort: Int,
         keyPath: String,
         autoLaunch: Bool,
-        maxLifetimeSeconds: Int
+        maxLifetimeSeconds: Int,
+        fullFrames: Bool = false
     ) async throws {
         guard autoLaunch else { return }
         try Self.validateEndpoint(host: host, port: sshPort)
         let expandedKey = Self.expandPath(keyPath)
         let clampedLifetime = max(1800, min(8 * 3600, maxLifetimeSeconds))
+        let fullFramesFlag = fullFrames ? "--full-frames" : ""
 
         let remoteCmd = """
         if pgrep -x engine >/dev/null 2>&1 || curl -sf http://127.0.0.1:8000/ping >/dev/null 2>&1; then
@@ -346,7 +348,7 @@ final class SshTunnelManager {
         MODEL="/workspace/qwen4"
         ADAPTER_ARG="--adapter /workspace/e8-clean-sft/adapter-e8-clean.safetensors"
         for packed in /workspace/qwen4-e8-packed /workspace/qwen4-bf16.lvlm; do
-            if [ -f "$packed/manifest.json" ] || [ -f "$packed/model.lvlm" ]; then
+            if [ -f "$packed/manifest.lvlm.json" ] || [ -f "$packed/manifest.json" ] || [ -f "$packed/model.lvlm" ]; then
                 MODEL="$packed"
                 ADAPTER_ARG=""
                 break
@@ -364,7 +366,7 @@ final class SshTunnelManager {
             EARS_ARG="--ears /workspace/engine/assets/stt"
         fi
         setsid "$BIN" --model "$MODEL" $ADAPTER_ARG $TOK_ARG $EARS_ARG \
-            --device cuda --dtype bf16 --live --regions --zoom --canvas --voice-mode --macos-prompt --prewarm \
+            --device cuda --dtype bf16 --live --regions \(fullFramesFlag) --zoom --canvas --voice-mode --macos-prompt --prewarm \
             --trace-dir /tmp/traces --port 7878 --health-port 8000 >/tmp/livevlm-engine.log 2>&1 < /dev/null &
         if [ -x "/workspace/engine/pod/watchdog.sh" ] && [ -n "${RUNPOD_API_KEY:-}" ]; then
             setsid env MAX_BOOT_S=300 IDLE_STOP_S=900 /workspace/engine/pod/watchdog.sh >/tmp/livevlm-watchdog.log 2>&1 < /dev/null &

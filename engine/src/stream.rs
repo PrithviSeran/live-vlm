@@ -281,6 +281,10 @@ pub struct Settings {
     /// In `Regions` mode, force a fresh full-screen frame after this many consecutive crop-only updates, on a new user
     /// turn after crop updates, and after a repeat-guard nudge (`0` disables).
     pub full_refresh_every: usize,
+    /// In `Regions` mode, send a fresh full-screen frame (`Full screen (region N [0, 0, 1000, 1000])`) on every
+    /// event-driven screen change instead of incremental `Changed region` crops (still skipping unchanged frames
+    /// and passive micro-jitter, while keeping `zoom` available for tiny targets).
+    pub full_frames: bool,
     /// Mid-sentence speculative peek cadence: when `> 0`, while the user is speaking (`self.hearing`), offer a fast
     /// zero-think opening every `peek_words` words so the model can proactively interject (rewinding cleanly on silence).
     pub peek_words: usize,
@@ -322,6 +326,7 @@ impl Default for Settings {
             compact_upper_tokens: 0,
             think_mode: ThinkMode::Auto,
             full_refresh_every: 0,
+            full_frames: false,
             peek_words: 0,
             silent_sentinel: false,
             allow_zoom: false,
@@ -1913,7 +1918,7 @@ impl<M: Mind> Stream<M> {
                 if first_frame {
                     let picture = self.mind.encode_full(&frame.image)?;
                     vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]
-                } else if need_full {
+                } else if need_full || self.set.full_frames {
                     let picture = self.mind.encode_full(&frame.image)?;
                     after.sync_full(&frame.image);
                     vec![ReadyItem { region: Some((true, Rect::FULL)), squares: cols * rows, picture }]

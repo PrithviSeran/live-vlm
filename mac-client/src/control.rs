@@ -155,6 +155,8 @@ struct ConnectCmd {
     #[serde(default = "default_speaker")]
     speaker: String,
     #[serde(default)]
+    excluded_app_pids: Vec<i32>,
+    #[serde(default)]
     excluded_window_ids: Vec<u32>,
 }
 
@@ -401,6 +403,9 @@ struct SharedFlags {
     phase: Mutex<String>,
     activity: Mutex<String>,
     rtt_ms: AtomicU64,
+    /// Elapsed ms (since session start) when the most recent OS/canvas action finished; drives fast
+    /// `SCStream` liveness fallback if macOS silently stalls stream delivery after an action.
+    last_action_ms: AtomicU64,
 }
 
 impl SharedFlags {
@@ -414,6 +419,7 @@ impl SharedFlags {
             phase: Mutex::new("connecting".into()),
             activity: Mutex::new("idle".into()),
             rtt_ms: AtomicU64::new(0),
+            last_action_ms: AtomicU64::new(0),
         }
     }
 
@@ -937,6 +943,7 @@ impl ControlDaemon {
                     cfg.display,
                     cfg.max_width,
                     sc_mic,
+                    &cfg.excluded_app_pids,
                     &self.excluded_window_ids,
                 )?);
                 (s.clone(), Some(s))
@@ -1102,13 +1109,14 @@ impl ControlDaemon {
                 .context("spawning control audio thread")?
         };
 
-        // 3. Frame capture + metrics + 30 Hz audio-level telemetry thread.
+        // 3. Frame capture + metrics + 30 Hz audio-level telemetry + SCStream self-healing watchdog thread.
         let capture_thread = {
             let flags_f = flags.clone();
             let writer_f = writer.clone();
             let dims_f = dims.clone();
             let canvas_f = canvas_holder.clone();
             let source_f = source.clone();
+            let screen_f = screen_arc.clone();
             let sink_f = self.sink.clone();
             let rms_shared = self.warm_audio.mic_rms_bits.clone();
             let pb_shared = self.warm_audio.playback.clone();
@@ -1119,6 +1127,8 @@ impl ControlDaemon {
                     let mut sender = Sender::default();
                     let mut next = 0.0f64;
                     let mut sent_any_frame = false;
+                    let mut last_snapshot_ms: Option<u64> = None;
+                    let mut last_restart_ms: Option<u64> = None;
                     let mut last_metrics = Instant::now();
                     let mut last_audio_emit = Instant::now();
                     let mut frames_in_win = 0usize;
@@ -1182,9 +1192,49 @@ impl ControlDaemon {
                             continue;
                         }
                         let wait_ms = if sent_any_frame { 50 } else { 150 };
-                        let captured = source_f
-                            .newest(Duration::from_millis(wait_ms))
-                            .or_else(|| if !sent_any_frame { source_f.capture_initial_frame() } else { None });
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        let restart_ready = |last: Option<u64>, now: u64| last.is_none_or(|t| now.saturating_sub(t) >= 5_000);
+                        let mut from_fallback = false;
+                        let captured = if let Some(c) = source_f.newest(Duration::from_millis(wait_ms)) {
+                            Some(c)
+                        } else {
+                            // Handle explicit SCStream stop even before Frame 0 has been sent.
+                            if let Some(screen) = &screen_f
+                                && screen.stream_stopped()
+                                && !flags_f.stop.load(Ordering::Acquire)
+                                && restart_ready(last_restart_ms, now_ms)
+                            {
+                                last_restart_ms = Some(now_ms);
+                                eprintln!("[control] SCStream stopped; attempting automatic restart...");
+                                if let Err(e) = screen.restart_stream() {
+                                    eprintln!("[control] SCStream restart failed (continuing on snapshot fallback): {e:#}");
+                                }
+                            }
+                            if !sent_any_frame {
+                                from_fallback = true;
+                                source_f.capture_snapshot()
+                            } else if let Some(screen) = &screen_f {
+                                let last_stream_ms = screen.last_stream_frame_ms();
+                                let act_ms = flags_f.last_action_ms.load(Ordering::Acquire);
+                                let stopped = screen.stream_stopped();
+                                let need_post_action = act_ms > 0
+                                    && last_stream_ms < act_ms
+                                    && now_ms.saturating_sub(act_ms) >= 450
+                                    && now_ms.saturating_sub(act_ms) <= 5_000
+                                    && last_snapshot_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 400);
+                                let need_periodic = (stopped || now_ms.saturating_sub(last_stream_ms) >= 2_500)
+                                    && last_snapshot_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 1_000);
+                                if need_post_action || need_periodic {
+                                    last_snapshot_ms = Some(now_ms);
+                                    from_fallback = true;
+                                    source_f.capture_snapshot()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
                         let Some((at, image, cap)) = captured else {
                             continue;
                         };
@@ -1197,13 +1247,33 @@ impl ControlDaemon {
                             continue;
                         };
                         let n_bytes = pixels.len();
+                        let changed_squares = update.squares.len();
                         if writer_f.send_msg(&message, &pixels).is_err() {
                             break;
+                        }
+                        // Send the fresh recovery frame FIRST (zero latency penalty), then restart a silently
+                        // stalled SCStream in place if the session is still running.
+                        if from_fallback
+                            && sent_any_frame
+                            && !flags_f.stop.load(Ordering::Acquire)
+                            && let Some(screen) = &screen_f
+                        {
+                            let now_after = start.elapsed().as_millis() as u64;
+                            let silent_ms = now_after.saturating_sub(screen.last_stream_frame_ms());
+                            if silent_ms >= 2_000 && restart_ready(last_restart_ms, now_after) {
+                                last_restart_ms = Some(now_after);
+                                eprintln!(
+                                    "[control] SCStream stalled ({silent_ms} ms silent despite {changed_squares} changed squares); restarting stream..."
+                                );
+                                if let Err(e) = screen.restart_stream() {
+                                    eprintln!("[control] SCStream restart failed (continuing on snapshot fallback): {e:#}");
+                                }
+                            }
                         }
                         sent_any_frame = true;
                         frames_in_win += 1;
                         bytes_in_win += n_bytes;
-                        squares_in_win.push(update.squares.len());
+                        squares_in_win.push(changed_squares);
                         next = start.elapsed().as_secs_f64() + 1.0 / fps;
                     }
                 })
@@ -1403,6 +1473,7 @@ fn handle_engine_out(
                         let _ = cv.update_dims(picture, capture, (width, height));
                         match cv.draw(draw_spec) {
                             Ok(output) => {
+                                flags.last_action_ms.store(start.elapsed().as_millis().max(1) as u64, Ordering::Release);
                                 sink.emit(json!({
                                     "type": "action",
                                     "id": id,
@@ -1450,6 +1521,7 @@ fn handle_engine_out(
                         let _ = cv.update_dims(picture, capture, (width, height));
                         match cv.exec(op_spec) {
                             Ok(output) => {
+                                flags.last_action_ms.store(start.elapsed().as_millis().max(1) as u64, Ordering::Release);
                                 sink.emit(json!({
                                     "type": "action",
                                     "id": id,
@@ -1516,6 +1588,7 @@ fn handle_engine_out(
                     }
                     match perf_res {
                         Ok(()) => {
+                            flags.last_action_ms.store(start.elapsed().as_millis().max(1) as u64, Ordering::Release);
                             if let Some(tr) = trace {
                                 tr.on_action(id, kind, &safe_summary, "performed", None, now);
                             }

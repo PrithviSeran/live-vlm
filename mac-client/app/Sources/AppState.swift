@@ -497,12 +497,15 @@ final class AppState: ObservableObject {
             if autoLaunchRemoteEngine {
                 wakeStageLabel = "Starting engine on H200..."
                 wakeProgress = 0.40
+                let useFullFrames = ProcessInfo.processInfo.environment["LIVEVLM_FULL_FRAMES"] == "1"
+                    || UserDefaults.standard.bool(forKey: "fullFramesEnabled")
                 try await sshTunnel.ensureRemoteEngineStarted(
                     host: sp.ip,
                     sshPort: sp.publicPort,
                     keyPath: sshKeyPath,
                     autoLaunch: true,
-                    maxLifetimeSeconds: Int(terminateAfterHours * 3600.0)
+                    maxLifetimeSeconds: Int(terminateAfterHours * 3600.0),
+                    fullFrames: useFullFrames
                 )
             }
             guard generation == wakeGeneration else { return }
@@ -581,6 +584,7 @@ final class AppState: ObservableObject {
             "aec": true,
             "voice": voiceEnabled ? "pocket" : "off",
             "speaker": speaker,
+            "excluded_app_pids": [Int(ProcessInfo.processInfo.processIdentifier)],
             "excluded_window_ids": excludedWindowIds.map { Int($0) },
         ]
         if let jwt { cmd["jwt"] = jwt }

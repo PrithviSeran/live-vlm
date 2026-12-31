@@ -45,8 +45,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut speed, mut record, mut trace_dir, mut port, mut again) = (1.0, None, None, 7878, None);
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
-    let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut measure_quiet, mut ngram_gpu) =
-        (None, None::<usize>, None, false, false, false, false, false, false);
+    let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut full_frames, mut measure_quiet, mut ngram_gpu) =
+        (None, None::<usize>, None, false, false, false, false, false, false, false);
     let (mut ngram_gpu_async, mut ngram_prefetch, mut allow_second_adapter, mut prewarm, mut tcp_loopback) =
         (false, false, false, false, false);
     let (mut health_port, mut tokenizer_dir) = (None::<u16>, None::<PathBuf>);
@@ -65,6 +65,11 @@ fn main() -> Result<()> {
             continue;
         }
         if a == "--regions" {
+            regions = true;
+            continue;
+        }
+        if a == "--full-frames" {
+            full_frames = true;
             regions = true;
             continue;
         }
@@ -195,6 +200,10 @@ fn main() -> Result<()> {
     }
     if regions {
         set.frame_mode = FrameMode::Regions;
+    }
+    if full_frames {
+        set.frame_mode = FrameMode::Regions;
+        set.full_frames = true;
     }
     if let Some(v) = max_thought {
         set.max_thought = v;
