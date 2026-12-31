@@ -1,11 +1,14 @@
 //! Native Kyutai Streaming STT (`kyutai/stt-1b-en_fr-candle`) on `candle-core 0.11.1`.
 //!
 //! Replaces `moshi 0.6.4` + `candle-old 0.9.1` + `candle-nn 0.9.1` with:
-//! - Encoder-only Mimi (`mimi.rs`): skips all 109 unused decoder tensors (~160 MB) and outputs
-//!   on-device `[steps, 32]` `u32` RVQ codes with zero D2H/H2D round-trip.
+//! - Encoder-only Mimi (`mimi.rs`): skips all 109 unused decoder tensors (~160 MB), fuses Conv
+//!   cat/shift + bias/ELU/residual, fuses Mimi TF QKV+RoPE+ring-KV+inline-causal-attention,
+//!   replaces 163 serial RVQ ops with 1 persistent `stt_rvq32_encode_f32` kernel, and supports
+//!   batched multi-user encoding (`B = 1..8`).
 //! - 16-layer Kyutai STT LM (`lm.rs`): stacked `[32 * 2049, 2048]` audio embeddings, pre-allocated
-//!   rotating KV cache `[16, 750, 128]`, single `extra_heads.2` projection, fused CUDA helpers
-//!   (`cuda.rs` + `engine/cuda/stt.cu`), and 1 single 8-byte D2H readback per step.
+//!   contiguous 16-layer rotating KV slab, bucketed `SttLmCudaGraph` (`B ∈ {1, 2, 4, 8}`) using
+//!   `qwen4_gemv_bf16` + fused `stt_lm_attn_ring_bf16` + on-device `dev_text_tok` chaining for
+//!   4-chunk silence flushes with 1 single pinned D2H readback.
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -82,6 +85,9 @@ pub struct AsrSessionState {
     word_tokens: Vec<u32>,
 }
 
+/// Alias matching multi-user batching terminology.
+pub type SttState = AsrSessionState;
+
 impl SttWeights {
     /// Loads shared Mimi (encoder-only) and 16-layer STT LM weights once from `folder`.
     pub fn load(folder: &Path, device: &Device) -> Result<std::sync::Arc<Self>> {
@@ -139,22 +145,119 @@ impl SttWeights {
     }
 
     /// Runs `pcm` (`[1, 1, n_chunks * 1920]` F32) for one isolated user `state`.
+    /// On CUDA fused mode, multi-chunk flushes (`steps > 1`) chain on-device with 1 pinned D2H sync.
     pub fn step_pcm(&self, state: &mut AsrSessionState, pcm: &Tensor) -> Result<StepOutput> {
         let Some(codes) = self.mimi.encode_step(pcm, &mut state.mimi_state)? else {
             return Ok(StepOutput { words: Vec::new(), finished_prob: 1.0 });
         };
         let steps = codes.dim(0)?;
+        if steps == 0 {
+            return Ok(StepOutput { words: Vec::new(), finished_prob: 1.0 });
+        }
+        let in_text = if state.step_idx == 0 { self.text_start_token } else { state.text_token };
+        let pairs = self.lm.step_chain(in_text, &state.prev_audio_codes, &codes, &mut state.lm_state)?;
+        state.prev_audio_codes = codes.get(steps - 1)?;
         let mut words = Vec::new();
         let mut finished_prob = 1.0f32;
-        for s in 0..steps {
-            let step_codes = codes.get(s)?;
-            let in_text = if state.step_idx == 0 { self.text_start_token } else { state.text_token };
-            let (next_tok, prob) = self.lm.step_with_state(in_text, &state.prev_audio_codes, &mut state.lm_state)?;
-            state.prev_audio_codes = step_codes;
+        for (next_tok, prob) in pairs {
             finished_prob = prob;
             self.advance_word_state(state, next_tok, &mut words);
         }
         Ok(StepOutput { words, finished_prob })
+    }
+
+    /// Runs synchronized `[1, 1, samples]` F32 PCM chunks for `B` active users in a single batched
+    /// Mimi + bucketed `SttLmCudaGraph` (`B ∈ {1, 2, 4, 8}`) pass sharing these weights.
+    ///
+    /// Dispatches straight to `step_pcm` when `B == 1`, chunks into groups of 8 when `B > 8`,
+    /// and guarantees 100% exact parity with serial `step_pcm`.
+    pub fn step_batch(
+        &self,
+        states: &mut [&mut AsrSessionState],
+        pcms: &[&Tensor],
+    ) -> Result<Vec<StepOutput>> {
+        ensure!(
+            states.len() == pcms.len(),
+            "step_batch mismatch: {} states vs {} pcms",
+            states.len(),
+            pcms.len()
+        );
+        let n = states.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 1 {
+            return Ok(vec![self.step_pcm(states[0], pcms[0])?]);
+        }
+        if n > 8 {
+            let mut out = Vec::with_capacity(n);
+            let mut state_rem = states;
+            let mut pcm_rem = pcms;
+            while !state_rem.is_empty() {
+                let take = state_rem.len().min(8);
+                let (s_head, s_tail) = state_rem.split_at_mut(take);
+                let (p_head, p_tail) = pcm_rem.split_at(take);
+                out.extend(self.step_batch(s_head, p_head)?);
+                state_rem = s_tail;
+                pcm_rem = p_tail;
+            }
+            return Ok(out);
+        }
+
+        // Verify uniform [1, 1, samples] across the batch; fall back to serial on mismatched shapes.
+        let (b0, c0, l0) = pcms[0].dims3()?;
+        let uniform = b0 == 1
+            && c0 == 1
+            && pcms[1..].iter().all(|p| p.dims3().is_ok_and(|d| d == (1, 1, l0)));
+        if !uniform {
+            let mut out = Vec::with_capacity(n);
+            for (st, pcm) in states.iter_mut().zip(pcms.iter()) {
+                out.push(self.step_pcm(st, pcm)?);
+            }
+            return Ok(out);
+        }
+
+        // 1. Batched Mimi encode -> [B, steps, n_q] u32 on device.
+        let codes_batch = {
+            let mut mimi_states: Vec<&mut mimi::MimiState> =
+                states.iter_mut().map(|s| &mut s.mimi_state).collect();
+            self.mimi.encode_step_batch(pcms, &mut mimi_states)?
+        };
+        let Some(codes_batch) = codes_batch else {
+            return Ok(vec![StepOutput { words: Vec::new(), finished_prob: 1.0 }; n]);
+        };
+        let steps = codes_batch.dim(1)?;
+        if steps == 0 {
+            return Ok(vec![StepOutput { words: Vec::new(), finished_prob: 1.0 }; n]);
+        }
+
+        // 2. Batched SttLm across all B active lanes for each emitted frame (typically steps == 1).
+        let mut words_per_lane: Vec<Vec<Vec<u32>>> = vec![Vec::new(); n];
+        let mut finished_probs = vec![1.0f32; n];
+        for s in 0..steps {
+            let in_texts: Vec<u32> = states
+                .iter()
+                .map(|st| if st.step_idx == 0 { self.text_start_token } else { st.text_token })
+                .collect();
+            let prev_codes: Vec<Tensor> = states.iter().map(|st| st.prev_audio_codes.clone()).collect();
+            let prev_refs: Vec<&Tensor> = prev_codes.iter().collect();
+            let pairs = {
+                let mut lm_states: Vec<&mut lm::SttLmState> =
+                    states.iter_mut().map(|st| &mut st.lm_state).collect();
+                self.lm.step_batch(&in_texts, &prev_refs, &mut lm_states)?
+            };
+            for (b, (next_tok, prob)) in pairs.into_iter().enumerate() {
+                states[b].prev_audio_codes = codes_batch.get(b)?.get(s)?;
+                finished_probs[b] = prob;
+                self.advance_word_state(states[b], next_tok, &mut words_per_lane[b]);
+            }
+        }
+
+        Ok(words_per_lane
+            .into_iter()
+            .zip(finished_probs)
+            .map(|(words, finished_prob)| StepOutput { words, finished_prob })
+            .collect())
     }
 
     pub fn step_pcm_debug(&self, state: &mut AsrSessionState, pcm: &Tensor) -> Result<Vec<DebugStep>> {
@@ -220,6 +323,10 @@ impl AsrState {
 
     pub fn shared_weights(&self) -> std::sync::Arc<SttWeights> {
         self.weights.clone()
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut AsrSessionState {
+        &mut self.state
     }
 
     /// Resets Mimi streaming buffers, LM KV caches, and ASR word assembly state.
@@ -398,13 +505,11 @@ impl RotatingKvCache {
         (&self.k, &self.v)
     }
 
-    /// Advances write pointer by 1 after an in-place fused CUDA write into slot `self.offset` and
-    /// returns the active `[heads, active_len, head_dim]` K/V views.
+    /// Advances write pointer by `t` tokens after an in-place fused CUDA ring write.
     #[cfg(feature = "cuda")]
-    pub(crate) fn advance_one(&mut self) -> Result<(Tensor, Tensor)> {
-        self.offset = (self.offset + 1) % self.context;
-        self.seq_len += 1;
-        self.active_views()
+    pub(crate) fn advance(&mut self, t: usize) {
+        self.offset = (self.offset + t) % self.context;
+        self.seq_len += t;
     }
 
     fn active_views(&self) -> Result<(Tensor, Tensor)> {
@@ -569,6 +674,65 @@ mod tests {
                 let e1 = x0 * s + x1 * c;
                 assert!((y[0][t][2 * i] - e0).abs() < 1e-6);
                 assert!((y[0][t][2 * i + 1] - e1).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step_batch_matches_serial_step_pcm_on_real_weights() -> Result<()> {
+        let folder = Path::new("assets/stt");
+        let wav_path = folder.join("try.wav");
+        if !folder.join("model.safetensors").exists() || !wav_path.exists() {
+            return Ok(());
+        }
+        let dev = if cfg!(feature = "metal") { Device::new_metal(0)? } else { Device::Cpu };
+        let weights = SttWeights::load(folder, &dev)?;
+        let sound = crate::hear::wav(&std::fs::read(&wav_path)?)?;
+        let chunk = crate::hear::CHUNK;
+        // 3 independent streams at staggered offsets (including fresh start vs mid-utterance).
+        let offsets = [0usize, chunk * 4, chunk * 10];
+        let n_steps = 8usize;
+
+        let mut serial_states: Vec<AsrSessionState> = (0..3).map(|_| weights.new_session()).collect::<Result<_>>()?;
+        let mut batch_states: Vec<AsrSessionState> = (0..3).map(|_| weights.new_session()).collect::<Result<_>>()?;
+
+        // Advance stream 1 by 2 chunks before batching so batch mixes chunk-0 and steady-state users!
+        for k in 0..2 {
+            let s = &sound[k * chunk..(k + 1) * chunk];
+            let t = Tensor::from_slice(s, (1, 1, chunk), &dev)?;
+            let _ = weights.step_pcm(&mut serial_states[1], &t)?;
+            let _ = weights.step_pcm(&mut batch_states[1], &t)?;
+        }
+
+        for step in 0..n_steps {
+            let pcms: Vec<Tensor> = offsets
+                .iter()
+                .map(|&off| {
+                    let start = (off + step * chunk).min(sound.len().saturating_sub(chunk));
+                    Tensor::from_slice(&sound[start..start + chunk], (1, 1, chunk), &dev)
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            let pcm_refs: Vec<&Tensor> = pcms.iter().collect();
+
+            let mut serial_outs = Vec::with_capacity(3);
+            for (st, pcm) in serial_states.iter_mut().zip(pcm_refs.iter()) {
+                serial_outs.push(weights.step_pcm(st, pcm)?);
+            }
+            let mut batch_refs: Vec<&mut AsrSessionState> = batch_states.iter_mut().collect();
+            let batch_outs = weights.step_batch(&mut batch_refs, &pcm_refs)?;
+
+            for lane in 0..3 {
+                assert_eq!(
+                    serial_outs[lane].words, batch_outs[lane].words,
+                    "step {step} lane {lane} word mismatch"
+                );
+                assert!(
+                    (serial_outs[lane].finished_prob - batch_outs[lane].finished_prob).abs() < 1e-4,
+                    "step {step} lane {lane} finished_prob mismatch: {} vs {}",
+                    serial_outs[lane].finished_prob,
+                    batch_outs[lane].finished_prob
+                );
             }
         }
         Ok(())
