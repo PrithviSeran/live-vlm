@@ -47,13 +47,13 @@ fn main() -> Result<()> {
     let (mut model, mut adapter, mut device, mut dtype) = (None, None::<PathBuf>, "cpu".to_string(), "f32".to_string());
     let (mut ears, mut stt_pause_frames, mut answers, mut once, mut live, mut quiet_idle, mut regions, mut full_frames, mut measure_quiet, mut ngram_gpu) =
         (None, None::<usize>, None, false, false, false, false, false, false, false);
-    let (mut ngram_gpu_async, mut ngram_prefetch, mut allow_second_adapter, mut prewarm, mut tcp_loopback) =
-        (false, false, false, false, false);
+    let (mut ngram_gpu_async, mut ngram_prefetch, mut ngram_remote_sync, mut allow_second_adapter, mut prewarm, mut tcp_loopback) =
+        (false, false, false, false, false, false);
     let (mut health_port, mut tokenizer_dir) = (None::<u16>, None::<PathBuf>);
     let (mut max_slots, mut slot_kv_cap, mut snapshot_keep, mut prefill_chunk, mut decode_burst) =
         (None::<usize>, 32_768usize, 4usize, 256usize, 8usize);
-    let (mut wss_bind, mut tls_cert, mut tls_key, mut jwt_pubkey, mut jwt_iss, mut heartbeat_url) =
-        (None::<String>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<String>, None::<String>);
+    let (mut wss_bind, mut tls_cert, mut tls_key, mut tls_ephemeral, mut jwt_pubkey, mut jwt_iss, mut heartbeat_url) =
+        (None::<String>, None::<PathBuf>, None::<PathBuf>, false, None::<PathBuf>, None::<String>, None::<String>);
     let (mut reconnect_grace_s, mut drain_timeout_s) = (30u64, 60u64);
     let (mut voice_mode, mut canvas_mode, mut macos_prompt, mut zoom_mode) =
         (false, false, false, false);
@@ -92,6 +92,14 @@ fn main() -> Result<()> {
         }
         if a == "--ngram-prefetch" {
             ngram_prefetch = true;
+            continue;
+        }
+        if a == "--ngram-remote-sync" {
+            ngram_remote_sync = true;
+            continue;
+        }
+        if a == "--tls-ephemeral" {
+            tls_ephemeral = true;
             continue;
         }
         if a == "--allow-second-adapter" {
@@ -177,7 +185,17 @@ fn main() -> Result<()> {
     }
 
     let eff_max_slots = max_slots.unwrap_or(if wss_bind.is_some() { 6 } else { 1 }).max(1);
-    let pod_id = std::env::var("RUNPOD_POD_ID").unwrap_or_else(|_| "local".into());
+    let pod_id = std::env::var("ENGINE_POD_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("RUNPOD_POD_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "local".into());
     let progress = Arc::new(BootProgress::new(
         pod_id.clone(),
         option_env!("LIVE_VLM_COMMIT").unwrap_or("dev").to_string(),
@@ -187,6 +205,47 @@ fn main() -> Result<()> {
         let srv = HealthServer::start(&format!("0.0.0.0:{hp}"), progress.clone())?;
         println!("health server listening on http://0.0.0.0:{hp} (/ping, /health, /metrics)");
         Some(srv)
+    } else {
+        None
+    };
+
+    // In cloud WSS server mode, initialize ephemeral TLS (computing `spki_sha256` upfront) and start
+    // the background tokio runtime + HTTPS heartbeat *before* loading weights so the Control Plane
+    // receives live `LOADING` progress every 2 s and never trips its 20 s stale-heartbeat timeout.
+    #[cfg(feature = "server")]
+    let mut early_server_state = if wss_bind.is_some() {
+        let ephemeral_tls = if tls_ephemeral || (tls_cert.is_none() && tls_key.is_none()) {
+            let extra_sans: Vec<String> = std::env::var("ENGINE_TLS_SANS")
+                .ok()
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default();
+            let (tls_cfg, spki_pin) = engine::server::ws::generate_ephemeral_tls(&extra_sans)?;
+            progress.set_spki_sha256(spki_pin.clone());
+            println!("ephemeral TLS ready (spki_sha256={spki_pin})");
+            Some(tls_cfg)
+        } else {
+            None
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let hb_stop = Arc::new(AtomicBool::new(false));
+        let (hb_cmd_tx, hb_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hb_handle = if let Some(url) = heartbeat_url.clone() {
+            let token = std::env::var("ENGINE_HEARTBEAT_TOKEN").ok();
+            let _guard = rt.enter();
+            Some(engine::server::heartbeat::spawn_heartbeat_task_ex(
+                url,
+                progress.clone(),
+                token,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                hb_stop.clone(),
+                Some(hb_cmd_tx),
+                None,
+            )?)
+        } else {
+            None
+        };
+        Some((rt, ephemeral_tls, hb_stop, hb_handle, hb_cmd_rx))
     } else {
         None
     };
@@ -315,7 +374,7 @@ fn main() -> Result<()> {
     progress.set_stage(BootStage::LoadingGpuWeights);
     let verify_sha = std::env::var("ENGINE_VERIFY_SHA256").as_deref() == Ok("1");
     let dir_str = dir.to_string_lossy();
-    let (config, mut weights) = if dir_str.starts_with("http://") {
+    let (config, mut weights) = if dir_str.starts_with("http://") || dir_str.starts_with("https://") {
         let auth = std::env::var("ENGINE_MODEL_AUTH").ok();
         let src = Arc::new(engine::lvlm::HttpRangeSource::parse(&dir_str, auth)?);
         let cfg_bytes = src.fetch_file("config.json")?;
@@ -339,6 +398,9 @@ fn main() -> Result<()> {
     }
     if ngram_prefetch {
         load_opts.ngram_prefetch = true;
+    }
+    if ngram_remote_sync {
+        load_opts.ngram_remote_sync = true;
     }
     // Reserve ~1.30 GiB per multi-user slot (KV + snapshots + STT state) before allowing `--ngram-gpu`.
     if eff_max_slots > 1 {
@@ -369,14 +431,21 @@ fn main() -> Result<()> {
         #[cfg(feature = "server")]
         {
             use engine::server::auth::JwtVerifier;
-            use engine::server::heartbeat::spawn_heartbeat_task;
             use engine::server::scheduler::{MultiUserScheduler, SchedulerConfig};
             use engine::server::stt_pool::{SttOutput, SttWorker};
             use engine::server::ws::{WssServerConfig, spawn_wss_server};
 
             let bind: std::net::SocketAddr = bind_str.parse().with_context(|| format!("invalid --wss-bind {bind_str:?}"))?;
-            let cert = tls_cert.context("--wss-bind requires --tls-cert <PATH>")?;
-            let key = tls_key.context("--wss-bind requires --tls-key <PATH>")?;
+            let (rt, ephemeral_tls, hb_stop, _hb_handle, mut hb_cmd_rx) =
+                early_server_state.take().expect("early_server_state initialized for --wss-bind");
+            let (cert, key) = if ephemeral_tls.is_some() {
+                (PathBuf::new(), PathBuf::new())
+            } else {
+                (
+                    tls_cert.context("--wss-bind requires --tls-ephemeral or --tls-cert <PATH>")?,
+                    tls_key.context("--wss-bind requires --tls-ephemeral or --tls-key <PATH>")?,
+                )
+            };
             let pubkey = jwt_pubkey.context("--wss-bind requires --jwt-pubkey <PATH>")?;
             let verifier = Arc::new(JwtVerifier::from_file(&pubkey, jwt_iss, Some(pod_id))?);
 
@@ -426,13 +495,13 @@ fn main() -> Result<()> {
                 progress.set_graphs_warmed(true);
             }
 
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(async move {
                 let handle = spawn_wss_server(
                     WssServerConfig {
                         bind,
                         tls_cert: cert,
                         tls_key: key,
+                        tls_config: ephemeral_tls,
                         verifier,
                         progress: progress.clone(),
                         drain_timeout: Duration::from_secs(drain_timeout_s),
@@ -445,36 +514,44 @@ fn main() -> Result<()> {
                 progress.set_stage(BootStage::Ready);
                 println!("WSS server ready on wss://{}/v1/stream (max_slots={eff_max_slots})", handle.local_addr);
 
-                let hb_stop = Arc::new(AtomicBool::new(false));
-                let _hb = if let Some(url) = heartbeat_url {
-                    let token = std::env::var("ENGINE_HEARTBEAT_TOKEN").ok();
-                    Some(spawn_heartbeat_task(url, progress.clone(), token, Duration::from_secs(5), hb_stop.clone())?)
-                } else {
-                    None
-                };
-
                 #[cfg(unix)]
-                {
-                    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = sigterm.recv() => {}
+                let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                loop {
+                    #[cfg(unix)]
+                    let should_drain = tokio::select! {
+                        _ = tokio::signal::ctrl_c() => true,
+                        _ = sigterm.recv() => true,
+                        Some(cmd) = hb_cmd_rx.recv() => {
+                            for sid in cmd.evict_session_ids {
+                                handle.evict_session(sid, 4002, "Payment Required");
+                            }
+                            cmd.drain
+                        }
+                    };
+                    #[cfg(not(unix))]
+                    let should_drain = tokio::select! {
+                        _ = tokio::signal::ctrl_c() => true,
+                        Some(cmd) = hb_cmd_rx.recv() => {
+                            for sid in cmd.evict_session_ids {
+                                handle.evict_session(sid, 4002, "Payment Required");
+                            }
+                            cmd.drain
+                        }
+                    };
+                    if should_drain {
+                        break;
                     }
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
                 println!("drain signal received — draining active sessions (timeout {drain_timeout_s}s)...");
-                hb_stop.store(true, Ordering::Release);
                 handle.drain_and_shutdown(Duration::from_secs(drain_timeout_s), &progress).await;
+                hb_stop.store(true, Ordering::Release);
                 Ok::<(), anyhow::Error>(())
             })?;
             return Ok(());
         }
         #[cfg(not(feature = "server"))]
         {
-            let _ = (bind_str, tls_cert, tls_key, jwt_pubkey, jwt_iss, heartbeat_url, reconnect_grace_s, drain_timeout_s, slot_kv_cap, snapshot_keep, prefill_chunk, decode_burst);
+            let _ = (bind_str, tls_cert, tls_key, tls_ephemeral, jwt_pubkey, jwt_iss, heartbeat_url, reconnect_grace_s, drain_timeout_s, slot_kv_cap, snapshot_keep, prefill_chunk, decode_burst);
             bail!("--wss-bind requires compiling with `--features server`");
         }
     }

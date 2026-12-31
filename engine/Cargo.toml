@@ -15,11 +15,13 @@ safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"
 
 # Optional multi-user production WSS/TLS + Ed25519 JWT server runtime (--features server)
 ed25519-dalek = { version = "2", optional = true }
 futures-util = { version = "0.3", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rcgen = { version = "0.13", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "signal", "macros"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
@@ -39,7 +41,7 @@ mlx = []
 server = [
     "dep:ed25519-dalek",
     "dep:futures-util",
-    "dep:rustls",
+    "dep:rcgen",
     "dep:rustls-pemfile",
     "dep:tokio",
     "dep:tokio-rustls",

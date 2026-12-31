@@ -647,10 +647,11 @@ impl Moe {
     }
 }
 
-/// Zero-copy read-only mmap backing (HF safetensors 128 shards or single contiguous `ngram.lvlm`)
-/// with an owned CPU fallback for unit tests.
+/// Zero-copy read-only mmap backing (HF safetensors 128 shards or single contiguous `ngram.lvlm`),
+/// remote HTTP/HTTPS Range-backed cache (Path 2), or owned CPU fallback for unit tests / Mode 2B.
 enum NgramBacking {
     Mapped(Vec<MappedTensor>),
+    Remote(Arc<crate::lvlm::RemoteNgram>),
     #[allow(dead_code)]
     Owned(Vec<Tensor>),
 }
@@ -659,6 +660,7 @@ impl NgramBacking {
     fn dtype(&self) -> DType {
         match self {
             Self::Mapped(v) => v[0].dtype,
+            Self::Remote(r) => r.dtype(),
             Self::Owned(v) => v[0].dtype(),
         }
     }
@@ -677,6 +679,17 @@ impl NgramBacking {
                     return Ok(());
                 }
                 convert_row_bytes(raw, src_dt, target_dtype, dst)
+            }
+            Self::Remote(remote) => {
+                let src_dt = remote.dtype();
+                let src_row_bytes = remote.row_bytes();
+                let mut tmp = vec![0u8; src_row_bytes];
+                remote.read_row_raw(local_r, &mut tmp)?;
+                if src_dt == target_dtype {
+                    dst.extend_from_slice(&tmp);
+                    return Ok(());
+                }
+                convert_row_bytes(&tmp, src_dt, target_dtype, dst)
             }
             Self::Owned(parts) => {
                 let part = &parts[shard_idx];
@@ -737,7 +750,14 @@ impl NgramBacking {
     fn mapped_shards(&self) -> Option<&[MappedTensor]> {
         match self {
             Self::Mapped(v) => Some(v),
-            Self::Owned(_) => None,
+            Self::Remote(_) | Self::Owned(_) => None,
+        }
+    }
+
+    fn remote(&self) -> Option<&Arc<crate::lvlm::RemoteNgram>> {
+        match self {
+            Self::Remote(r) => Some(r),
+            Self::Mapped(_) | Self::Owned(_) => None,
         }
     }
 }
@@ -835,6 +855,16 @@ impl Ngram {
                 meta.sizes.clone(),
                 meta.offsets.clone(),
             )
+        } else if let Some((meta, remote)) = w.packed_remote_ngram() {
+            let total_rows = meta.part_rows * meta.num_parts;
+            (
+                NgramBacking::Remote(remote.clone()),
+                total_rows,
+                meta.width,
+                meta.multipliers.clone(),
+                meta.sizes.clone(),
+                meta.offsets.clone(),
+            )
         } else {
             let cpu = Device::Cpu;
             let table = format!("{name}.ple_embedding");
@@ -882,16 +912,22 @@ impl Ngram {
         })
     }
 
-    /// Pre-faults N-gram rows for an explicit token sequence into the OS page cache so cold mmap/MooseFS
-    /// reads never stall the first user turn.
+    /// Pre-faults N-gram rows for an explicit token sequence into the OS page cache (or remote
+    /// Range cache) so cold mmap/MooseFS/R2 reads never stall the first user turn.
     fn prefault_rows_for_ids(&self, ids: &[u32]) {
         if ids.is_empty() {
+            return;
+        }
+        let rows = self.rows(ids, [self.eos, self.eos]);
+        if let Some(remote) = self.backing.remote() {
+            if let Err(e) = remote.prefetch_rows(&rows) {
+                eprintln!("[ngram-remote] hot-row prefetch warning: {e:#}");
+            }
             return;
         }
         let Some(shards) = self.backing.mapped_shards() else { return };
         let row_bytes = self.width * self.backing.dtype().size_in_bytes();
         let mut sink = 0u8;
-        let rows = self.rows(ids, [self.eos, self.eos]);
         for r in rows {
             let shard = &shards[r / self.part_rows];
             let off = (r % self.part_rows) * row_bytes;
@@ -943,53 +979,96 @@ impl Ngram {
     }
 
     #[cfg(feature = "cuda")]
-    fn upload_gpu_inner(
+    fn check_ngram_gpu_headroom(
+        cuda_dev: &candle_core::CudaDevice,
+        table_bytes: usize,
+        reserved_extra_bytes: usize,
+    ) -> Result<bool> {
+        let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
+        const HEADROOM_BYTES: usize = 5 * 1024 * 1024 * 1024;
+        let need_bytes = table_bytes.saturating_add(HEADROOM_BYTES).saturating_add(reserved_extra_bytes);
+        if table_bytes > 1024 * 1024 * 1024 && free_bytes < need_bytes {
+            eprintln!(
+                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + {:.1} GiB reserved + 5.0 GiB headroom); keeping host/remote Ngram",
+                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                need_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                reserved_extra_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload_mapped_gpu_inner(
         shards: &[MappedTensor],
         part_rows: usize,
         width: usize,
         device: &Device,
         dtype: DType,
         reserved_extra_bytes: usize,
+        progress: Option<&Arc<crate::health::BootProgress>>,
     ) -> Result<Option<Vec<Tensor>>> {
         let cuda_dev = device.as_cuda_device()?;
         let table_bytes = shards.len() * part_rows * width * dtype.size_in_bytes();
-        let (free_bytes, _) = crate::cuda::mem_get_info(cuda_dev)?;
-        const HEADROOM_BYTES: usize = 5 * 1024 * 1024 * 1024;
-        let need_bytes = table_bytes.saturating_add(HEADROOM_BYTES).saturating_add(reserved_extra_bytes);
-        if table_bytes > 1024 * 1024 * 1024 && free_bytes < need_bytes {
-            eprintln!(
-                "[ngram-gpu] insufficient free VRAM ({:.1} GiB free, need {:.1} GiB = {:.1} GiB table + {:.1} GiB reserved + 5.0 GiB headroom); keeping zero-copy CPU mmap Ngram",
-                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                need_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                reserved_extra_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
+        if !Self::check_ngram_gpu_headroom(cuda_dev, table_bytes, reserved_extra_bytes)? {
             return Ok(None);
         }
         let mut uploaded = Vec::with_capacity(shards.len());
         for s in shards {
-            let t = Tensor::from_raw_buffer(s.as_bytes(), s.dtype, &s.shape, &Device::Cpu)?
-                .to_device(device)?
-                .to_dtype(dtype)?
-                .contiguous()?;
-            uploaded.push(t);
-            s.advise_dontneed();
+            uploaded.push(crate::cuda::loader::upload_mapped_ngram_shard_cuda(cuda_dev, s, dtype, progress)?);
         }
         Ok(Some(uploaded))
     }
 
     #[cfg(feature = "cuda")]
-    fn upload_gpu(&self, device: &Device, dtype: DType, reserved_extra_bytes: usize) -> Result<bool> {
-        let Some(shards) = self.backing.mapped_shards() else { return Ok(false) };
-        if let Some(uploaded) = Self::upload_gpu_inner(shards, self.part_rows, self.width, device, dtype, reserved_extra_bytes)? {
-            let _ = self.gpu_parts.set(uploaded);
+    fn upload_remote_gpu_inner(
+        remote: &crate::lvlm::RemoteNgram,
+        device: &Device,
+        dtype: DType,
+        reserved_extra_bytes: usize,
+        progress: Option<&Arc<crate::health::BootProgress>>,
+    ) -> Result<Option<Vec<Tensor>>> {
+        let cuda_dev = device.as_cuda_device()?;
+        let table_bytes = remote.total_rows() * remote.meta().width * dtype.size_in_bytes();
+        if !Self::check_ngram_gpu_headroom(cuda_dev, table_bytes, reserved_extra_bytes)? {
+            return Ok(None);
+        }
+        let t = crate::cuda::loader::upload_remote_ngram_cuda(cuda_dev, remote, dtype, progress)?;
+        Ok(Some(vec![t]))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload_gpu(
+        &self,
+        device: &Device,
+        dtype: DType,
+        reserved_extra_bytes: usize,
+        progress: Option<&Arc<crate::health::BootProgress>>,
+    ) -> Result<bool> {
+        let uploaded = if let Some(shards) = self.backing.mapped_shards() {
+            Self::upload_mapped_gpu_inner(shards, self.part_rows, self.width, device, dtype, reserved_extra_bytes, progress)?
+        } else if let Some(remote) = self.backing.remote() {
+            Self::upload_remote_gpu_inner(remote, device, dtype, reserved_extra_bytes, progress)?
+        } else {
+            None
+        };
+        if let Some(u) = uploaded {
+            let _ = self.gpu_parts.set(u);
+            // Release host page cache only AFTER `gpu_parts` is published so in-flight CPU reads never stall.
+            if let Some(shards) = self.backing.mapped_shards() {
+                for s in shards {
+                    s.advise_dontneed();
+                }
+            }
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Spawns non-blocking background upload of the 41 GB N-gram table into H200 HBM so `/health 200`
-    /// is never delayed by 41 GB of N-gram I/O; CUDA graphs hot-upgrade on the next idle turn boundary.
+    /// Spawns non-blocking background upload of the 41 GB N-gram table into H200 HBM in 64 MiB
+    /// pinned chunks so `/health 200` is never delayed; CUDA graphs hot-upgrade on next idle turn.
     #[cfg(feature = "cuda")]
     fn spawn_upload_gpu_async(
         &self,
@@ -998,24 +1077,43 @@ impl Ngram {
         reserved_extra_bytes: usize,
         progress: Option<Arc<crate::health::BootProgress>>,
     ) {
-        let Some(shards) = self.backing.mapped_shards() else { return };
-        let shards: Vec<MappedTensor> = shards.to_vec();
-        let part_rows = self.part_rows;
-        let width = self.width;
         let slot = self.gpu_parts.clone();
-        let _ = std::thread::Builder::new().name("ngram-gpu-upload".into()).spawn(move || {
-            match Self::upload_gpu_inner(&shards, part_rows, width, &device, dtype, reserved_extra_bytes) {
-                Ok(Some(uploaded)) => {
-                    let _ = slot.set(uploaded);
-                    if let Some(p) = progress {
-                        p.set_ngram_gpu_ready(true);
+        if let Some(shards) = self.backing.mapped_shards() {
+            let shards: Vec<MappedTensor> = shards.to_vec();
+            let part_rows = self.part_rows;
+            let width = self.width;
+            let _ = std::thread::Builder::new().name("ngram-gpu-upload".into()).spawn(move || {
+                match Self::upload_mapped_gpu_inner(&shards, part_rows, width, &device, dtype, reserved_extra_bytes, progress.as_ref()) {
+                    Ok(Some(uploaded)) => {
+                        let _ = slot.set(uploaded);
+                        for s in &shards {
+                            s.advise_dontneed();
+                        }
+                        if let Some(p) = progress {
+                            p.set_ngram_gpu_ready(true);
+                        }
+                        eprintln!("[ngram-gpu] background HBM upload complete (chunked 64 MiB); CUDA graphs will hot-upgrade");
                     }
-                    eprintln!("[ngram-gpu] background HBM upload complete; CUDA graphs will hot-upgrade on next turn");
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[ngram-gpu] background upload failed (keeping mmap fallback): {e:#}"),
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("[ngram-gpu] background upload failed (keeping mmap fallback): {e:#}"),
-            }
-        });
+            });
+        } else if let Some(remote) = self.backing.remote() {
+            let remote = remote.clone();
+            let _ = std::thread::Builder::new().name("ngram-remote-gpu-upload".into()).spawn(move || {
+                match Self::upload_remote_gpu_inner(&remote, &device, dtype, reserved_extra_bytes, progress.as_ref()) {
+                    Ok(Some(uploaded)) => {
+                        let _ = slot.set(uploaded);
+                        if let Some(p) = progress {
+                            p.set_ngram_gpu_ready(true);
+                        }
+                        eprintln!("[ngram-gpu] remote HBM stream complete (0 disk); CUDA graphs will hot-upgrade");
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[ngram-gpu] remote upload failed (keeping Range cache fallback): {e:#}"),
+                }
+            });
+        }
     }
 
     /// Table rows for each token. N-grams do not reach back past an end-of-turn token.
@@ -1038,8 +1136,11 @@ impl Ngram {
 
     fn lookup(&self, rows: &[usize], tokens: usize, like: &Tensor) -> Result<Tensor> {
         let target_dt = like.dtype();
+        if let Some(remote) = self.backing.remote() {
+            remote.prefetch_rows(rows)?;
+        }
         let row_bytes = self.width * target_dt.size_in_bytes();
-        // Gather deduplicated rows directly from zero-copy mmap bytes into ONE flat buffer -> 1 Tensor!
+        // Gather deduplicated rows directly from zero-copy mmap / remote cache into ONE flat buffer -> 1 Tensor!
         let picked = if tokens == 1 {
             let mut buf = Vec::with_capacity(rows.len() * row_bytes);
             for &r in rows {
@@ -1073,6 +1174,9 @@ impl Ngram {
         Ok(picked)
     }
 
+    /// Gathers N-gram rows for `(ids, last)` directly from resident GPU shards via cached
+    /// `NgramGpuGatherCache` (`qwen4_ngram_gather_gpu`, handling `1..=128` shards without
+    /// per-call metadata H2D copies); returns `Ok(None)` when falling back to CPU mmap / remote cache.
     #[cfg(feature = "cuda")]
     fn lookup_gpu(&self, ids: &[u32], last: [u32; 2], like: &Tensor) -> Result<Option<Tensor>> {
         if !like.device().is_cuda() || !matches!(like.dtype(), DType::F32 | DType::BF16) {
@@ -1153,6 +1257,9 @@ impl Ngram {
     #[cfg(feature = "cuda")]
     fn gather_batch_bytes(&self, ids: &[u32], last: [u32; 2], target_dtype: DType, dst: &mut Vec<u8>) -> Result<()> {
         let rows = self.rows(ids, last);
+        if let Some(remote) = self.backing.remote() {
+            remote.prefetch_rows(&rows)?;
+        }
         dst.clear();
         dst.reserve(rows.len() * self.width * target_dtype.size_in_bytes());
         for r in rows {
@@ -1167,6 +1274,7 @@ impl Ngram {
     fn num_parts(&self) -> usize {
         match &self.backing {
             NgramBacking::Mapped(v) => v.len(),
+            NgramBacking::Remote(_) => 1,
             NgramBacking::Owned(v) => v.len(),
         }
     }
@@ -1377,6 +1485,9 @@ pub struct LoadOptions {
     pub reserved_slot_vram_bytes: usize,
     /// Spawn background low-priority `madvise(MADV_WILLNEED)` host prefetcher after load (when not using GPU Ngram).
     pub ngram_prefetch: bool,
+    /// Path 2 Mode 2B: synchronously download remote `ngram.lvlm` into H200 HBM (or CPU on non-CUDA)
+    /// before reporting ready, eliminating Turn-1 remote Range misses.
+    pub ngram_remote_sync: bool,
     /// Optional boot progress reporter for async `--ngram-gpu` completion updates.
     pub progress: Option<Arc<crate::health::BootProgress>>,
 }
@@ -1388,6 +1499,7 @@ impl LoadOptions {
             ngram_gpu_async: std::env::var("QWEN4_NGRAM_GPU_ASYNC").as_deref() == Ok("1"),
             reserved_slot_vram_bytes: 0,
             ngram_prefetch: std::env::var("QWEN4_NGRAM_PREFETCH").as_deref() == Ok("1"),
+            ngram_remote_sync: std::env::var("ENGINE_NGRAM_REMOTE_SYNC").as_deref() == Ok("1"),
             progress: None,
         }
     }
@@ -1499,10 +1611,43 @@ impl Model {
         };
         let embed = w.get(&format!("{root}.embed_tokens.weight"))?;
         let last_mix = StreamMix::load(w, &format!("{root}.hyper_connection_mixer"), c, false)?;
+        // Path 2 Mode 2B: if `--ngram-remote-sync` is enabled on a remote checkpoint, materialize
+        // `ngram.lvlm` synchronously before reporting ready (direct-to-HBM on CUDA, CPU Tensor otherwise).
+        if opts.ngram_remote_sync {
+            for layer in &mut layers {
+                if let Some(ngram) = &mut layer.ngram
+                    && let Some(remote) = ngram.backing.remote().cloned()
+                {
+                    #[cfg(feature = "cuda")]
+                    if w.device.is_cuda() {
+                        if ngram.upload_gpu(&w.device, w.dtype, opts.reserved_slot_vram_bytes, opts.progress.as_ref())? {
+                            if let Some(p) = &opts.progress {
+                                p.set_ngram_gpu_ready(true);
+                            }
+                            continue;
+                        }
+                    }
+                    let cpu_t = remote.download_all_to_cpu()?;
+                    ngram.backing = NgramBacking::Owned(vec![cpu_t]);
+                    if let Some(p) = &opts.progress {
+                        p.set_ngram_mmap_ready(true);
+                    }
+                }
+            }
+        }
+        // Pre-fault hot low token IDs only for local mmap shards (never for remote HTTP/R2 N-gram,
+        // where synthetic `0..4096` bigrams scatter into ~60k random WAN Range GETs — remote Mode 2A
+        // instead prefetches only real system-prompt rows during `--prewarm`).
         if opts.ngram_prefetch || (opts.ngram_gpu && opts.ngram_gpu_async) {
             let hot_cap = c.vocab_size.min(4_096) as u32;
             for layer in &layers {
-                if let Some(ngram) = &layer.ngram {
+                if let Some(ngram) = &layer.ngram
+                    && ngram.backing.mapped_shards().is_some()
+                {
+                    #[cfg(feature = "cuda")]
+                    if ngram.gpu_parts.get().is_some() {
+                        continue;
+                    }
                     ngram.prefault_hot_rows(hot_cap);
                 }
             }
@@ -1510,7 +1655,9 @@ impl Model {
         #[cfg(feature = "cuda")]
         if opts.ngram_gpu && w.device.is_cuda() {
             for layer in &layers {
-                if let Some(ngram) = &layer.ngram {
+                if let Some(ngram) = &layer.ngram
+                    && ngram.gpu_parts.get().is_none()
+                {
                     if opts.ngram_gpu_async {
                         ngram.spawn_upload_gpu_async(
                             w.device.clone(),
@@ -1518,7 +1665,7 @@ impl Model {
                             opts.reserved_slot_vram_bytes,
                             opts.progress.clone(),
                         );
-                    } else if ngram.upload_gpu(&w.device, w.dtype, opts.reserved_slot_vram_bytes)?
+                    } else if ngram.upload_gpu(&w.device, w.dtype, opts.reserved_slot_vram_bytes, opts.progress.as_ref())?
                         && let Some(p) = &opts.progress
                     {
                         p.set_ngram_gpu_ready(true);

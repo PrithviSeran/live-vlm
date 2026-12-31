@@ -615,18 +615,40 @@ impl MultiUserScheduler {
     pub fn sync_health(&self, progress: &BootProgress) {
         let mut decoding = 0usize;
         let mut prefilling = 0usize;
+        let mut active_ids = Vec::new();
+        let mut held_ids = Vec::new();
         for s in &self.slots {
-            if matches!(s.lifecycle, SlotLifecycle::Active { .. })
-                && let Some(st) = &s.stream
-            {
-                if st.mind().has_pending_prefill() {
-                    prefilling += 1;
-                } else if st.is_decoding_next() {
-                    decoding += 1;
+            match &s.lifecycle {
+                SlotLifecycle::Active { sid, .. } => {
+                    active_ids.push(sid.clone());
+                    if let Some(st) = &s.stream {
+                        if st.mind().has_pending_prefill() {
+                            prefilling += 1;
+                        } else if st.is_decoding_next() {
+                            decoding += 1;
+                        }
+                    }
                 }
+                SlotLifecycle::Detached { sid, .. } => {
+                    held_ids.push(sid.clone());
+                }
+                SlotLifecycle::Free => {}
             }
         }
-        progress.set_slot_counts(self.active_slots(), self.detached_slots(), decoding, prefilling);
+        progress.set_slot_counts(active_ids.len(), held_ids.len(), decoding, prefilling);
+        progress.set_session_ids(active_ids, held_ids);
+    }
+
+    /// Finds an `Active` or `Detached` slot matching the Control Plane session ID `sid`.
+    pub fn find_slot_by_sid(&self, sid: &str) -> Option<usize> {
+        self.slots.iter().find_map(|s| match &s.lifecycle {
+            SlotLifecycle::Active { sid: s_sid, .. } | SlotLifecycle::Detached { sid: s_sid, .. }
+                if s_sid == sid =>
+            {
+                Some(s.id)
+            }
+            _ => None,
+        })
     }
 
     /// Attaches a user session (either resuming a `Detached` slot within the `30 s` sticky grace

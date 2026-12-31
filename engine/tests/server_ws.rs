@@ -6,10 +6,10 @@ mod common;
 use ed25519_dalek::SigningKey;
 use engine::health::{BootProgress, BootStage};
 use engine::server::auth::{JwtClaims, JwtVerifier, sign_jwt};
-use engine::server::heartbeat::spawn_heartbeat_task;
+use engine::server::heartbeat::{spawn_heartbeat_task, spawn_heartbeat_task_ex};
 use engine::server::scheduler::{AttachError, AttachOutcome, MultiUserScheduler, SchedulerConfig};
 use engine::server::stt_pool::SttOutput;
-use engine::server::ws::{WssServerConfig, spawn_wss_server};
+use engine::server::ws::{WssServerConfig, generate_ephemeral_tls, spawn_wss_server};
 use engine::stream::{Event, Out, Settings};
 use engine::tokenizer::Tokenizer;
 use engine::vision::Vision;
@@ -148,6 +148,7 @@ async fn wss_tls_two_concurrent_users_auth_503_sticky_reconnect_and_heartbeat() 
             bind: "127.0.0.1:0".parse().unwrap(),
             tls_cert: cert_path.clone(),
             tls_key: key_path.clone(),
+            tls_config: None,
             verifier,
             progress: progress.clone(),
             drain_timeout: Duration::from_secs(2),
@@ -450,6 +451,7 @@ async fn wss_503_preserves_jti_forwards_controls_passive_frame_and_instant_stt()
             bind: "127.0.0.1:0".parse().unwrap(),
             tls_cert: cert_path.clone(),
             tls_key: key_path.clone(),
+            tls_config: None,
             verifier,
             progress: progress.clone(),
             drain_timeout: Duration::from_secs(2),
@@ -567,4 +569,227 @@ async fn wss_503_preserves_jti_forwards_controls_passive_frame_and_instant_stt()
         "drain_and_shutdown must respect held_slots rather than exiting immediately"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_tls_https_heartbeat_and_4002_eviction() {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    // 1. Ephemeral in-memory TLS cert generation + SPKI pin format (`sha256/<base64>`).
+    let (ephemeral_cfg, spki_pin) = generate_ephemeral_tls(&[]).unwrap();
+    assert!(spki_pin.starts_with("sha256/"), "unexpected SPKI pin format: {spki_pin}");
+
+    // 2. Load tiny model + 2-slot scheduler and spawn WSS server using zero cert files on disk.
+    let t = common::tiny();
+    let vision = Arc::new(Vision::load(&t.config, &t.weights).unwrap());
+    let model = Arc::new(t.model);
+    let tok = Arc::new(Tokenizer::load(&common::assets("qwen4")).unwrap());
+    let system = tok.text("System.");
+    let settings = Settings { max_thought: 2, quiet_when_idle: true, ..Settings::default() };
+    let mut scfg = SchedulerConfig::with_defaults(system, t.config.image_token_id, settings);
+    scfg.max_slots = 2;
+    scfg.slot_kv_cap = 512;
+    scfg.snapshot_keep = 4;
+    let scheduler = MultiUserScheduler::new(model, Some(vision), tok, scfg).unwrap();
+
+    let sk = SigningKey::from_bytes(&[19u8; 32]);
+    let verifier = Arc::new(JwtVerifier::from_verifying_key(
+        sk.verifying_key(),
+        Some("https://api.test.local".into()),
+        Some("pod-eph".into()),
+    ));
+    let progress = Arc::new(BootProgress::new("pod-eph".into(), "test-sha".into(), 2));
+    progress.set_spki_sha256(spki_pin.clone());
+    progress.set_stage(BootStage::LoadingGpuWeights);
+
+    // 3. Spin up a local HTTPS Control Plane mock heartbeat server using `rcgen` + `tokio-rustls`.
+    let cp_cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let cp_der = CertificateDer::from(cp_cert.cert.der().to_vec());
+    let cp_key = rustls::pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cp_cert.key_pair.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cp_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cp_der.clone()], cp_key)
+            .unwrap(),
+    );
+    let cp_acceptor = TlsAcceptor::from(cp_tls);
+    let mut cp_roots = RootCertStore::empty();
+    cp_roots.add(cp_der).unwrap();
+
+    let hb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hb_addr = hb_listener.local_addr().unwrap();
+    let hb_stop = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Start HTTPS heartbeat *before* server is ready (validates pre-load heartbeat + boot interval!).
+    let hb_task = spawn_heartbeat_task_ex(
+        format!("https://localhost:{}/internal/pods/pod-eph/heartbeat", hb_addr.port()),
+        progress.clone(),
+        Some("hb-secret".into()),
+        Duration::from_millis(80),
+        Duration::from_millis(200),
+        hb_stop.clone(),
+        Some(cmd_tx),
+        Some(Arc::new(cp_roots)),
+    )
+    .unwrap();
+
+    // Receive heartbeat #1 during `loading_gpu_weights` over real TLS 1.3!
+    let (tcp1, _) = tokio::time::timeout(Duration::from_secs(2), hb_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tls1 = cp_acceptor.accept(tcp1).await.unwrap();
+    let mut buf1 = vec![0u8; 8192];
+    let n1 = tokio::time::timeout(Duration::from_secs(2), tls1.read(&mut buf1)).await.unwrap().unwrap();
+    let req1 = String::from_utf8_lossy(&buf1[..n1]);
+    assert!(req1.contains("Authorization: Bearer hb-secret"), "missing bearer auth:\n{req1}");
+    assert!(req1.contains("\"boot_stage\":\"loading_gpu_weights\""), "expected pre-load heartbeat:\n{req1}");
+    assert!(req1.contains(&spki_pin), "expected spki_sha256 in pre-load heartbeat:\n{req1}");
+    let _ = tls1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+    let _ = tls1.shutdown().await;
+
+    // 4. Bring WSS server online with ephemeral TLS cert and connect one authenticated client.
+    let handle = spawn_wss_server(
+        WssServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            tls_cert: std::path::PathBuf::new(),
+            tls_key: std::path::PathBuf::new(),
+            tls_config: Some(ephemeral_cfg),
+            verifier,
+            progress: progress.clone(),
+            drain_timeout: Duration::from_secs(2),
+        },
+        scheduler,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    progress.set_stage(BootStage::Ready);
+
+    // Connect with a custom verifier trusting our ephemeral cert (mirrors SPKI pin client).
+    #[derive(Debug)]
+    struct AcceptTestEphemeral;
+    impl rustls::client::danger::ServerCertVerifier for AcceptTestEphemeral {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+    let client_tls = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptTestEphemeral))
+            .with_no_client_auth(),
+    );
+    let tcp_ws = TcpStream::connect(handle.local_addr).await.unwrap();
+    let tls_ws = TlsConnector::from(client_tls)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_ws)
+        .await
+        .unwrap();
+    let jwt = sign_jwt(&sk, &make_claims("alice", "sid-evict", "pod-eph", "jti-ev1", false, 120)).unwrap();
+    let mut ws_req = format!("wss://localhost:{}/v1/stream", handle.local_addr.port())
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Authorization", HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap());
+    let (mut ws, _) = client_async(ws_req, tls_ws).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    assert_eq!(decode_frame::<Out>(&hello.into_data()).unwrap().0, Out::Hello);
+    assert_eq!(progress.snapshot().active_session_ids, vec!["sid-evict".to_string()]);
+
+    // 5. Heartbeat #2 arrives with `active_session_ids: ["sid-evict"]`; Control Plane replies with eviction!
+    let mut saw_active = false;
+    for _ in 0..5 {
+        let (tcp2, _) = tokio::time::timeout(Duration::from_secs(2), hb_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tls2 = cp_acceptor.accept(tcp2).await.unwrap();
+        let mut buf2 = vec![0u8; 8192];
+        let n2 = tokio::time::timeout(Duration::from_secs(2), tls2.read(&mut buf2)).await.unwrap().unwrap();
+        let req2 = String::from_utf8_lossy(&buf2[..n2]);
+        if req2.contains("\"sid-evict\"") {
+            saw_active = true;
+            // Reply using `Transfer-Encoding: chunked` (as Fly/Cloudflare proxies often do) to verify de-chunking!
+            let body = r#"{"evict_session_ids":["sid-evict"],"drain":false}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            );
+            let _ = tls2.write_all(resp.as_bytes()).await;
+            let _ = tls2.shutdown().await;
+            break;
+        }
+        let _ = tls2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        let _ = tls2.shutdown().await;
+    }
+    assert!(saw_active, "expected active_session_ids=[\"sid-evict\"] in HTTPS heartbeat");
+
+    // 6. Receive piggybacked HeartbeatCommand -> evict session -> client gets WS Close 4002 & slot freed!
+    let cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cmd.evict_session_ids, vec!["sid-evict".to_string()]);
+    for sid in cmd.evict_session_ids {
+        handle.evict_session(sid, 4002, "Payment Required");
+    }
+
+    let mut got_4002 = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+            Ok(Some(Ok(Message::Close(Some(cf))))) => {
+                assert_eq!(cf.code, CloseCode::Library(4002));
+                got_4002 = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(got_4002, "evicted client must receive WebSocket Close 4002");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap_after = progress.snapshot();
+    assert_eq!(snap_after.capacity.used_slots, 0, "evicted slot must be closed immediately");
+    assert_eq!(snap_after.capacity.held_slots, 0, "evicted slot must not enter sticky hold");
+    assert!(snap_after.active_session_ids.is_empty());
+
+    hb_stop.store(true, Ordering::Release);
+    hb_task.abort();
+    handle.drain_and_shutdown(Duration::from_millis(300), &progress).await;
 }

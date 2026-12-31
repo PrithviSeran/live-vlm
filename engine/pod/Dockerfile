@@ -7,7 +7,7 @@
 # Build (x86_64 Linux, on an H200/Linux builder or via Docker Buildx):
 #   docker build --platform=linux/amd64 -f engine/pod/Dockerfile -t <registry>/live-vlm-engine:v1 .
 
-FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404 AS builder
+FROM runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -29,7 +29,7 @@ ENV QWEN4_CUDA_ARCH=90a
 RUN cd engine && cargo build --release --features cuda,server --bin engine --bin merge_pack
 
 # ---------------------------------------------------------------- Runtime image
-FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
+FROM runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404
 
 ENV PYTHONUNBUFFERED=1 \
     ENGINE_TOKENIZER_DIR=/opt/live-vlm/assets/qwen4 \
@@ -38,11 +38,14 @@ ENV PYTHONUNBUFFERED=1 \
     ENGINE_HEALTH_PORT=7879 \
     ENGINE_PORT=7878 \
     ENGINE_TRACE_DIR=/tmp/traces \
-    ENGINE_IDLE_SHUTDOWN_SECS=1800 \
+    ENGINE_IDLE_SHUTDOWN_SECS=900 \
+    ENGINE_MAX_LIFETIME_SECS=21600 \
+    ENGINE_IDLE_ACTION=terminate \
     ENGINE_BOOT_TIMEOUT_SECS=300 \
     ENGINE_NGRAM_GPU=1 \
     ENGINE_NGRAM_GPU_ASYNC=1 \
     ENGINE_PREWARM=1 \
+    ENGINE_FULL_FRAMES=1 \
     ENGINE_MTP_K=3
 
 # Bake static assets (~2.15 GB Kyutai STT + tokenizer) on local container NVMe so STT loads in ~1-2s

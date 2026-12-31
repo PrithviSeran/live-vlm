@@ -16,7 +16,7 @@ use candle_core::{DType, Device, Tensor};
 use engine::config::Config;
 use engine::health::{BootProgress, BootStage, HealthServer};
 use engine::lvlm::{HttpRangeSource, PackOptions, pack_checkpoint, sha256_file};
-use engine::model::Model;
+use engine::model::{LoadOptions, Model};
 use engine::ops::default_ops;
 use engine::vision::{Image, Vision};
 use engine::weights::Weights;
@@ -287,6 +287,196 @@ fn http_range_loader_with_transient_503_retry() {
     let t_local = w_local.get("model.language_model.embed_tokens.weight").unwrap();
     let diff = (&t_http - &t_local).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
     assert_eq!(diff, 0.0);
+
+    stop.store(true, Ordering::Release);
+    let _ = srv_thread.join();
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn https_keepalive_pooled_range_and_remote_ngram_mode_2a_and_2b() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+    let src = tiny_dir();
+    let out = temp_dir("https-range");
+    let config = Config::load(&src).unwrap();
+    let dev = Device::Cpu;
+    let w_ref = Weights::open(&src, &dev, DType::F32).unwrap();
+    let pack_dir = out.join("packed");
+    let opts = PackOptions {
+        target_slab_bytes: 512 * 1024, // multiple slabs to verify keep-alive reuse + parallel HEAD
+        revision: Some("https-test-rev".into()),
+        adapter_sha256: None,
+        slab_align: 4_096,
+    };
+    let _manifest = pack_checkpoint(&src, &config, &w_ref, &pack_dir, &opts).unwrap();
+
+    // Generate local TLS certificate for `127.0.0.1` / `localhost`.
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let cert_der = CertificateDer::from(cert_key.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_key.key_pair.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let srv_tls = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap(),
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+
+    // Local keep-alive HTTPS/1.1 Range server enforcing `Authorization: Bearer r2-secret`
+    // and injecting one transient 503 to test retry + connection pooling.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let dir_bg = pack_dir.clone();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_bg = req_count.clone();
+
+    let srv_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let srv_tls = srv_tls.clone();
+            let dir_bg = dir_bg.clone();
+            let req_bg = req_bg.clone();
+            let stop_c = stop_bg.clone();
+            workers.push(std::thread::spawn(move || {
+                let Ok(conn) = ServerConnection::new(srv_tls) else { return };
+                let mut tls = StreamOwned::new(conn, stream);
+                let mut reader = BufReader::new(&mut tls);
+                while !stop_c.load(Ordering::Acquire) {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").trim_start_matches('/').to_string();
+                    let mut range: Option<(usize, usize)> = None;
+                    let mut auth_ok = false;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.eq_ignore_ascii_case("range")
+                                && let Some(spec) = v.trim().strip_prefix("bytes=")
+                                && let Some((a, b)) = spec.split_once('-')
+                            {
+                                range = Some((a.parse().unwrap(), b.parse().unwrap()));
+                            } else if k.eq_ignore_ascii_case("authorization") && v.trim() == "Bearer r2-secret" {
+                                auth_ok = true;
+                            }
+                        }
+                    }
+                    let n = req_bg.fetch_add(1, Ordering::Relaxed);
+                    let w = reader.get_mut();
+                    if !auth_ok {
+                        let _ = write!(w, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = w.flush();
+                        break;
+                    }
+                    if method == "GET" && n == 3 {
+                        let _ = write!(w, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                        let _ = w.flush();
+                        continue;
+                    }
+                    let data = std::fs::read(dir_bg.join(&path)).unwrap();
+                    if method == "HEAD" {
+                        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", data.len());
+                    } else if let Some((a, b)) = range {
+                        let slice = &data[a..=b];
+                        let _ = write!(w, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", slice.len());
+                        let _ = w.write_all(slice);
+                    } else {
+                        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", data.len());
+                        let _ = w.write_all(&data);
+                    }
+                    if w.flush().is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let roots = Arc::new(roots);
+    let url = format!("https://localhost:{}", addr.port());
+
+    // Wrong auth must fail with 401.
+    let bad_src = HttpRangeSource::parse_with_roots(&url, Some("Bearer wrong".into()), roots.clone()).unwrap();
+    assert!(bad_src.fetch_file("config.json").is_err(), "wrong bearer token must be rejected");
+
+    // Reference local packed model.
+    let w_local = Weights::open_with_progress(&pack_dir, &dev, DType::F32, None, true).unwrap();
+    let m_local = Model::load(&config, &w_local, default_ops(&dev)).unwrap();
+    let v_local = Vision::load(&config, &w_local).unwrap();
+
+    // Path 2 Mode 2A (remote N-gram Range cache + coalesced hot-row prefetch) over pooled HTTPS!
+    let https_src = Arc::new(HttpRangeSource::parse_with_roots(&url, Some("Bearer r2-secret".into()), roots.clone()).unwrap());
+    assert!(https_src.is_https());
+    let cfg_bytes = https_src.fetch_file("config.json").unwrap();
+    let cfg_remote: Config = serde_json::from_slice(&cfg_bytes).unwrap();
+    let progress = Arc::new(BootProgress::default());
+    let w_2a = Weights::open_source(https_src.clone(), &dev, DType::F32, Some(&progress), true).unwrap();
+    assert_eq!(progress.snapshot().model.format, "lvlm-v1");
+    let m_2a = Model::load_with_options(&cfg_remote, &w_2a, default_ops(&dev), LoadOptions::default()).unwrap();
+    let v_2a = Vision::load(&cfg_remote, &w_2a).unwrap();
+
+    let ids: Vec<u32> = vec![3, 17, 42, 9, 105, 7, 19, 88];
+    let pos: [Vec<u32>; 3] = [(0..8).collect(), (0..8).collect(), (0..8).collect()];
+    let mut s_local = m_local.start().unwrap();
+    let mut s_2a = m_2a.start().unwrap();
+    let h_local = m_local.read(&m_local.embed(&ids).unwrap(), &ids, &pos, &mut s_local, None).unwrap();
+    let h_2a = m_2a.read(&m_2a.embed(&ids).unwrap(), &ids, &pos, &mut s_2a, None).unwrap();
+    let diff_2a = (&h_local - &h_2a).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+    assert_eq!(diff_2a, 0.0, "Mode 2A remote N-gram hidden states diverged: {diff_2a}");
+
+    let unit = v_local.unit();
+    let img = Image::new(
+        unit * 2,
+        unit * 2,
+        (0..unit * 2 * unit * 2 * 3).map(|i| ((i * 29 + 7) % 251) as u8).collect(),
+    )
+    .unwrap();
+    let p_local = v_local.encode(&v_local.prepare(&img).unwrap()).unwrap();
+    let p_2a = v_2a.encode(&v_2a.prepare(&img).unwrap()).unwrap();
+    let v_diff = (&p_local - &p_2a).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+    assert_eq!(v_diff, 0.0, "HTTPS vision features diverged: {v_diff}");
+
+    // Prove keep-alive TLS connection reuse (`total_connects < total_requests`).
+    let total_reqs = req_count.load(Ordering::Relaxed) as u64;
+    let total_conns = https_src.total_connects();
+    assert!(
+        total_conns < total_reqs,
+        "expected keep-alive TLS reuse: connects={total_conns}, requests={total_reqs}"
+    );
+
+    // Path 2 Mode 2B (`ngram_remote_sync = true`: full download of ngram.lvlm before ready).
+    let w_2b = Weights::open_source(https_src.clone(), &dev, DType::F32, None, true).unwrap();
+    let opts_2b = LoadOptions { ngram_remote_sync: true, ..LoadOptions::default() };
+    let m_2b = Model::load_with_options(&cfg_remote, &w_2b, default_ops(&dev), opts_2b).unwrap();
+    let mut s_2b = m_2b.start().unwrap();
+    let h_2b = m_2b.read(&m_2b.embed(&ids).unwrap(), &ids, &pos, &mut s_2b, None).unwrap();
+    let diff_2b = (&h_local - &h_2b).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();
+    assert_eq!(diff_2b, 0.0, "Mode 2B remote-sync hidden states diverged: {diff_2b}");
 
     stop.store(true, Ordering::Release);
     let _ = srv_thread.join();

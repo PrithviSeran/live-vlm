@@ -8,6 +8,8 @@ use crate::health::{BootProgress, BootStage};
 use crate::weights::{MappedTensor, Weights};
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::{DType, Device, Tensor};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -16,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const LVLM_FORMAT: &str = "lvlm";
@@ -210,120 +212,492 @@ fn pread_exact(file: &File, offset: u64, dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Zero-dependency HTTP/1.1 Range-GET `ChunkSource` with exponential backoff retry and
-/// `3x`-median speculative hedging (for local HTTP tests, private proxy endpoints, and HTTP CDNs).
-/// Note: HTTPS URLs can be routed through a local TLS sidecar or upgraded with `rustls` when
-/// `--features server` is enabled.
+enum HttpTransport {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl HttpTransport {
+    fn set_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        let tcp = match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &s.sock,
+        };
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
+}
+
+impl Read for HttpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+struct PooledConn {
+    reader: BufReader<HttpTransport>,
+}
+
+/// Pooled HTTP/1.1 + HTTPS (`rustls` + `webpki-roots`) Range-GET `ChunkSource` with persistent
+/// `Connection: keep-alive` sockets, zero-copy reads directly into pinned buffers, exponential
+/// backoff retry, and `3x`-EWMA speculative hedging.
 pub struct HttpRangeSource {
+    https: bool,
     host: String,
     port: u16,
+    host_header: String,
     base_path: String,
     auth_header: Option<String>,
+    tls_cfg: Option<Arc<ClientConfig>>,
+    pool: Mutex<Vec<PooledConn>>,
+    max_pool: usize,
     max_retries: usize,
     timeout: Duration,
     median_ms_ewma: AtomicU64,
+    connect_count: AtomicU64,
+}
+
+struct ResponseHead {
+    code: u16,
+    content_len: Option<u64>,
+    conn_close: bool,
+    chunked: bool,
 }
 
 impl HttpRangeSource {
     pub fn parse(base_url: &str, auth_header: Option<String>) -> Result<Self> {
-        let rest = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| anyhow::anyhow!("HttpRangeSource requires http:// URL (got {base_url:?})"))?;
-        let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().context("bad port in HTTP URL")?),
-            None => (host_port.to_string(), 80),
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Self::parse_with_roots(base_url, auth_header, Arc::new(roots))
+    }
+
+    /// Parses an `http://` or `https://` base URL using a caller-supplied TLS `RootCertStore`
+    /// (used in tests against local `rcgen` HTTPS servers without disabling certificate checks).
+    pub fn parse_with_roots(
+        base_url: &str,
+        auth_header: Option<String>,
+        roots: Arc<RootCertStore>,
+    ) -> Result<Self> {
+        let (https, rest) = if let Some(r) = base_url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = base_url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            bail!("HttpRangeSource requires http:// or https:// URL (got {base_url:?})");
         };
+        let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let default_port = if https { 443 } else { 80 };
+        let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+            let (h, tail) = after_bracket.split_once(']').context("unclosed IPv6 host in URL")?;
+            let p = match tail.strip_prefix(':') {
+                Some(ps) => ps.parse::<u16>().context("bad port in HTTP URL")?,
+                None => default_port,
+            };
+            (h.to_string(), p)
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse::<u16>().context("bad port in HTTP URL")?),
+                None => (host_port.to_string(), default_port),
+            }
+        };
+        let host_disp = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let host_header = if port == default_port { host_disp } else { format!("{host_disp}:{port}") };
         let base_path = format!("/{}", path.trim_matches('/'));
+        let tls_cfg = if https {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .context("configuring rustls client protocol versions")?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Some(Arc::new(cfg))
+        } else {
+            None
+        };
+        let max_pool = std::env::var("ENGINE_HTTP_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(4, 64);
         Ok(Self {
+            https,
             host,
             port,
+            host_header,
             base_path: if base_path == "/" { String::new() } else { base_path },
             auth_header,
+            tls_cfg,
+            pool: Mutex::new(Vec::new()),
+            max_pool,
             max_retries: 4,
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(20),
             median_ms_ewma: AtomicU64::new(0),
+            connect_count: AtomicU64::new(0),
         })
+    }
+
+    /// Total underlying TCP/TLS connections opened (telemetry for keep-alive reuse verification).
+    pub fn total_connects(&self) -> u64 {
+        self.connect_count.load(Ordering::Relaxed)
     }
 
     fn url_path(&self, file: &str) -> String {
         format!("{}/{}", self.base_path, file.trim_start_matches('/'))
     }
 
-    fn single_get(&self, path: &str, range: Option<(u64, u64)>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))
+    fn dial(&self, timeout: Duration) -> Result<PooledConn> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .with_context(|| format!("connecting to {}:{}", self.host, self.port))?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n", self.host, self.port);
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        self.connect_count.fetch_add(1, Ordering::Relaxed);
+        let transport = if let Some(cfg) = &self.tls_cfg {
+            let server_name = ServerName::try_from(self.host.clone())
+                .map_err(|_| anyhow::anyhow!("invalid TLS server name {:?}", self.host))?;
+            let conn = ClientConnection::new(cfg.clone(), server_name)
+                .context("creating rustls client connection")?;
+            HttpTransport::Tls(Box::new(StreamOwned::new(conn, tcp)))
+        } else {
+            HttpTransport::Plain(tcp)
+        };
+        Ok(PooledConn { reader: BufReader::with_capacity(64 * 1024, transport) })
+    }
+
+    fn checkout(&self, timeout: Duration) -> Result<(PooledConn, bool)> {
+        if let Some(conn) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            conn.reader.get_ref().set_timeouts(timeout)?;
+            return Ok((conn, true));
+        }
+        Ok((self.dial(timeout)?, false))
+    }
+
+    fn checkin(&self, conn: PooledConn) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.max_pool {
+            guard.push(conn);
+        }
+    }
+
+    fn format_request(&self, method: &str, path: &str, range: Option<(u64, u64)>) -> String {
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n", self.host_header);
         if let Some((start, end_incl)) = range {
             req.push_str(&format!("Range: bytes={start}-{end_incl}\r\n"));
         }
         if let Some(auth) = &self.auth_header {
-            req.push_str(&format!("Authorization: {auth}\r\n"));
+            let trimmed = auth.trim();
+            let is_raw_header = trimmed
+                .split_once(':')
+                .is_some_and(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace));
+            if is_raw_header {
+                req.push_str(trimmed);
+                req.push_str("\r\n");
+            } else {
+                req.push_str(&format!("Authorization: {trimmed}\r\n"));
+            }
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
+        req
+    }
 
-        let mut reader = BufReader::new(stream);
+    fn parse_response_headers(
+        reader: &mut BufReader<HttpTransport>,
+    ) -> std::io::Result<Option<ResponseHead>> {
         let mut status_line = String::new();
-        reader.read_line(&mut status_line)?;
+        let n = reader.read_line(&mut status_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let is_http10 = status_line.starts_with("HTTP/1.0");
         let code: u16 = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .with_context(|| format!("invalid HTTP status line: {status_line:?}"))?;
-        let mut content_len: Option<usize> = None;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid HTTP status line: {status_line:?}")))?;
+        let mut content_len: Option<u64> = None;
+        let mut conn_close = is_http10;
+        let mut chunked = false;
+        let mut line = String::new();
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            line.clear();
+            let r = reader.read_line(&mut line)?;
+            if r == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF while reading HTTP response headers",
+                ));
+            }
+            if line == "\r\n" || line == "\n" {
                 break;
             }
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                content_len = v.trim().parse().ok();
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().ok();
+                } else if k.eq_ignore_ascii_case("connection") {
+                    let vl = v.to_ascii_lowercase();
+                    if vl.contains("close") {
+                        conn_close = true;
+                    } else if vl.contains("keep-alive") {
+                        conn_close = false;
+                    }
+                } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
             }
         }
-        let mut body = match content_len {
-            Some(n) => {
-                let mut b = vec![0u8; n];
-                reader.read_exact(&mut b)?;
-                b
+        Ok(Some(ResponseHead { code, content_len, conn_close, chunked }))
+    }
+
+    fn read_chunked(reader: &mut BufReader<HttpTransport>) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF in chunked body"));
             }
-            None => {
-                let mut b = Vec::new();
-                reader.read_to_end(&mut b)?;
-                b
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let sz = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad chunk size {line:?}")))?;
+            if sz == 0 {
+                // Consume trailing headers/CRLF.
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                break;
             }
-        };
-        if let Some(n) = content_len {
-            ensure!(body.len() == n, "truncated HTTP body: got {} expected {n}", body.len());
+            let start = out.len();
+            out.resize(start + sz, 0);
+            reader.read_exact(&mut out[start..])?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
         }
-        let _ = &mut body;
-        Ok((code, body))
+        Ok(out)
+    }
+
+    fn drain_body(
+        reader: &mut BufReader<HttpTransport>,
+        content_len: Option<u64>,
+        chunked: bool,
+    ) -> std::io::Result<bool> {
+        if chunked {
+            let _ = Self::read_chunked(reader)?;
+            return Ok(true);
+        }
+        if let Some(len) = content_len {
+            let mut left = len as usize;
+            let mut scratch = [0u8; 8192];
+            while left > 0 {
+                let take = left.min(scratch.len());
+                reader.read_exact(&mut scratch[..take])?;
+                left -= take;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn single_get_vec(&self, path: &str, range: Option<(u64, u64)>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
+        let req = self.format_request("GET", path, range);
+        let (mut conn, mut reused) = self.checkout(timeout)?;
+        loop {
+            let write_res = conn.reader.get_mut().write_all(req.as_bytes()).and_then(|_| conn.reader.get_mut().flush());
+            if let Err(e) = write_res {
+                if reused {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                    continue;
+                }
+                return Err(e).context("writing HTTP GET request");
+            }
+            match Self::parse_response_headers(&mut conn.reader) {
+                Ok(Some(ResponseHead { code, content_len, conn_close, chunked })) => {
+                    let body = if chunked {
+                        Self::read_chunked(&mut conn.reader)?
+                    } else if let Some(n) = content_len {
+                        let mut b = vec![0u8; n as usize];
+                        conn.reader.read_exact(&mut b)?;
+                        b
+                    } else {
+                        let mut b = Vec::new();
+                        conn.reader.read_to_end(&mut b)?;
+                        return Ok((code, b));
+                    };
+                    if !conn_close {
+                        self.checkin(conn);
+                    }
+                    return Ok((code, body));
+                }
+                Ok(None) if reused => {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Ok(None) => bail!("unexpected EOF reading HTTP status line for {path}"),
+                Err(e) if reused => {
+                    let _ = e;
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Err(e) => return Err(e).context("reading HTTP response headers"),
+            }
+        }
+    }
+
+    /// Zero-copy HTTP Range GET directly into `dst` (avoids intermediate 16 MiB heap allocations).
+    fn single_range_into(&self, path: &str, range: (u64, u64), dst: &mut [u8], timeout: Duration) -> Result<u16> {
+        let req = self.format_request("GET", path, Some(range));
+        let (mut conn, mut reused) = self.checkout(timeout)?;
+        loop {
+            let write_res = conn.reader.get_mut().write_all(req.as_bytes()).and_then(|_| conn.reader.get_mut().flush());
+            if let Err(e) = write_res {
+                if reused {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                    continue;
+                }
+                return Err(e).context("writing HTTP Range GET request");
+            }
+            match Self::parse_response_headers(&mut conn.reader) {
+                Ok(Some(ResponseHead { code, content_len, conn_close, chunked })) => {
+                    if matches!(code, 200 | 206) {
+                        if chunked {
+                            let body = Self::read_chunked(&mut conn.reader)?;
+                            ensure!(
+                                body.len() == dst.len(),
+                                "chunked Range {path}: expected {} B, got {} B",
+                                dst.len(),
+                                body.len()
+                            );
+                            dst.copy_from_slice(&body);
+                        } else if let Some(n) = content_len {
+                            ensure!(
+                                n as usize == dst.len(),
+                                "HTTP Range {path}: expected {} B, got {n} B",
+                                dst.len()
+                            );
+                            conn.reader.read_exact(dst)?;
+                        } else {
+                            let mut body = Vec::with_capacity(dst.len());
+                            conn.reader.read_to_end(&mut body)?;
+                            ensure!(
+                                body.len() == dst.len(),
+                                "HTTP Range {path} (no Content-Length): expected {} B, got {} B",
+                                dst.len(),
+                                body.len()
+                            );
+                            dst.copy_from_slice(&body);
+                            return Ok(code);
+                        }
+                        if !conn_close {
+                            self.checkin(conn);
+                        }
+                        return Ok(code);
+                    }
+                    // Error status: drain small error body if possible to reuse connection, else drop.
+                    let can_reuse = !conn_close
+                        && content_len.is_some_and(|n| n <= 64 * 1024)
+                        && Self::drain_body(&mut conn.reader, content_len, chunked).unwrap_or(false);
+                    if can_reuse {
+                        self.checkin(conn);
+                    }
+                    return Ok(code);
+                }
+                Ok(None) if reused => {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Ok(None) => bail!("unexpected EOF reading HTTP status line for {path}"),
+                Err(e) if reused => {
+                    let _ = e;
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Err(e) => return Err(e).context("reading HTTP Range response headers"),
+            }
+        }
+    }
+
+    fn single_head(&self, path: &str, timeout: Duration) -> Result<(u16, Option<u64>)> {
+        let req = self.format_request("HEAD", path, None);
+        let (mut conn, mut reused) = self.checkout(timeout)?;
+        loop {
+            let write_res = conn.reader.get_mut().write_all(req.as_bytes()).and_then(|_| conn.reader.get_mut().flush());
+            if let Err(e) = write_res {
+                if reused {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                    continue;
+                }
+                return Err(e).context("writing HTTP HEAD request");
+            }
+            match Self::parse_response_headers(&mut conn.reader) {
+                Ok(Some(ResponseHead { code, content_len, conn_close, .. })) => {
+                    if !conn_close {
+                        self.checkin(conn);
+                    }
+                    return Ok((code, content_len));
+                }
+                Ok(None) if reused => {
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Ok(None) => bail!("unexpected EOF reading HTTP HEAD status for {path}"),
+                Err(e) if reused => {
+                    let _ = e;
+                    conn = self.dial(timeout)?;
+                    reused = false;
+                }
+                Err(e) => return Err(e).context("reading HTTP HEAD headers"),
+            }
+        }
+    }
+
+    fn update_ewma(&self, ms: u64) {
+        let prev = self.median_ms_ewma.load(Ordering::Relaxed);
+        let next = if prev == 0 { ms.max(1) } else { (prev * 7 + ms) / 8 };
+        self.median_ms_ewma.store(next.max(1), Ordering::Relaxed);
+    }
+
+    fn call_timeout(&self, attempt: usize) -> Duration {
+        let ewma = self.median_ms_ewma.load(Ordering::Relaxed);
+        if attempt == 0 && ewma >= 100 {
+            Duration::from_millis((ewma * 3).clamp(400, self.timeout.as_millis() as u64))
+        } else {
+            self.timeout
+        }
     }
 
     fn get_with_retry(&self, path: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>> {
         let mut last_err = None;
         for attempt in 0..=self.max_retries {
             let t0 = Instant::now();
-            // Hedged attempt: if a previous EWMA exists and we're on attempt 0 with a range request,
-            // cap first attempt timeout at 3x EWMA (floor 250 ms) on retries to cut stragglers.
-            let ewma = self.median_ms_ewma.load(Ordering::Relaxed);
-            let call_timeout = if attempt == 0 && ewma >= 50 {
-                Duration::from_millis((ewma * 3).clamp(250, self.timeout.as_millis() as u64))
-            } else {
-                self.timeout
-            };
-            match self.single_get(path, range, call_timeout) {
+            match self.single_get_vec(path, range, self.call_timeout(attempt)) {
                 Ok((200 | 206, body)) => {
-                    let ms = t0.elapsed().as_millis() as u64;
-                    let prev = self.median_ms_ewma.load(Ordering::Relaxed);
-                    let next = if prev == 0 { ms.max(1) } else { (prev * 7 + ms) / 8 };
-                    self.median_ms_ewma.store(next.max(1), Ordering::Relaxed);
+                    self.update_ewma(t0.elapsed().as_millis() as u64);
                     return Ok(body);
                 }
                 Ok((code, _)) if code == 429 || code >= 500 => {
@@ -341,8 +715,13 @@ impl HttpRangeSource {
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP fetch failed for {path}")))
     }
+
     pub fn fetch_file(&self, file: &str) -> Result<Vec<u8>> {
         self.get_with_retry(&self.url_path(file), None)
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.https
     }
 }
 
@@ -353,51 +732,286 @@ impl ChunkSource for HttpRangeSource {
 
     fn file_len(&self, file: &str) -> Result<u64> {
         let path = self.url_path(file);
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        write!(stream, "HEAD {path} HTTP/1.1\r\nHost: {}:{}\r\n", self.host, self.port)?;
-        if let Some(auth) = &self.auth_header {
-            write!(stream, "Authorization: {auth}\r\n")?;
-        }
-        write!(stream, "Connection: close\r\n\r\n")?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let code: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .with_context(|| format!("malformed HTTP HEAD status line: {line:?}"))?;
-        ensure!(code == 200, "HEAD {path} returned HTTP {code}");
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-                break;
+        let mut last_err = None;
+        for attempt in 0..=self.max_retries {
+            match self.single_head(&path, self.timeout) {
+                Ok((200, Some(len))) => return Ok(len),
+                Ok((200, None)) => bail!("HEAD {path} missing Content-Length"),
+                Ok((code, _)) if code == 429 || code >= 500 => {
+                    last_err = Some(anyhow::anyhow!("HTTP {code} on HEAD {path}"));
+                }
+                Ok((code, _)) => bail!("HEAD {path} returned HTTP {code}"),
+                Err(e) => last_err = Some(e),
             }
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                return v.trim().parse::<u64>().context("invalid Content-Length");
+            if attempt < self.max_retries {
+                let backoff_ms = (25u64 << attempt).min(1_000);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
             }
         }
-        bail!("HEAD {path} missing Content-Length")
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HEAD failed for {path}")))
     }
 
     fn read_range(&self, file: &str, offset: u64, dst: &mut [u8]) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
+        let path = self.url_path(file);
         let end_incl = offset + dst.len() as u64 - 1;
-        let body = self.get_with_retry(&self.url_path(file), Some((offset, end_incl)))?;
+        let mut last_err = None;
+        for attempt in 0..=self.max_retries {
+            let t0 = Instant::now();
+            match self.single_range_into(&path, (offset, end_incl), dst, self.call_timeout(attempt)) {
+                Ok(200 | 206) => {
+                    self.update_ewma(t0.elapsed().as_millis() as u64);
+                    return Ok(());
+                }
+                Ok(code) if code == 429 || code >= 500 => {
+                    last_err = Some(anyhow::anyhow!("HTTP {code} fetching {path}@{offset}..={end_incl}"));
+                }
+                Ok(code) => bail!("non-retryable HTTP {code} fetching {path}@{offset}..={end_incl}"),
+                Err(e) => last_err = Some(e),
+            }
+            if attempt < self.max_retries {
+                let backoff_ms = (25u64 << attempt).min(1_000);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP Range fetch failed for {path}@{offset}..={end_incl}")))
+    }
+}
+
+// ---------------------------------------------------------------- Remote N-gram Cache (Path 2)
+
+/// Remote `ngram.lvlm` backing for HTTP/HTTPS-streamed `.lvlm` checkpoints (Path 2 Mode 2A/2B).
+///
+/// Serves row lookups from a bounded in-memory cache (`<= 64 MiB`), coalesces batch misses (such as
+/// system-prompt prefill or `--prewarm` hot rows) into minimal parallel HTTP Range GETs, and exposes
+/// the underlying `ChunkSource` so background `--ngram-gpu-async` can stream `ngram.lvlm` straight
+/// into H200 HBM with zero local disk writes.
+pub struct RemoteNgram {
+    source: Arc<dyn ChunkSource>,
+    meta: NgramManifestEntry,
+    dtype: DType,
+    row_bytes: usize,
+    total_rows: usize,
+    max_cached_rows: usize,
+    cache: RwLock<HashMap<usize, Box<[u8]>>>,
+}
+
+impl RemoteNgram {
+    pub fn new(meta: NgramManifestEntry, source: Arc<dyn ChunkSource>) -> Result<Self> {
+        let dtype = parse_dtype(&meta.dtype)?;
+        let row_bytes = meta.width * dtype.size_in_bytes();
+        let total_rows = meta.part_rows * meta.num_parts;
+        ensure!(row_bytes > 0 && total_rows > 0, "invalid remote ngram geometry");
         ensure!(
-            body.len() == dst.len(),
-            "HTTP Range {file}@{offset}..={end_incl}: expected {} B, got {} B",
-            dst.len(),
-            body.len()
+            meta.byte_len == (total_rows as u64) * (row_bytes as u64),
+            "remote ngram byte_len {} != {} * {}",
+            meta.byte_len,
+            total_rows,
+            row_bytes
         );
-        dst.copy_from_slice(&body);
+        let max_cached_rows = (64 * 1024 * 1024 / row_bytes).max(1_024);
+        Ok(Self {
+            source,
+            meta,
+            dtype,
+            row_bytes,
+            total_rows,
+            max_cached_rows,
+            cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn meta(&self) -> &NgramManifestEntry {
+        &self.meta
+    }
+
+    pub fn source(&self) -> &Arc<dyn ChunkSource> {
+        &self.source
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Prefetches a set of row indices in parallel using coalesced Range GETs (gap `<= 64 KiB`,
+    /// span `<= 4 MiB`), populating the bounded row cache.
+    pub fn prefetch_rows(&self, rows: &[usize]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut missing: Vec<usize> = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            rows.iter()
+                .copied()
+                .filter(|&r| r < self.total_rows && !guard.contains_key(&r))
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        const MAX_GAP_BYTES: u64 = 64 * 1024;
+        const MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+        let rb = self.row_bytes as u64;
+
+        let mut spans: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for r in missing {
+            if let Some(last) = spans.last_mut() {
+                let gap_bytes = (r.saturating_sub(last.1 + 1)) as u64 * rb;
+                let new_span_bytes = (r - last.0 + 1) as u64 * rb;
+                if gap_bytes <= MAX_GAP_BYTES && new_span_bytes <= MAX_SPAN_BYTES {
+                    last.1 = r;
+                    last.2.push(r);
+                    continue;
+                }
+            }
+            spans.push((r, r, vec![r]));
+        }
+
+        let next_span = AtomicUsize::new(0);
+        let fetched: Mutex<Vec<(usize, Box<[u8]>)>> = Mutex::new(Vec::new());
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let workers = spans.len().min(16);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let spans = &spans;
+                let next_span = &next_span;
+                let fetched = &fetched;
+                let first_err = &first_err;
+                let source = &self.source;
+                let file = self.meta.file.as_str();
+                let row_bytes = self.row_bytes;
+                s.spawn(move || {
+                    loop {
+                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            break;
+                        }
+                        let idx = next_span.fetch_add(1, Ordering::Relaxed);
+                        if idx >= spans.len() {
+                            break;
+                        }
+                        let (start_row, end_row, ref wanted) = spans[idx];
+                        let span_len = (end_row - start_row + 1) * row_bytes;
+                        let mut buf = vec![0u8; span_len];
+                        let byte_off = (start_row as u64) * (row_bytes as u64);
+                        if let Err(e) = source.read_range(file, byte_off, &mut buf) {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                        let mut local = Vec::with_capacity(wanted.len());
+                        for &r in wanted {
+                            let rel = (r - start_row) * row_bytes;
+                            local.push((r, buf[rel..rel + row_bytes].to_vec().into_boxed_slice()));
+                        }
+                        fetched.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                    }
+                });
+            }
+        });
+
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+
+        let items = fetched.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        for (r, bytes) in items {
+            guard.insert(r, bytes);
+        }
+        if guard.len() > self.max_cached_rows {
+            // Strictly enforce `<= max_cached_rows` (64 MiB cap) even after large batch prefetches.
+            let drop_target = guard.len() - (self.max_cached_rows / 2).max(1);
+            let keys: Vec<usize> = guard.keys().take(drop_target).copied().collect();
+            for k in keys {
+                guard.remove(&k);
+            }
+        }
         Ok(())
+    }
+
+    /// Reads one row's raw bytes from cache (or falls back to a single Range GET on miss).
+    pub fn read_row_raw(&self, row: usize, dst: &mut [u8]) -> Result<()> {
+        ensure!(row < self.total_rows, "remote ngram row {row} out of range (total {})", self.total_rows);
+        ensure!(dst.len() == self.row_bytes, "dst len {} != row_bytes {}", dst.len(), self.row_bytes);
+        if let Some(hit) = self.cache.read().unwrap_or_else(|e| e.into_inner()).get(&row) {
+            dst.copy_from_slice(hit);
+            return Ok(());
+        }
+        let byte_off = (row as u64) * (self.row_bytes as u64);
+        self.source.read_range(&self.meta.file, byte_off, dst)?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.max_cached_rows {
+            let drop_target = guard.len() / 2;
+            let keys: Vec<usize> = guard.keys().take(drop_target).copied().collect();
+            for k in keys {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(row, dst.to_vec().into_boxed_slice());
+        Ok(())
+    }
+
+    /// Mode 2B fallback (CPU/Metal/tests): downloads all of `ngram.lvlm` into one contiguous CPU Tensor.
+    pub fn download_all_to_cpu(&self) -> Result<Tensor> {
+        let total_bytes = self.meta.byte_len as usize;
+        let mut buf = vec![0u8; total_bytes];
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let num_chunks = total_bytes.div_ceil(CHUNK).max(1);
+        let next_chunk = AtomicUsize::new(0);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let workers = num_chunks.min(16);
+        let base_ptr = buf.as_mut_ptr() as usize;
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_chunk = &next_chunk;
+                let first_err = &first_err;
+                let source = &self.source;
+                let file = self.meta.file.as_str();
+                s.spawn(move || {
+                    loop {
+                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            break;
+                        }
+                        let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if idx >= num_chunks {
+                            break;
+                        }
+                        let off = idx * CHUNK;
+                        let len = (total_bytes - off).min(CHUNK);
+                        // SAFETY: disjoint non-overlapping chunks of `buf` owned for the duration of `scope`.
+                        let dst = unsafe { std::slice::from_raw_parts_mut((base_ptr + off) as *mut u8, len) };
+                        if let Err(e) = source.read_range(file, off as u64, dst) {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+        Ok(Tensor::from_raw_buffer(&buf, self.dtype, &[self.total_rows, self.meta.width], &Device::Cpu)?)
     }
 }
 
@@ -409,8 +1023,10 @@ pub struct PackedCheckpoint {
     pub manifest: LvlmManifest,
     /// One contiguous 1D `Tensor` per GPU slab (BF16 or F32), kept alive by zero-copy `narrow()` views.
     slabs: Vec<Tensor>,
-    /// Zero-copy mmapped `ngram.lvlm` (if present in the checkpoint).
+    /// Zero-copy mmapped `ngram.lvlm` (local directory checkpoints).
     ngram_mapped: Option<MappedTensor>,
+    /// Remote `ngram.lvlm` backing (HTTP/HTTPS Range-streamed checkpoints).
+    ngram_remote: Option<Arc<RemoteNgram>>,
 }
 
 impl PackedCheckpoint {
@@ -432,6 +1048,7 @@ impl PackedCheckpoint {
                 p.set_ngram_mmap_ready(true);
             }
             ckpt.ngram_mapped = Some(mapped);
+            ckpt.ngram_remote = None;
         }
         Ok(ckpt)
     }
@@ -463,16 +1080,53 @@ impl PackedCheckpoint {
             p.set_bytes_total(total_bytes);
             p.set_stage(BootStage::AllocatingHbm);
         }
-        // Validate every slab's physical size before touching CUDA or reading bytes (rejects truncated files cleanly).
-        for slab in &manifest.gpu_slabs {
-            let actual = source.file_len(&slab.file)?;
-            ensure!(
-                actual == slab.byte_len,
-                "corrupt/truncated .lvlm slab {}: file size {} != manifest {}",
-                slab.file,
-                actual,
-                slab.byte_len
-            );
+        // Validate every slab's physical size in parallel before touching CUDA or reading bytes
+        // (skip only when `ENGINE_HTTP_TRUST_MANIFEST=1` is explicitly set to save 1 HEAD RTT).
+        let trust_manifest = std::env::var("ENGINE_HTTP_TRUST_MANIFEST").as_deref() == Ok("1");
+        if !trust_manifest && !manifest.gpu_slabs.is_empty() {
+            let next_slab = AtomicUsize::new(0);
+            let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let workers = manifest.gpu_slabs.len().min(16);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let slabs = &manifest.gpu_slabs;
+                    let source = &source;
+                    let next_slab = &next_slab;
+                    let first_err = &first_err;
+                    s.spawn(move || {
+                        loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                break;
+                            }
+                            let idx = next_slab.fetch_add(1, Ordering::Relaxed);
+                            if idx >= slabs.len() {
+                                break;
+                            }
+                            let slab = &slabs[idx];
+                            let res = source.file_len(&slab.file).and_then(|actual| {
+                                ensure!(
+                                    actual == slab.byte_len,
+                                    "corrupt/truncated .lvlm slab {}: file size {} != manifest {}",
+                                    slab.file,
+                                    actual,
+                                    slab.byte_len
+                                );
+                                Ok(())
+                            });
+                            if let Err(e) = res {
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e);
+            }
         }
         for (name, t) in &manifest.tensors {
             let slab = manifest
@@ -512,7 +1166,11 @@ impl PackedCheckpoint {
         if let Some(p) = progress {
             p.set_gpu_weights_ready(true);
         }
-        Ok(Self { manifest, slabs, ngram_mapped: None })
+        let ngram_remote = match &manifest.ngram_file {
+            Some(ng) => Some(Arc::new(RemoteNgram::new(ng.clone(), source.clone())?)),
+            None => None,
+        };
+        Ok(Self { manifest, slabs, ngram_mapped: None, ngram_remote })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -543,6 +1201,10 @@ impl PackedCheckpoint {
 
     pub fn ngram_mapped(&self) -> Option<(&NgramManifestEntry, &MappedTensor)> {
         Some((self.manifest.ngram_file.as_ref()?, self.ngram_mapped.as_ref()?))
+    }
+
+    pub fn ngram_remote(&self) -> Option<(&NgramManifestEntry, &Arc<RemoteNgram>)> {
+        Some((self.manifest.ngram_file.as_ref()?, self.ngram_remote.as_ref()?))
     }
 }
 

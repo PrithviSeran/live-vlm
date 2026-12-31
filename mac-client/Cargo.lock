@@ -476,10 +476,12 @@ dependencies = [
  "libc",
  "memmap2",
  "png",
+ "rustls",
  "safetensors",
  "serde",
  "serde_json",
  "sha2",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
