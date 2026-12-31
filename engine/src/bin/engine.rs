@@ -185,7 +185,17 @@ fn main() -> Result<()> {
     }
 
     let eff_max_slots = max_slots.unwrap_or(if wss_bind.is_some() { 6 } else { 1 }).max(1);
-    let pod_id = std::env::var("RUNPOD_POD_ID").unwrap_or_else(|_| "local".into());
+    let pod_id = std::env::var("ENGINE_POD_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("RUNPOD_POD_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "local".into());
     let progress = Arc::new(BootProgress::new(
         pod_id.clone(),
         option_env!("LIVE_VLM_COMMIT").unwrap_or("dev").to_string(),

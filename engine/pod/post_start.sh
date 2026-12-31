@@ -72,6 +72,9 @@ if [ -n "${ENGINE_JWT_PUBKEY:-}" ]; then
     ARGS+=(--jwt-pubkey /tmp/jwt_pubkey.key)
   fi
 fi
+if [ -n "${ENGINE_JWT_ISS:-}" ]; then
+  ARGS+=(--jwt-iss "$ENGINE_JWT_ISS")
+fi
 if [ -n "${ENGINE_HEARTBEAT_URL:-}" ]; then
   ARGS+=(--heartbeat-url "$ENGINE_HEARTBEAT_URL")
 fi
