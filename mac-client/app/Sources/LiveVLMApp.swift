@@ -355,7 +355,7 @@ final class SessionCapsuleButton: NSView {
         } else {
             glyph.isHidden = false
             let iconSize: CGFloat = 15
-            let gap: CGFloat = 8
+            let gap: CGFloat = 6
             let fitted = label.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: labelH))
             let textW = ceil(fitted.width) + 2
             let contentW = min(bounds.width - 24, iconSize + gap + textW)
@@ -675,6 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             glass.style = .regular
             glass.cornerRadius = 32
             glass.tintColor = NSColor(white: 0.03, alpha: 0.56)
+            glass.autoresizingMask = [.width, .height]
             glass.contentView = holder
             panel.contentView = glass
         } else {
@@ -682,6 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fx.material = .hudWindow
             fx.blendingMode = .behindWindow
             fx.state = .active
+            fx.autoresizingMask = [.width, .height]
             fx.wantsLayer = true
             fx.layer?.cornerRadius = 32
             fx.layer?.masksToBounds = true
