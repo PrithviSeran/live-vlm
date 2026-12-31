@@ -21,7 +21,7 @@ use crate::source::{Made, Screen, Source, TestScreen};
 use crate::transport::{self, ConnectOptions, TransportWriter};
 use anyhow::{Context, Result, bail};
 use engine::action::Action;
-use engine::hear::to_bytes;
+use engine::hear::{CHUNK, to_bytes};
 use engine::patches::UNIT;
 use engine::recorder::encode_png;
 use engine::stream::Out;
@@ -869,7 +869,7 @@ impl ControlDaemon {
         } else {
             ToEngine::Typed(trimmed.to_string())
         };
-        if let Err(e) = sess.writer.send_msg(&msg, &[]) {
+        if let Err(e) = sess.writer.send_priority_msg(&msg, &[]) {
             self.sink.emit_error("send_failed", format!("{e:#}"));
             return;
         }
@@ -1020,7 +1020,7 @@ impl ControlDaemon {
             act::set_takeover_handler(Some((
                 start,
                 Box::new(move |at, input_kind| {
-                    let _ = w_take.send_msg(&ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
+                    let _ = w_take.send_priority_msg(&ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
                 }),
             )));
         }
@@ -1080,7 +1080,9 @@ impl ControlDaemon {
                 .context("spawning control reader thread")?
         };
 
-        // 2. Audio sender thread: uses recv_timeout(100ms) so shutdown can never deadlock on idle SCStream mic.
+        // 2. Audio sender thread: coalesces CoreAudio/SCStream mic slices into 1920-sample (80 ms)
+        // STT chunks and sends them on the priority transport lane (8x fewer TLS/WS frames, zero HoL
+        // blocking behind PNG frames, recv_timeout(100ms) so shutdown never deadlocks on idle mic).
         let audio_thread = {
             let flags_a = flags.clone();
             let writer_a = writer.clone();
@@ -1088,17 +1090,25 @@ impl ControlDaemon {
             std::thread::Builder::new()
                 .name("control-audio".into())
                 .spawn(move || {
-                    while !flags_a.stop.load(Ordering::Acquire) {
+                    let mut coal = Vec::with_capacity(CHUNK * 2);
+                    'audio: while !flags_a.stop.load(Ordering::Acquire) {
                         match sound_rx.recv_timeout(Duration::from_millis(100)) {
                             Ok(piece) => {
                                 let rms = compute_rms(&piece);
                                 flags_a.mic_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
                                 rms_shared.store(rms.to_bits(), Ordering::Relaxed);
                                 if flags_a.mic_muted.load(Ordering::Acquire) {
+                                    coal.clear();
                                     continue;
                                 }
-                                if writer_a.send_msg(&ToEngine::Sound, &to_bytes(&piece)).is_err() {
-                                    break;
+                                coal.extend_from_slice(&piece);
+                                while coal.len() >= CHUNK {
+                                    let res = writer_a
+                                        .send_priority_msg(&ToEngine::Sound, &to_bytes(&coal[..CHUNK]));
+                                    coal.drain(..CHUNK);
+                                    if res.is_err() {
+                                        break 'audio;
+                                    }
                                 }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1402,6 +1412,9 @@ fn handle_engine_out(
             }
         }
         Out::Zoom { id, box_1000 } => {
+            if let Some(lv) = &lv_opt {
+                lv.flush_pending();
+            }
             let (picture, capture) = *dims.lock().unwrap();
             let source_c = source.clone();
             let writer_c = writer.clone();
@@ -1443,6 +1456,9 @@ fn handle_engine_out(
             });
         }
         Out::Act { id, action } => {
+            if let Some(lv) = &lv_opt {
+                lv.flush_pending();
+            }
             let (picture, capture) = *dims.lock().unwrap();
             let summary = describe(&action, picture, capture, (width, height));
             let safe_summary = redacted_action_summary(&action, &summary);

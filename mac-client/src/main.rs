@@ -277,15 +277,22 @@ fn main() -> Result<()> {
     if kind == "screen" {
         let l = line.clone();
         act::spawn_takeover_monitor(start, move |at, input_kind| {
-            let _ = l.writer.send_msg(&ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
+            let _ = l.writer.send_priority_msg(&ToEngine::UserInput { at, kind: input_kind.into() }, &[]);
         });
     }
-    // Sound goes out as it comes in, 80 ms at a time or less, on the same connection as the screen.
+    // Coalesce mic audio to 1920-sample (80 ms) STT chunks and send on the priority lane so speech
+    // jumps ahead of queued PNG frames and never triggers a 100 Hz packet storm.
     let l = line.clone();
     std::thread::spawn(move || {
-        for piece in sounds {
-            if l.writer.send_msg(&ToEngine::Sound, &to_bytes(&piece)).is_err() {
-                break;
+        let mut coal = Vec::with_capacity(CHUNK * 2);
+        'audio: for piece in sounds {
+            coal.extend_from_slice(&piece);
+            while coal.len() >= CHUNK {
+                let res = l.writer.send_priority_msg(&ToEngine::Sound, &to_bytes(&coal[..CHUNK]));
+                coal.drain(..CHUNK);
+                if res.is_err() {
+                    break 'audio;
+                }
             }
         }
     });
@@ -412,7 +419,7 @@ impl Line {
             Some(w) => ToEngine::Heard(w.into()),
             None => ToEngine::Typed(text.into()),
         };
-        self.writer.send_msg(&message, &[])
+        self.writer.send_priority_msg(&message, &[])
     }
 
     /// Shows what the model writes as it writes it, and answers for each action. Nothing here judges anything: what
@@ -462,6 +469,9 @@ impl Line {
         }
         match out {
             Out::Zoom { id, box_1000 } => {
+                if let Some(lv) = &self.local_voice {
+                    lv.flush_pending();
+                }
                 // Run SCScreenshotManager off the reader thread so barge-in `Out::StopSound` / `Out::Word` never stall.
                 let (picture, capture) = *self.dims.lock().unwrap();
                 let source = self.source.clone();
@@ -494,6 +504,9 @@ impl Line {
                 });
             }
             Out::Act { id, action } => {
+                if let Some(lv) = &self.local_voice {
+                    lv.flush_pending();
+                }
                 let (picture, capture) = *self.dims.lock().unwrap();
                 match &action {
                     Action::CanvasDraw(draw_spec) => {

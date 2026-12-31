@@ -61,6 +61,32 @@ impl Slot {
     }
 }
 
+/// Holds at most one latest raw `CMSampleBuffer` from `SCStream` so BGRA->RGB swizzle & 2.83 MB
+/// allocation run lazily only when `Screen::newest` consumes a frame (e.g. 5 fps instead of 30 fps).
+/// Any superseded `CMSampleBuffer` is dropped immediately so ScreenCaptureKit's IOSurface pool never stalls.
+#[derive(Default)]
+struct SampleSlot {
+    newest: Mutex<Option<(f64, CMSampleBuffer)>>,
+    arrived: Condvar,
+}
+
+impl SampleSlot {
+    fn put(&self, at: f64, sample: CMSampleBuffer) {
+        let prev = self.newest.lock().unwrap().replace((at, sample));
+        self.arrived.notify_one();
+        // Drop any superseded IOSurface outside the mutex.
+        drop(prev);
+    }
+
+    fn take(&self, wait: Duration) -> Option<(f64, CMSampleBuffer)> {
+        self.arrived
+            .wait_timeout_while(self.newest.lock().unwrap(), wait, |n| n.is_none())
+            .unwrap()
+            .0
+            .take()
+    }
+}
+
 // ---------------------------------------------------------------- the real screen
 
 struct ScreenDelegate {
@@ -75,7 +101,7 @@ impl SCStreamDelegateTrait for ScreenDelegate {
 }
 
 pub struct Screen {
-    slot: Arc<Slot>,
+    slot: Arc<SampleSlot>,
     start: Instant,
     size: (usize, usize),
     capture: (usize, usize),
@@ -164,7 +190,7 @@ fn seconds_since(ticks: u64) -> f64 {
 }
 
 struct Receiver {
-    slot: Arc<Slot>,
+    slot: Arc<SampleSlot>,
     start: Instant,
     last_frame_ms: Arc<AtomicU64>,
 }
@@ -196,11 +222,15 @@ impl SCStreamOutputTrait for Receiver {
         if !matches!(sample.frame_status(), Some(SCFrameStatus::Complete | SCFrameStatus::Started)) {
             return;
         }
-        let Some((image, cap)) = bgra_sample_to_padded_image(&sample) else { return };
+        // Only accept sample buffers that carry an actual IOSurface pixel buffer; defer the 2.83 MB
+        // BGRA->RGB allocation & swizzle until `Screen::newest()` consumes the frame.
+        if sample.pixel_buffer().is_none() {
+            return;
+        }
         let elapsed = self.start.elapsed();
         self.last_frame_ms.store(elapsed.as_millis().max(1) as u64, Ordering::Release);
         let age = sample.display_time().map_or(0.0, seconds_since);
-        self.slot.put(elapsed.as_secs_f64() - age, image, cap);
+        self.slot.put(elapsed.as_secs_f64() - age, sample);
     }
 }
 
@@ -317,7 +347,7 @@ impl Screen {
         canonical_excl.sort_unstable();
         canonical_excl.dedup();
         let filter = Arc::new(Self::build_filter(&content, &display, &canonical_pids, &canonical_excl)?);
-        let slot = Arc::new(Slot::default());
+        let slot = Arc::new(SampleSlot::default());
         let last_stream_frame_ms = Arc::new(AtomicU64::new(0));
         let (stream, stopped) = Self::create_and_start_stream(
             &filter,
@@ -375,12 +405,14 @@ impl Screen {
     fn create_and_start_stream(
         filter: &SCContentFilter,
         cap: (usize, usize),
-        slot: Arc<Slot>,
+        slot: Arc<SampleSlot>,
         start: Instant,
         sound: Option<mpsc::Sender<Vec<f32>>>,
         last_frame_ms: Arc<AtomicU64>,
     ) -> Result<(SCStream, Arc<AtomicBool>)> {
-        let cfg = settings(cap)?.with_fps(30).with_captures_microphone(sound.is_some())?;
+        // 15 fps cap halves WindowServer GPU compositor work while still beating our 5 fps poll
+        // and 450 ms post-action liveness watchdog, and `SampleSlot` defers BGRA->RGB to reads.
+        let cfg = settings(cap)?.with_fps(15).with_captures_microphone(sound.is_some())?;
         let stopped = Arc::new(AtomicBool::new(false));
         let delegate = ScreenDelegate { stopped: stopped.clone() };
         let mut stream = SCStream::new_with_delegate(filter, &cfg, delegate)?;
@@ -583,7 +615,9 @@ impl Source for Screen {
     }
 
     fn newest(&self, wait: Duration) -> Option<(f64, Image, (usize, usize))> {
-        self.slot.take(wait)
+        let (at, sample) = self.slot.take(wait)?;
+        let (image, cap) = bgra_sample_to_padded_image(&sample)?;
+        Some((at, image, cap))
     }
 
     fn capture_native_zoom(&self, box_1000: [u16; 4], picture: (usize, usize), capture: (usize, usize)) -> Option<Result<(Image, [u16; 4])>> {

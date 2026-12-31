@@ -61,7 +61,8 @@ pub struct TransportWriter {
 enum WriterInner {
     Tcp(Arc<Mutex<TcpStream>>),
     Wss {
-        tx: tokio::sync::mpsc::Sender<WssOutbound>,
+        hi_tx: tokio::sync::mpsc::Sender<WssOutbound>,
+        lo_tx: tokio::sync::mpsc::Sender<WssOutbound>,
     },
 }
 
@@ -81,15 +82,34 @@ enum ReaderInner {
 }
 
 impl TransportWriter {
+    /// Sends a normal/bulk message (e.g. `ToEngine::Frame` / `ZoomImage`).
     pub fn send_msg<T: Serialize>(&self, message: &T, payload: &[u8]) -> Result<()> {
         match &self.inner {
             WriterInner::Tcp(stream) => {
                 let mut guard = stream.lock().unwrap();
                 send(&mut *guard, message, payload)
             }
-            WriterInner::Wss { tx } => {
+            WriterInner::Wss { lo_tx, .. } => {
                 let frame = encode_frame(message, payload)?;
-                tx.blocking_send(WssOutbound::Binary(frame))
+                lo_tx
+                    .blocking_send(WssOutbound::Binary(frame))
+                    .map_err(|_| anyhow!("WSS transport closed"))
+            }
+        }
+    }
+
+    /// Sends a latency-sensitive message (e.g. `ToEngine::Sound`, `Typed`, `Heard`, `UserInput`)
+    /// on the priority lane so speech/barge-in jumps ahead of queued bulk `ToEngine::Frame` PNGs.
+    pub fn send_priority_msg<T: Serialize>(&self, message: &T, payload: &[u8]) -> Result<()> {
+        match &self.inner {
+            WriterInner::Tcp(stream) => {
+                let mut guard = stream.lock().unwrap();
+                send(&mut *guard, message, payload)
+            }
+            WriterInner::Wss { hi_tx, .. } => {
+                let frame = encode_frame(message, payload)?;
+                hi_tx
+                    .blocking_send(WssOutbound::Binary(frame))
                     .map_err(|_| anyhow!("WSS transport closed"))
             }
         }
@@ -102,8 +122,8 @@ impl TransportWriter {
                     let _ = guard.shutdown(Shutdown::Both);
                 }
             }
-            WriterInner::Wss { tx } => {
-                let _ = tx.try_send(WssOutbound::Close);
+            WriterInner::Wss { hi_tx, .. } => {
+                let _ = hi_tx.try_send(WssOutbound::Close);
             }
         }
     }
@@ -204,7 +224,10 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
         .map_err(|_| anyhow!("invalid TLS server name {host:?}"))?;
 
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WssOutbound>(256);
+    // Separate priority lane (`hi_tx`: Sound / barge-in / control / Close) and bulk lane (`lo_tx`:
+    // Screen PNG frames) so latency-sensitive audio always jumps ahead of queued PNG frames.
+    let (hi_tx, mut hi_rx) = tokio::sync::mpsc::channel::<WssOutbound>(128);
+    let (lo_tx, mut lo_rx) = tokio::sync::mpsc::channel::<WssOutbound>(16);
     let (in_tx, in_rx) = mpsc::channel::<Result<Vec<u8>>>();
 
     let url = opts.url.clone();
@@ -267,7 +290,26 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
                 loop {
                     tokio::select! {
                         biased;
-                        cmd = out_rx.recv() => {
+                        cmd = hi_rx.recv() => {
+                            match cmd {
+                                Some(WssOutbound::Binary(bytes)) => {
+                                    if tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        ws_tx.send(Message::Binary(bytes.into())),
+                                    ).await.map_or(true, |r| r.is_err()) {
+                                        break;
+                                    }
+                                }
+                                Some(WssOutbound::Close) | None => {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws_tx.send(Message::Close(None)),
+                                    ).await;
+                                    break;
+                                }
+                            }
+                        }
+                        cmd = lo_rx.recv() => {
                             match cmd {
                                 Some(WssOutbound::Binary(bytes)) => {
                                     if tokio::time::timeout(
@@ -338,7 +380,7 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
         .map_err(|_| anyhow!("WSS thread exited during connect"))??;
 
     Ok((
-        TransportWriter { inner: WriterInner::Wss { tx: out_tx } },
+        TransportWriter { inner: WriterInner::Wss { hi_tx, lo_tx } },
         TransportReader { inner: ReaderInner::Wss(in_rx) },
     ))
 }
@@ -626,6 +668,85 @@ mod tests {
         assert_eq!(reader.recv_msg::<Out>().unwrap().0, Out::Hello);
         writer.send_msg(&ToEngine::Typed("hello wss".into()), b"abc").unwrap();
         assert_eq!(reader.recv_msg::<Out>().unwrap().0, Out::Say("ok".into()));
+        writer.shutdown();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn wss_priority_lane_jumps_ahead_of_queued_bulk_frames() {
+        use rustls::ServerConfig;
+        use rustls::pki_types::PrivateKeyDer;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_tungstenite::accept_async;
+
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let cert_der = ck.cert.der().to_vec();
+        let pin = format_spki_pin(&cert_spki_sha256(&cert_der).unwrap());
+        let key_pem = ck.key_pair.serialize_pem();
+        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut StdBufReader::new(key_pem.as_bytes()))
+            .unwrap()
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let srv_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der)], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        std_listener.set_nonblocking(true).unwrap();
+
+        let (order_tx, order_rx) = mpsc::channel::<Vec<&'static str>>();
+        let srv = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let ws = accept_async(tls).await.unwrap();
+                let (mut tx, mut rx) = ws.split();
+                tx.send(Message::Binary(encode_frame(&Out::Hello, &[]).unwrap().into())).await.unwrap();
+                // Pause briefly so the client fills both bulk & priority queues before reading.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let mut seen = Vec::new();
+                while let Some(Ok(Message::Binary(b))) = rx.next().await {
+                    let (msg, _) = decode_frame::<ToEngine>(&b).unwrap();
+                    match msg {
+                        ToEngine::Sound => seen.push("sound"),
+                        ToEngine::Typed(_) => seen.push("bulk"),
+                        _ => {}
+                    }
+                    if seen.len() == 9 {
+                        break;
+                    }
+                }
+                let _ = order_tx.send(seen);
+            });
+        });
+
+        let (writer, mut reader) = connect(&ConnectOptions {
+            url: format!("wss://127.0.0.1:{port}/v1/stream"),
+            jwt: None,
+            spki_sha256: Some(pin),
+            connect_timeout: Duration::from_secs(3),
+        })
+        .unwrap();
+        assert_eq!(reader.recv_msg::<Out>().unwrap().0, Out::Hello);
+
+        // Enqueue 8 bulk 256 KB messages then 1 priority Sound message.
+        let big = vec![0xABu8; 256 * 1024];
+        for i in 0..8 {
+            writer.send_msg(&ToEngine::Typed(format!("bulk-{i}")), &big).unwrap();
+        }
+        writer.send_priority_msg(&ToEngine::Sound, &[1u8; 64]).unwrap();
+
+        let seen = order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(seen.len(), 9);
+        let sound_pos = seen.iter().position(|&k| k == "sound").unwrap();
+        assert!(sound_pos < 8, "priority Sound must jump ahead of queued bulk frames, got {seen:?}");
         writer.shutdown();
         srv.join().unwrap();
     }

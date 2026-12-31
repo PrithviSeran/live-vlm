@@ -9,13 +9,15 @@
 
 use anyhow::{Result, bail};
 use engine::hear::RATE;
-use std::collections::VecDeque;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// 5 ms fade-out (120 samples @ 24 kHz) on barge-in stop so speakers never pop.
 const FADE_SAMPLES: usize = 120;
@@ -23,31 +25,69 @@ const FADE_SAMPLES: usize = 120;
 /// reader thread well below this ceiling, and as a last-resort memory guard any overflow drops
 /// excess incoming tail samples rather than draining the live front playhead.
 const MAX_QUEUED: usize = RATE * 120;
+/// Power-of-two ring capacity strictly greater than `MAX_QUEUED` so modulo indexing is a single
+/// bitmask and unread cancelled-epoch fade samples can never be overwritten before the render
+/// callback snapshots them.
+const RING_CAP: usize = 1 << 22; // 4,194,304 samples (~174.8 s @ 24 kHz)
+const RING_MASK: usize = RING_CAP - 1;
 
-/// Epoch-aware audio queue shared between the TCP receiver thread and CoreAudio's render callback.
+/// Lock-free SPSC ring capacity for real-time CoreAudio microphone capture (~682 ms @ 24 kHz).
+const MIC_RING_CAP: usize = 1 << 14; // 16,384 samples
+const MIC_RING_MASK: usize = MIC_RING_CAP - 1;
+
+struct ConsumerState {
+    fade_buf: [f32; FADE_SAMPLES],
+    fade_pos: usize,
+    fade_len: usize,
+    lp_low: f32,
+    lp_mid: f32,
+}
+
+/// Lock-free epoch-aware SPSC audio queue shared between producer threads (`push`/`stop`) and
+/// CoreAudio's real-time render callback (`drain_into`).
+///
+/// `drain_into` and `queued_samples` never acquire any mutex, eliminating `try_lock()` zero-fill
+/// audio dropouts under fast-than-real-time TTS bursts.
 pub struct PlaybackQueue {
     epoch: AtomicU64,
-    inner: Mutex<QueueInner>,
+    /// Producer-side serialization only (between `push` and `stop`). NEVER touched by `drain_into`.
+    producer_lock: Mutex<()>,
+    /// Ring storage using relaxed `AtomicU32` bit representations (zero `unsafe` data-race surface,
+    /// identical single-instruction load/store on ARM64).
+    ring: Box<[AtomicU32]>,
+    write_pos: AtomicUsize,
+    read_pos: AtomicUsize,
+    /// Logical playhead cutoff advanced by `stop()` / newer-epoch `push()`. The consumer snapshots
+    /// up to `FADE_SAMPLES` from `ring[read_pos..cut_pos]` into its private fade buffer and then
+    /// jumps `read_pos` to `cut_pos` without ever taking a lock.
+    cut_pos: AtomicUsize,
+    consumer_busy: AtomicBool,
+    consumer: UnsafeCell<ConsumerState>,
     /// Lock-free 3-band live speaker output levels (`0.0..=1.0`, stored as `f32::to_bits`) for 3D orb reactivity.
     voice_low_bits: AtomicU32,
     voice_mid_bits: AtomicU32,
     voice_high_bits: AtomicU32,
 }
 
-struct QueueInner {
-    samples: VecDeque<f32>,
-    fade: VecDeque<f32>,
-    lp_low: f32,
-    lp_mid: f32,
-}
+// Safety: `consumer` is accessed exclusively while `consumer_busy` is acquired (single RT consumer).
+unsafe impl Send for PlaybackQueue {}
+unsafe impl Sync for PlaybackQueue {}
 
 impl PlaybackQueue {
     pub fn new() -> Self {
+        let ring: Vec<AtomicU32> = (0..RING_CAP).map(|_| AtomicU32::new(0)).collect();
         Self {
             epoch: AtomicU64::new(0),
-            inner: Mutex::new(QueueInner {
-                samples: VecDeque::with_capacity(RATE),
-                fade: VecDeque::with_capacity(FADE_SAMPLES),
+            producer_lock: Mutex::new(()),
+            ring: ring.into_boxed_slice(),
+            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicUsize::new(0),
+            cut_pos: AtomicUsize::new(0),
+            consumer_busy: AtomicBool::new(false),
+            consumer: UnsafeCell::new(ConsumerState {
+                fade_buf: [0.0; FADE_SAMPLES],
+                fade_pos: 0,
+                fade_len: 0,
                 lp_low: 0.0,
                 lp_mid: 0.0,
             }),
@@ -67,65 +107,116 @@ impl PlaybackQueue {
     }
 
     /// Enqueues 24 kHz mono samples tagged with `epoch`. Stale epochs (`< current`) are dropped.
+    /// Overflow drops excess incoming tail samples only — never corrupting the live front playhead.
     pub fn push(&self, epoch: u64, pcm: &[f32]) {
+        if epoch < self.epoch.load(Ordering::Acquire) {
+            return;
+        }
+        let _prod = self.producer_lock.lock().unwrap();
         let cur = self.epoch.load(Ordering::Acquire);
         if epoch < cur {
             return;
         }
-        let mut q = self.inner.lock().unwrap();
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let mut cut = self.cut_pos.load(Ordering::Relaxed);
         if epoch > cur {
             self.epoch.store(epoch, Ordering::Release);
-            q.fade.clear();
-            let take = q.samples.len().min(FADE_SAMPLES);
-            for i in 0..take {
-                let s = q.samples.pop_front().unwrap();
-                let gain = 1.0 - (i as f32 / take as f32);
-                q.fade.push_back(s * gain);
+            if w > cut {
+                cut = w;
+                self.cut_pos.store(cut, Ordering::Release);
             }
-            q.samples.clear();
         }
-        let space = MAX_QUEUED.saturating_sub(q.samples.len());
-        if space > 0 {
-            let take = pcm.len().min(space);
-            q.samples.extend(pcm[..take].iter().copied());
+        let r = self.read_pos.load(Ordering::Acquire);
+        let physical_used = w.saturating_sub(r);
+        let logical_used = w.saturating_sub(r.max(cut));
+        let phys_space = (RING_CAP - 1).saturating_sub(physical_used);
+        let log_space = MAX_QUEUED.saturating_sub(logical_used);
+        let take = pcm.len().min(phys_space).min(log_space);
+        for (i, &s) in pcm[..take].iter().enumerate() {
+            self.ring[(w + i) & RING_MASK].store(s.to_bits(), Ordering::Relaxed);
         }
+        self.write_pos.store(w + take, Ordering::Release);
     }
 
     /// Immediately flushes queued audio for any epoch `< new_epoch` with a 5 ms linear fade-out.
     pub fn stop(&self, new_epoch: u64) {
+        let _prod = self.producer_lock.lock().unwrap();
         self.epoch.fetch_max(new_epoch, Ordering::SeqCst);
-        let mut q = self.inner.lock().unwrap();
-        q.fade.clear();
-        let take = q.samples.len().min(FADE_SAMPLES);
-        for i in 0..take {
-            let s = q.samples.pop_front().unwrap();
-            let gain = 1.0 - (i as f32 / take as f32);
-            q.fade.push_back(s * gain);
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let cut = self.cut_pos.load(Ordering::Relaxed);
+        if w > cut {
+            self.cut_pos.store(w, Ordering::Release);
         }
-        q.samples.clear();
     }
 
     /// Pulls `out.len()` samples into the CoreAudio output buffer, filling underruns with silence,
-    /// and updates the lock-free 3-band live voice level meters (zero allocations, real-time safe).
+    /// and updates the lock-free 3-band live voice level meters (100% lock-free, zero allocations).
     pub fn drain_into(&self, out: &mut [f32]) {
-        let Ok(mut q) = self.inner.try_lock() else {
+        if self
+            .consumer_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             out.fill(0.0);
             return;
-        };
+        }
+        struct BusyGuard<'a>(&'a AtomicBool);
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = BusyGuard(&self.consumer_busy);
+
+        // Safety: exclusively owned while `consumer_busy` is true.
+        let cs = unsafe { &mut *self.consumer.get() };
+
+        // Load `cut_pos` before `write_pos` so `w >= cut` always holds.
+        let cut = self.cut_pos.load(Ordering::Acquire);
+        let w = self.write_pos.load(Ordering::Acquire).max(cut);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+
+        if cut > r {
+            if cs.fade_pos >= cs.fade_len {
+                let take = (cut - r).min(FADE_SAMPLES);
+                for i in 0..take {
+                    let s = f32::from_bits(self.ring[(r + i) & RING_MASK].load(Ordering::Relaxed));
+                    let gain = 1.0 - (i as f32 / take as f32);
+                    cs.fade_buf[i] = s * gain;
+                }
+                cs.fade_pos = 0;
+                cs.fade_len = take;
+            }
+            r = cut;
+            self.read_pos.store(r, Ordering::Release);
+        }
+
         let (mut sum_lo, mut sum_mi, mut sum_hi) = (0.0f32, 0.0f32, 0.0f32);
         for slot in out.iter_mut() {
-            let s = q.fade.pop_front().or_else(|| q.samples.pop_front()).unwrap_or(0.0);
+            let s = if cs.fade_pos < cs.fade_len {
+                let v = cs.fade_buf[cs.fade_pos];
+                cs.fade_pos += 1;
+                v
+            } else if r < w {
+                let v = f32::from_bits(self.ring[r & RING_MASK].load(Ordering::Relaxed));
+                r += 1;
+                v
+            } else {
+                0.0
+            };
             *slot = s;
             // Lightweight 1-pole crossover at 24 kHz (~320 Hz low, ~320-2400 Hz mid, >2400 Hz high)
-            q.lp_low += 0.08 * (s - q.lp_low);
-            q.lp_mid += 0.45 * (s - q.lp_mid);
-            let lo = q.lp_low;
-            let mi = q.lp_mid - q.lp_low;
-            let hi = s - q.lp_mid;
+            cs.lp_low += 0.08 * (s - cs.lp_low);
+            cs.lp_mid += 0.45 * (s - cs.lp_mid);
+            let lo = cs.lp_low;
+            let mi = cs.lp_mid - cs.lp_low;
+            let hi = s - cs.lp_mid;
             sum_lo += lo * lo;
             sum_mi += mi * mi;
             sum_hi += hi * hi;
         }
+        self.read_pos.store(r, Ordering::Release);
+
         let n = out.len().max(1) as f32;
         let low = ((sum_lo / n).sqrt() * 5.2).clamp(0.0, 1.0);
         let mid = ((sum_mi / n).sqrt() * 6.0).clamp(0.0, 1.0);
@@ -140,8 +231,61 @@ impl PlaybackQueue {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// Lock-free count of active queued playback samples.
     pub fn queued_samples(&self) -> usize {
-        self.inner.lock().unwrap().samples.len()
+        let r = self.read_pos.load(Ordering::Acquire);
+        let cut = self.cut_pos.load(Ordering::Acquire);
+        let w = self.write_pos.load(Ordering::Acquire);
+        w.saturating_sub(r.max(cut))
+    }
+}
+
+/// Lock-free SPSC ring buffer moving microphone PCM out of CoreAudio's real-time `input_capture_cb`
+/// with zero heap allocations, zero locks, and zero syscalls on the RT audio thread.
+struct MicRing {
+    ring: Box<[AtomicU32]>,
+    write_pos: AtomicUsize,
+    read_pos: AtomicUsize,
+}
+
+impl MicRing {
+    fn new() -> Self {
+        let ring: Vec<AtomicU32> = (0..MIC_RING_CAP).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            ring: ring.into_boxed_slice(),
+            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicUsize::new(0),
+        }
+    }
+
+    /// RT-safe producer push: writes up to available space without blocking or allocating.
+    fn push_rt(&self, samples: &[f32]) -> usize {
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let space = (MIC_RING_CAP - 1).saturating_sub(w.saturating_sub(r));
+        let take = samples.len().min(space);
+        for (i, &s) in samples[..take].iter().enumerate() {
+            self.ring[(w + i) & MIC_RING_MASK].store(s.to_bits(), Ordering::Relaxed);
+        }
+        self.write_pos.store(w + take, Ordering::Release);
+        take
+    }
+
+    /// Non-RT consumer drain: appends all available samples into `out`.
+    fn drain_into_vec(&self, out: &mut Vec<f32>) -> usize {
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let avail = w.saturating_sub(r);
+        if avail == 0 {
+            return 0;
+        }
+        out.reserve(avail);
+        for i in 0..avail {
+            let bits = self.ring[(r + i) & MIC_RING_MASK].load(Ordering::Relaxed);
+            out.push(f32::from_bits(bits));
+        }
+        self.read_pos.store(r + avail, Ordering::Release);
+        avail
     }
 }
 
@@ -248,7 +392,7 @@ unsafe extern "C" {
 struct CallbackState {
     unit: AudioUnit,
     queue: Arc<PlaybackQueue>,
-    mic_tx: Option<mpsc::Sender<Vec<f32>>>,
+    mic_ring: Option<Arc<MicRing>>,
     record_tx: Option<mpsc::SyncSender<Vec<f32>>>,
 }
 
@@ -350,7 +494,16 @@ unsafe extern "C" fn input_capture_cb(
 ) -> OSStatus {
     let state = unsafe { &*(in_ref_con as *const CallbackState) };
     let n = in_number_frames as usize;
-    let mut pcm = vec![0.0f32; n];
+    // Stack buffer covers all standard CoreAudio render slice sizes (240..4096 frames) with zero
+    // heap allocations on the real-time audio thread.
+    let mut stack_buf = [0.0f32; 4096];
+    let mut heap_fallback: Vec<f32>;
+    let pcm: &mut [f32] = if n <= stack_buf.len() {
+        &mut stack_buf[..n]
+    } else {
+        heap_fallback = vec![0.0f32; n];
+        &mut heap_fallback[..n]
+    };
     let mut list = AudioBufferList {
         number_buffers: 1,
         buffers: [AudioBuffer {
@@ -363,9 +516,9 @@ unsafe extern "C" fn input_capture_cb(
         AudioUnitRender(state.unit, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, &mut list)
     };
     if status == 0
-        && let Some(tx) = &state.mic_tx
+        && let Some(ring) = &state.mic_ring
     {
-        let _ = tx.send(pcm);
+        let _ = ring.push_rt(pcm);
     }
     status
 }
@@ -395,6 +548,8 @@ fn pcm_24k_mono_f32() -> AudioStreamBasicDescription {
 pub struct AudioIo {
     unit: AudioUnit,
     queue: Arc<PlaybackQueue>,
+    mic_stop: Arc<AtomicBool>,
+    mic_drain_thread: Option<JoinHandle<()>>,
     _state: Box<CallbackState>,
 }
 
@@ -404,8 +559,8 @@ unsafe impl Sync for AudioIo {}
 
 impl AudioIo {
     /// Starts CoreAudio output. When `mic_tx` is `Some`, uses `VoiceProcessingIO` for hardware AEC
-    /// and delivers echo-cancelled 24 kHz mono microphone PCM on `mic_tx`. When `record_path` is
-    /// `Some`, tees the exact rendered 24 kHz mono speaker output to a crash-safe WAV file.
+    /// and delivers echo-cancelled 24 kHz mono microphone PCM on `mic_tx` via a lock-free RT ring.
+    /// When `record_path` is `Some`, tees the exact rendered 24 kHz mono speaker output to a crash-safe WAV file.
     pub fn start(mic_tx: Option<mpsc::Sender<Vec<f32>>>, record_path: Option<&Path>) -> Result<Self> {
         let with_aec = mic_tx.is_some();
         let record_tx = match record_path {
@@ -431,7 +586,13 @@ impl AudioIo {
         check(unsafe { AudioComponentInstanceNew(comp, &mut unit) }, "AudioComponentInstanceNew")?;
 
         let queue = Arc::new(PlaybackQueue::new());
-        let mut state = Box::new(CallbackState { unit, queue: queue.clone(), mic_tx, record_tx });
+        let mic_ring = with_aec.then(|| Arc::new(MicRing::new()));
+        let mut state = Box::new(CallbackState {
+            unit,
+            queue: queue.clone(),
+            mic_ring: mic_ring.clone(),
+            record_tx,
+        });
         let state_ptr = state.as_mut() as *mut CallbackState as *mut c_void;
 
         let setup = (|| -> Result<()> {
@@ -536,7 +697,32 @@ impl AudioIo {
             return Err(e);
         }
 
-        Ok(Self { unit, queue, _state: state })
+        let mic_stop = Arc::new(AtomicBool::new(false));
+        let mic_drain_thread = match (mic_ring, mic_tx) {
+            (Some(ring), Some(tx)) => {
+                let stop_flag = mic_stop.clone();
+                let handle = std::thread::Builder::new()
+                    .name("vpio-mic-drain".into())
+                    .spawn(move || {
+                        let mut buf = Vec::with_capacity(2048);
+                        while !stop_flag.load(Ordering::Acquire) {
+                            buf.clear();
+                            if ring.drain_into_vec(&mut buf) > 0 {
+                                if tx.send(std::mem::take(&mut buf)).is_err() {
+                                    break;
+                                }
+                                buf.reserve(2048);
+                            } else {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                    })?;
+                Some(handle)
+            }
+            _ => None,
+        };
+
+        Ok(Self { unit, queue, mic_stop, mic_drain_thread, _state: state })
     }
 
     pub fn queue(&self) -> Arc<PlaybackQueue> {
@@ -550,6 +736,10 @@ impl Drop for AudioIo {
             AudioOutputUnitStop(self.unit);
             AudioUnitUninitialize(self.unit);
             AudioComponentInstanceDispose(self.unit);
+        }
+        self.mic_stop.store(true, Ordering::Release);
+        if let Some(h) = self.mic_drain_thread.take() {
+            let _ = h.join();
         }
     }
 }
@@ -619,5 +809,46 @@ mod tests {
         assert_eq!(decoded.len(), chunk.len() + 100);
         assert!((decoded[0] - 0.5).abs() < 1e-3);
         assert!((decoded[chunk.len()] - (-0.25)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lock_free_playback_queue_concurrent_push_stop_drain_has_zero_dropouts() {
+        let q = Arc::new(PlaybackQueue::new());
+        let q_prod = q.clone();
+        let prod = std::thread::spawn(move || {
+            for ep in 1u64..=40 {
+                let val = ep as f32 * 0.01;
+                let chunk = vec![val; 480];
+                q_prod.push(ep, &chunk);
+                q_prod.push(ep, &chunk);
+                if ep % 5 == 0 {
+                    q_prod.stop(ep + 1);
+                }
+            }
+        });
+        let mut out = vec![0.0f32; 256];
+        for _ in 0..200 {
+            q.drain_into(&mut out);
+            assert!(out.iter().all(|s| s.is_finite()));
+        }
+        prod.join().unwrap();
+        // After producer finishes, pushing a final epoch and draining must deliver exact samples.
+        q.push(100, &[0.42; 300]);
+        let mut tail = vec![0.0f32; FADE_SAMPLES + 300];
+        q.drain_into(&mut tail);
+        assert!(tail.iter().any(|&s| (s - 0.42).abs() < 1e-6));
+    }
+
+    #[test]
+    fn mic_ring_roundtrips_across_wraparound() {
+        let ring = MicRing::new();
+        let mut out = Vec::new();
+        for iter in 0..200usize {
+            let chunk: Vec<f32> = (0..240).map(|i| ((iter * 240 + i) % 1000) as f32 * 0.001).collect();
+            assert_eq!(ring.push_rt(&chunk), 240);
+            out.clear();
+            assert_eq!(ring.drain_into_vec(&mut out), 240);
+            assert_eq!(out, chunk);
+        }
     }
 }

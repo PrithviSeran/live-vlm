@@ -149,13 +149,15 @@ impl LocalVoice {
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             let mut hdr = [0u8; 12];
+            let mut raw = Vec::<u8>::with_capacity(1920 * 4 * 12);
+            let mut pcm = Vec::<f32>::with_capacity(1920 * 12);
             while r.read_exact(&mut hdr).is_ok() {
                 let chunk_epoch = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
                 let n_samples = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
                 if n_samples == 0 {
                     continue;
                 }
-                let mut raw = vec![0u8; n_samples * 4];
+                raw.resize(n_samples * 4, 0);
                 if r.read_exact(&mut raw).is_err() {
                     break;
                 }
@@ -173,12 +175,8 @@ impl LocalVoice {
                 if chunk_epoch < ep_rx.load(Ordering::Acquire) {
                     continue;
                 }
-                let pcm: Vec<f32> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect();
+                pcm.clear();
+                pcm.extend(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)));
                 pb_rx.push(chunk_epoch, &pcm);
             }
         });
@@ -280,6 +278,26 @@ impl LocalVoice {
                 break;
             };
             self.dispatch_sentence(&mut st, &sentence);
+        }
+    }
+
+    /// Flushes any buffered speech immediately (e.g., right before executing `Out::Act` / `Out::Zoom`)
+    /// while keeping `in_turn = true` so subsequent text and `Out::End` still work cleanly.
+    pub fn flush_pending(&self) {
+        let mut st = self.state.lock().unwrap();
+        if !st.in_turn || st.suppress_dup || st.turn_buf.trim().is_empty() {
+            return;
+        }
+        loop {
+            let first_chunk = !st.started_speaking;
+            let Some(sentence) = take_ready_sentence(&mut st.turn_buf, first_chunk, false) else {
+                break;
+            };
+            self.dispatch_sentence(&mut st, &sentence);
+        }
+        let first_chunk = !st.started_speaking;
+        if let Some(rest) = take_ready_sentence(&mut st.turn_buf, first_chunk, true) {
+            self.dispatch_sentence(&mut st, &rest);
         }
     }
 
@@ -486,18 +504,26 @@ fn is_abbreviation_before_dot(before_dot: &str) -> bool {
     )
 }
 
+fn is_url_like_token(before_punct: &str) -> bool {
+    let token = before_punct.rsplit(char::is_whitespace).next().unwrap_or("");
+    token.contains("://") || token.contains('/')
+}
+
 /// Splits buffered `Out::Say` text into speech chunks for Pocket TTS:
 /// - **Before first dispatch (`first_chunk = true`):** low-latency start — dispatches on `.!?` with
-///   `>= 4` words (still coalescing tiny 1-3 word openers like `"Yep!"` or `"Got it."`), on `\n`,
-///   or on a clause break (`,` / `;` / `:` / `—`) once `>= 8` words are buffered.
+///   `>= 3` words (still coalescing tiny 1-2 word openers like `"Yep!"` or `"Got it."`), on `\n`,
+///   or on a clause break (`,` / `;` / `:` / `—`) once `>= 5` words are buffered. Allows `!`, `?`,
+///   and `—` at end-of-buffer without waiting for trailing whitespace (guarded against URL query
+///   strings like `https://example.com/search?q=1` and doubled punctuation like `?!`).
 /// - **After first dispatch (`first_chunk = false`):** batches follow-up sentences on `.!?` with
 ///   `>= 10` words (or `\n`) so prosody stays smooth while audio is already playing, AND also splits
 ///   long semicolon/comma-heavy clauses (`;` / `—` at `>= 10` words, `,` / `:` at `>= 20` words)
 ///   so Pocket TTS never receives >50-token single sentences where alignment degrades on dense numbers.
-/// - Requires whitespace after `.`, `!`, `?`, `,`, `;`, `:` (after skipping any immediate closing
-///   quote/bracket `"`, `'`, `”`, `’`, `)`, `]`) so streaming token boundaries never split decimals
-///   (`3.14`), grouped numbers (`1,000`), times (`3:30`), URLs (`https://...`), ellipses (`...`), or
-///   abbreviations (`Dr.`, `e.g.`). When a turn ends on `.`, `Out::End` flushes via `force_all = true`.
+/// - Requires whitespace after `.`, `,`, `;`, `:` (after skipping any immediate closing quote/bracket
+///   `"`, `'`, `”`, `’`, `)`, `]`) so streaming token boundaries never split decimals (`3.14`),
+///   grouped numbers (`1,000`), times (`3:30`), URLs (`https://...`), ellipses (`...`), or
+///   abbreviations (`Dr.`, `e.g.`). When a turn ends on `.` or triggers a tool call, `Out::End` /
+///   `flush_pending()` flushes via `force_all = true`.
 fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> Option<String> {
     if buf.trim().is_empty() {
         if force_all {
@@ -508,17 +534,15 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
     if force_all {
         return Some(std::mem::take(buf));
     }
-    let min_sent_words = if first_chunk { 4 } else { 10 };
+    let min_sent_words = if first_chunk { 3 } else { 10 };
     let split_at = buf.char_indices().find_map(|(idx, ch)| {
         let end = idx + ch.len_utf8();
         if ch == '\n' {
             return Some(end);
         }
         if ch == '—' {
-            let dash_words = if first_chunk { 8 } else { 10 };
-            return (buf[end..].chars().next().is_some()
-                && buf[..end].split_whitespace().count() >= dash_words)
-                .then_some(end);
+            let dash_words = if first_chunk { 5 } else { 10 };
+            return (buf[..end].split_whitespace().count() >= dash_words).then_some(end);
         }
         let is_sent = matches!(ch, '.' | '!' | '?');
         let is_semi = ch == ';';
@@ -532,6 +556,16 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
                 return None;
             }
         }
+        if matches!(ch, '!' | '?') {
+            // Wait for the final mark in repeated punctuation (`?!`, `!!`).
+            if buf[end..].starts_with(['!', '?']) {
+                return None;
+            }
+            // Never split inside a URL query string (`https://example.com/search?q=1`).
+            if ch == '?' && is_url_like_token(&buf[..idx]) {
+                return None;
+            }
+        }
         let mut split_end = end;
         for c in buf[end..].chars() {
             if matches!(c, '"' | '\'' | '”' | '’' | ')' | ']') {
@@ -540,14 +574,19 @@ fn take_ready_sentence(buf: &mut String, first_chunk: bool, force_all: bool) -> 
                 break;
             }
         }
-        let followed_by_ws = buf[split_end..].chars().next().is_some_and(char::is_whitespace);
-        if !followed_by_ws {
+        let next_ch = buf[split_end..].chars().next();
+        let boundary_ok = match next_ch {
+            Some(c) => c.is_whitespace(),
+            // `!` and `?` can dispatch immediately at end-of-buffer without waiting for a trailing space.
+            None => matches!(ch, '!' | '?'),
+        };
+        if !boundary_ok {
             return None;
         }
         let threshold = if is_sent {
             min_sent_words
         } else if first_chunk {
-            8
+            5
         } else if is_semi {
             10
         } else {
@@ -596,31 +635,44 @@ mod tests {
 
     #[test]
     fn first_sentence_dispatches_fast_while_coalescing_tiny_openers() {
-        // Tiny 1-word opener stays buffered until >=4 words reach sentence punctuation + whitespace.
+        // Tiny 1-2 word opener stays buffered until >=3 words reach sentence punctuation.
         let mut b = "Sure! ".to_string();
         assert_eq!(take_ready_sentence(&mut b, true, false), None);
 
-        b.push_str("Opening Settings now.");
-        // Still waiting for whitespace (or Out::End) so streaming decimals/ellipses aren't split mid-token.
-        assert_eq!(take_ready_sentence(&mut b, true, false), None);
-        b.push_str(" Want dark mode?");
+        // 3-word sentence ending in `.` still waits for trailing whitespace (or flush_pending/on_end)
+        // so streaming decimals/ellipses/abbreviations aren't split mid-token.
+        let mut three_dot = "Saturday is fixed.".to_string();
+        assert_eq!(take_ready_sentence(&mut three_dot, true, false), None);
+        three_dot.push_str(" Want anything else?");
         assert_eq!(
-            take_ready_sentence(&mut b, true, false),
-            Some("Sure! Opening Settings now.".to_string())
+            take_ready_sentence(&mut three_dot, true, false),
+            Some("Saturday is fixed.".to_string())
         );
 
-        // Long run-on opening clause splits on comma/semicolon/colon once >=8 words + whitespace buffered.
-        let mut clause = "I am checking the Safari window on screen right now, and then I will click settings.".to_string();
+        // `!` and `?` dispatch immediately at >=3 words WITHOUT waiting for trailing whitespace.
+        let mut bang = "Opening Settings now!".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut bang, true, false),
+            Some("Opening Settings now!".to_string())
+        );
+        let mut qmark = "Want dark mode?".to_string();
+        assert_eq!(
+            take_ready_sentence(&mut qmark, true, false),
+            Some("Want dark mode?".to_string())
+        );
+
+        // Opening clause splits on comma/semicolon/colon once >=5 words + whitespace buffered.
+        let mut clause = "I am checking Safari now, and then I will click settings.".to_string();
         assert_eq!(
             take_ready_sentence(&mut clause, true, false),
-            Some("I am checking the Safari window on screen right now,".to_string())
+            Some("I am checking Safari now,".to_string())
         );
 
-        // Em-dash splits even without trailing whitespace once >=8 words and next char is present.
-        let mut dash = "I am checking the Safari window on screen right now—let me click it.".to_string();
+        // Em-dash splits immediately at >=5 words even at end-of-buffer (no trailing whitespace needed).
+        let mut dash = "I am checking Safari now—".to_string();
         assert_eq!(
             take_ready_sentence(&mut dash, true, false),
-            Some("I am checking the Safari window on screen right now—".to_string())
+            Some("I am checking Safari now—".to_string())
         );
 
         // Newline always dispatches immediately.
@@ -669,10 +721,15 @@ mod tests {
             vec!["Your next calendar meeting is scheduled right at 3:30 pm today."]
         );
 
-        // URL `https://example.com` with >=8 words before colon/dot
+        // URL `https://example.com/search?q=1` with >=5 words before colon/dot/question-mark
         assert_eq!(
-            stream_all(&["I am opening the webpage located directly at https:", "//example.", "com right now."]),
-            vec!["I am opening the webpage located directly at https://example.com right now."]
+            stream_all(&[
+                "I am opening the webpage at https:",
+                "//example.",
+                "com/search?",
+                "q=1 right now.",
+            ]),
+            vec!["I am opening the webpage at https://example.com/search?q=1 right now."]
         );
 
         // Abbreviation `Dr. Smith`
@@ -802,5 +859,39 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert_eq!(all[2]["cmd"], "say");
         assert_eq!(all[2]["text"], "I can help you with that right now.");
+    }
+
+    #[test]
+    fn flush_pending_dispatches_before_tool_call_and_keeps_turn_open() {
+        let (lv, sink) = make_test_voice();
+
+        // Single sentence ending with `.` (no trailing space, as when followed by `<tool_call>`).
+        lv.on_say("Opening Settings now.");
+        assert_eq!(cmds(&sink).len(), 0, "dot without trailing space stays buffered until flush");
+
+        // Tool call arrives -> flush_pending dispatches immediately while keeping `in_turn = true`.
+        lv.flush_pending();
+        let sent1 = cmds(&sink);
+        assert_eq!(sent1.len(), 1);
+        assert_eq!(sent1[0]["cmd"], "say");
+        assert_eq!(sent1[0]["text"], "Opening Settings now.");
+
+        // Calling flush_pending again with nothing buffered is a clean no-op.
+        lv.flush_pending();
+        assert_eq!(cmds(&sink).len(), 1);
+
+        // Follow-up speech in the same turn + Out::End still dispatches cleanly and records full_turn.
+        lv.on_say(" All set!");
+        lv.on_end();
+        let sent2 = cmds(&sink);
+        assert_eq!(sent2.len(), 2);
+        assert_eq!(sent2[1]["text"], "All set!");
+
+        // Back-to-back verbatim duplicate of the full combined turn is still suppressed.
+        lv.on_say("Opening Settings now.");
+        lv.flush_pending();
+        lv.on_say(" All set!");
+        lv.on_end();
+        assert_eq!(cmds(&sink).len(), 2, "full_turn dup guard preserved across flush_pending");
     }
 }
