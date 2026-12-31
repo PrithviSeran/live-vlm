@@ -1212,6 +1212,10 @@ impl<M: Mind> Stream<M> {
     /// Passively ingests a single video/gameplay frame directly through `Diff` + `Region Crops` + `encode` + `read`
     /// without triggering an assistant opening (used by multi-frame video clip evaluations).
     pub fn ingest_video_frame(&mut self, mut frame: Frame, now: f64) -> Result<()> {
+        // Never inject `<|im_start|>user` visual tokens while an assistant turn is open.
+        if self.turn.is_some() {
+            return Ok(());
+        }
         self.clear_pending_zooms(true);
         // Flush any pending tool results before inserting `<|im_start|>user` visual tokens so Qwen4 chat order holds.
         if !self.results.is_empty() && !self.hearing {

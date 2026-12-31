@@ -486,15 +486,16 @@ impl CudaBatchDecodePlan {
         let cublas = shared.cublas.lock().unwrap_or_else(|e| e.into_inner());
         cublas.set_stream(raw_stream)?;
 
-        let gemm = |x: u64, w: u64, y: u64, m_rows: usize, n_cols: usize, k_dim: usize, trans_w: bool| -> Result<()> {
-            cublas.gemm(c_int::from(trans_w), x, w, y, m_rows, n_cols, k_dim, dtype)
-        };
+        let exec_res: Result<CudaGraphExec> = (|| {
+            let gemm = |x: u64, w: u64, y: u64, m_rows: usize, n_cols: usize, k_dim: usize, trans_w: bool| -> Result<()> {
+                cublas.gemm(c_int::from(trans_w), x, w, y, m_rows, n_cols, k_dim, dtype)
+            };
 
-        let linear_nk = |x: u64, w_nk: u64, y: u64, n_out: usize, k_in: usize| -> Result<()> {
-            cublas.linear_nk(x, w_nk, y, batch_b, n_out, k_in, dtype, raw_stream)
-        };
+            let linear_nk = |x: u64, w_nk: u64, y: u64, n_out: usize, k_in: usize| -> Result<()> {
+                cublas.linear_nk(x, w_nk, y, batch_b, n_out, k_in, dtype, raw_stream)
+            };
 
-        {
+            {
             let mut warmed_ng = false;
             let mut warmed_rec = false;
             let mut warmed_attn = false;
@@ -839,10 +840,13 @@ impl CudaBatchDecodePlan {
                 }
             };
             check_cuda(rc_am, "batch verify_argmax_v")
-        })?;
-        cublas.set_stream(stream_ptr(&default_stream))?;
+            })
+        })();
+        let rebind_res = cublas.set_stream(stream_ptr(&default_stream));
         drop(cublas);
         drop(cap_stream);
+        let exec = exec_res?;
+        rebind_res?;
 
         let keep_ngram_gpu: Vec<NgramGpuPtrs> =
             pinned.layers.into_iter().filter_map(|l| l.ngram.and_then(|n| n.gpu)).collect();

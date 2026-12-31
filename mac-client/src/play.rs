@@ -171,9 +171,15 @@ impl PlaybackQueue {
         // Safety: exclusively owned while `consumer_busy` is true.
         let cs = unsafe { &mut *self.consumer.get() };
 
-        // Load `cut_pos` before `write_pos` so `w >= cut` always holds.
-        let cut = self.cut_pos.load(Ordering::Acquire);
-        let w = self.write_pos.load(Ordering::Acquire).max(cut);
+        // Load `cut_pos` before `write_pos`, then re-check `cut_pos` once so a concurrent
+        // `stop()` takes effect in the same CoreAudio callback rather than 1 buffer late.
+        let mut cut = self.cut_pos.load(Ordering::Acquire);
+        let mut w = self.write_pos.load(Ordering::Acquire).max(cut);
+        let cut2 = self.cut_pos.load(Ordering::Acquire);
+        if cut2 != cut {
+            cut = cut2;
+            w = w.max(cut);
+        }
         let mut r = self.read_pos.load(Ordering::Relaxed);
 
         if cut > r {

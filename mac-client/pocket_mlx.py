@@ -67,13 +67,14 @@ WARMUP_MEDIUM = (
 
 # 24 kHz conservative silence-trimming constants.
 SAMPLE_RATE = 24000
-TRIM_RMS_DBFS = -45.0
-TRIM_RMS_THRESH = 10.0 ** (TRIM_RMS_DBFS / 20.0)  # ~0.0056234
+TRIM_RMS_DBFS = -50.0
+TRIM_RMS_THRESH = 10.0 ** (TRIM_RMS_DBFS / 20.0)  # ~0.0031623
 TRIM_WIN_SAMPLES = 120          # 5 ms analysis window
 TRIM_HOP_SAMPLES = 60           # 2.5 ms step for tight onset/offset precision
-LEAD_PREROLL_SAMPLES = 600      # 25 ms pre-roll before first -45 dBFS speech window
-LEAD_FADE_IN_SAMPLES = 192      # 8 ms cosine fade-in (finishes 17 ms before speech energy)
-TAIL_KEEP_SAMPLES = 1080        # 45 ms natural decay after last -45 dBFS speech window
+LEAD_PREROLL_SAMPLES = 840      # 35 ms pre-roll before first -50 dBFS speech window
+MAX_LEAD_TRIM_SAMPLES = 9600    # 400 ms hard cap on trimmed leading silence (protects quiet speech)
+LEAD_FADE_IN_SAMPLES = 192      # 8 ms cosine fade-in (finishes 27 ms before speech energy)
+TAIL_KEEP_SAMPLES = 1080        # 45 ms natural decay after last -50 dBFS speech window
 TAIL_FADE_OUT_SAMPLES = 240     # 10 ms cosine fade-out to exact 0.0
 QUANT_GROUP_SIZE = 64
 
@@ -268,28 +269,40 @@ def apply_cosine_fade_out(pcm: np.ndarray, n_samples: int = TAIL_FADE_OUT_SAMPLE
 def process_leading_frame(
     lead_buf: np.ndarray,
     frame: np.ndarray,
-    dropped_any: bool,
-) -> Tuple[Optional[np.ndarray], np.ndarray, bool, bool]:
-    """Buffers leading dead silence (`RMS < -45 dBFS` in 5 ms windows) until speech onset is found.
-    Always retains `>= 25 ms` pre-roll + `8 ms` cosine fade-in before the first speech energy so
-    initial plosives/consonants (`p/t/k/s/th`) are never clipped.
+    dropped_samples: int,
+) -> Tuple[Optional[np.ndarray], np.ndarray, bool, int]:
+    """Buffers leading dead silence (`RMS < -50 dBFS` in 5 ms windows) until speech onset is found.
+    Always retains `>= 35 ms` pre-roll + `8 ms` cosine fade-in before the first speech energy and
+    caps total trimmed leading silence at `400 ms` so quiet speech or long unvoiced consonants
+    (`p/t/k/s/f/th`) are never clipped or silently dropped.
 
-    Returns `(emitted_or_none, next_lead_buf, onset_found, dropped_any)`.
+    Returns `(emitted_or_none, next_lead_buf, onset_found, next_dropped_samples)`.
     """
     combined = frame if lead_buf.size == 0 else np.concatenate((lead_buf, frame))
     onset = find_speech_onset(combined)
     if onset is None:
-        if combined.size > LEAD_PREROLL_SAMPLES:
-            return None, combined[-LEAD_PREROLL_SAMPLES:].copy(), False, True
-        return None, combined, False, dropped_any
+        excess = max(0, combined.size - LEAD_PREROLL_SAMPLES)
+        if dropped_samples + excess >= MAX_LEAD_TRIM_SAMPLES:
+            # Cap leading silence trim at MAX_LEAD_TRIM_SAMPLES and pass through remaining audio.
+            trim_now = max(0, min(excess, MAX_LEAD_TRIM_SAMPLES - dropped_samples))
+            trimmed = combined[trim_now:].copy()
+            total_dropped = dropped_samples + trim_now
+            if total_dropped > 0 or trimmed.size >= LEAD_FADE_IN_SAMPLES:
+                trimmed = apply_cosine_fade_in(trimmed, LEAD_FADE_IN_SAMPLES)
+            return trimmed, np.empty(0, dtype=np.float32), True, total_dropped
+        if excess > 0:
+            return None, combined[-LEAD_PREROLL_SAMPLES:].copy(), False, dropped_samples + excess
+        return None, combined, False, dropped_samples
 
     keep_start = max(0, onset - LEAD_PREROLL_SAMPLES)
+    max_additional = max(0, MAX_LEAD_TRIM_SAMPLES - dropped_samples)
+    keep_start = min(keep_start, max_additional)
     trimmed = combined[keep_start:].copy()
-    did_trim = dropped_any or keep_start > 0
+    total_dropped = dropped_samples + keep_start
     # Apply 8 ms cosine fade-in whenever leading silence was trimmed or >= 8 ms of quiet pre-roll precedes onset.
-    if did_trim or onset >= LEAD_FADE_IN_SAMPLES:
+    if total_dropped > 0 or onset >= LEAD_FADE_IN_SAMPLES:
         trimmed = apply_cosine_fade_in(trimmed, LEAD_FADE_IN_SAMPLES)
-    return trimmed, np.empty(0, dtype=np.float32), True, did_trim
+    return trimmed, np.empty(0, dtype=np.float32), True, total_dropped
 
 
 def trim_eos_tail(tail_pcm: np.ndarray, last_emitted_sample: float) -> Tuple[np.ndarray, int]:
@@ -547,18 +560,18 @@ def synthesize_clauses_stream(
 
         lead_buf = np.empty(0, dtype=np.float32)
         onset_found = False
-        dropped_any = False
+        dropped_samples = 0
         post_eos_frames: list[np.ndarray] = []
         sent_started = False
 
         def flush_sentence_tail() -> Optional[np.ndarray]:
-            nonlocal lead_buf, onset_found, dropped_any, post_eos_frames, last_sample, emitted_any, trailing_silence
+            nonlocal lead_buf, onset_found, dropped_samples, post_eos_frames, last_sample, emitted_any, trailing_silence
             if cancelled_fn():
                 lead_buf = np.empty(0, dtype=np.float32)
                 post_eos_frames.clear()
                 return None
 
-            # If a sentence never crossed -45 dBFS (e.g. very soft whisper), flush what remains in lead_buf + post_eos.
+            # If a sentence never crossed -50 dBFS (e.g. very soft whisper), flush what remains in lead_buf + post_eos.
             if not onset_found:
                 parts = []
                 if lead_buf.size > 0:
@@ -571,9 +584,9 @@ def synthesize_clauses_stream(
                 all_pcm = np.concatenate(parts)
                 onset = find_speech_onset(all_pcm)
                 if onset is not None:
-                    keep_start = max(0, onset - LEAD_PREROLL_SAMPLES)
+                    keep_start = min(max(0, onset - LEAD_PREROLL_SAMPLES), max(0, MAX_LEAD_TRIM_SAMPLES - dropped_samples))
                     all_pcm = all_pcm[keep_start:].copy()
-                    if keep_start > 0 or dropped_any or onset >= LEAD_FADE_IN_SAMPLES:
+                    if keep_start > 0 or dropped_samples > 0 or onset >= LEAD_FADE_IN_SAMPLES:
                         all_pcm = apply_cosine_fade_in(all_pcm, LEAD_FADE_IN_SAMPLES)
                 tail_out, tail_sil = trim_eos_tail(all_pcm, last_sample)
                 if tail_out.size > 0:
@@ -607,7 +620,7 @@ def synthesize_clauses_stream(
                         yield flushed
                     lead_buf = np.empty(0, dtype=np.float32)
                     onset_found = False
-                    dropped_any = False
+                    dropped_samples = 0
                     post_eos_frames.clear()
                 sent_started = True
 
@@ -619,8 +632,8 @@ def synthesize_clauses_stream(
                 if is_post_eos:
                     if not onset_found:
                         # Still scan post-EOS in case a super-short word's speech started right at EOS.
-                        emitted, lead_buf, onset_found, dropped_any = process_leading_frame(
-                            lead_buf, pcm, dropped_any
+                        emitted, lead_buf, onset_found, dropped_samples = process_leading_frame(
+                            lead_buf, pcm, dropped_samples
                         )
                         if emitted is not None and emitted.size > 0:
                             post_eos_frames.append(emitted)
@@ -629,8 +642,8 @@ def synthesize_clauses_stream(
                     continue
 
                 if not onset_found:
-                    emitted, lead_buf, onset_found, dropped_any = process_leading_frame(
-                        lead_buf, pcm, dropped_any
+                    emitted, lead_buf, onset_found, dropped_samples = process_leading_frame(
+                        lead_buf, pcm, dropped_samples
                     )
                     if emitted is not None and emitted.size > 0:
                         last_sample = float(emitted[-1])

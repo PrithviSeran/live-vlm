@@ -105,6 +105,7 @@ unsafe extern "C" {
     fn qwen4_cuda_stream_destroy(stream: *mut c_void) -> c_int;
 
     fn qwen4_cublas_create(out_handle: *mut *mut c_void, workspace: *mut c_void, ws_bytes: usize, stream: *mut c_void) -> c_int;
+    fn qwen4_cublas_set_stream(handle: *mut c_void, stream: *mut c_void) -> c_int;
     fn qwen4_cublas_destroy(handle: *mut c_void) -> c_int;
     fn qwen4_cublas_gemm(
         handle: *mut c_void, trans_w: c_int, x: *const c_void, w: *const c_void, y: *mut c_void,
@@ -380,6 +381,10 @@ impl CublasHandle {
             "qwen4_cublas_create",
         )?;
         Ok(Self(handle))
+    }
+
+    fn set_stream(&self, stream: *mut c_void) -> Result<()> {
+        check_cublas(unsafe { qwen4_cublas_set_stream(self.0, stream) }, "qwen4_cublas_set_stream")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,8 +1054,21 @@ impl SttLmCudaGraph {
         let p_gated = alloc_u8(&mut scratch_u8, batch_b * spec.hidden * dt_b)?;
         let p_extra2 = alloc_u8(&mut scratch_u8, batch_b * spec.extra_dim * dt_b)?;
 
-        let needs_cublas = dtype != DType::BF16
-            || !(spec.d_model.is_multiple_of(8) && spec.hidden.is_multiple_of(8));
+        let all_bf16_gemv_aligned = dtype == DType::BF16
+            && spec.d_model.is_multiple_of(8)
+            && spec.hidden.is_multiple_of(8)
+            && (p_h & 15) == 0
+            && (p_attn & 15) == 0
+            && (p_gated & 15) == 0
+            && (p_text_linear & 15) == 0
+            && (p_extra_head & 15) == 0
+            && layers.iter().all(|l| {
+                (l.in_proj & 15) == 0
+                    && (l.out_proj & 15) == 0
+                    && (l.gate_up & 15) == 0
+                    && (l.down & 15) == 0
+            });
+        let needs_cublas = !all_bf16_gemv_aligned;
         let p_cublas_ws = if needs_cublas {
             alloc_u8(&mut scratch_u8, CUBLAS_WORKSPACE_BYTES)?
         } else {
@@ -1093,22 +1111,23 @@ impl SttLmCudaGraph {
             }
         };
 
-        // Warm up cuBLAS shapes once before capture if F32 path is active.
-        if cublas.is_some() {
-            linear_nk(p_h, layers[0].in_proj, p_qkv, 3 * spec.d_model, spec.d_model)?;
-            linear_nk(p_attn, layers[0].out_proj, p_proj, spec.d_model, spec.d_model)?;
-            linear_nk(p_h, layers[0].gate_up, p_gu, 2 * spec.hidden, spec.d_model)?;
-            linear_nk(p_gated, layers[0].down, p_proj, spec.d_model, spec.hidden)?;
-            linear_nk(p_h, p_text_linear, p_logits, spec.text_vocab, spec.d_model)?;
-            linear_nk(p_h, p_extra_head, p_extra2, spec.extra_dim, spec.d_model)?;
-            cap_stream.sync("stt_lm cublas warmup")?;
-        }
+        let exec_res = (|| -> Result<CudaGraphExec> {
+            // Warm up cuBLAS shapes once before capture if F32 or unaligned fallback path is active.
+            if cublas.is_some() {
+                linear_nk(p_h, layers[0].in_proj, p_qkv, 3 * spec.d_model, spec.d_model)?;
+                linear_nk(p_attn, layers[0].out_proj, p_proj, spec.d_model, spec.d_model)?;
+                linear_nk(p_h, layers[0].gate_up, p_gu, 2 * spec.hidden, spec.d_model)?;
+                linear_nk(p_gated, layers[0].down, p_proj, spec.d_model, spec.hidden)?;
+                linear_nk(p_h, p_text_linear, p_logits, spec.text_vocab, spec.d_model)?;
+                linear_nk(p_h, p_extra_head, p_extra2, spec.extra_dim, spec.d_model)?;
+                cap_stream.sync("stt_lm cublas warmup")?;
+            }
 
-        let text_emb_vocab = spec.text_emb.dim(0)?;
-        let scale = (spec.head_dim as f32).powf(-0.5);
-        let eps = 1e-8f32;
+            let text_emb_vocab = spec.text_emb.dim(0)?;
+            let scale = (spec.head_dim as f32).powf(-0.5);
+            let eps = 1e-8f32;
 
-        let exec = CudaGraphExec::capture(raw_stream, &format!("stt_lm_b{batch_b}"), || {
+            CudaGraphExec::capture(raw_stream, &format!("stt_lm_b{batch_b}"), || {
             // 1. Embed sum (reads dev_text_tok if chained, else params.text_tok)
             let rc = unsafe {
                 match dtype {
@@ -1289,7 +1308,13 @@ impl SttLmCudaGraph {
                 unsafe { stt_lm_advance_params(p_params as *mut c_void, batch_b as c_int, spec.context as c_int, raw_stream) },
                 "stt_lm_advance_params",
             )
-        })?;
+            })
+        })();
+        if let Some(cb) = &cublas {
+            let _ = cb.set_stream(stream_ptr(&def_stream));
+        }
+        drop(cap_stream);
+        let exec = exec_res?;
 
         Ok(Self {
             dev: dev.clone(),

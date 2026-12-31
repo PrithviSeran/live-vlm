@@ -233,6 +233,18 @@ impl Mind for Real {
         self.session.release_snapshot(mark);
     }
 
+    fn supports_deferred_unread(&self) -> bool {
+        true
+    }
+
+    fn discard_unread(&mut self) {
+        self.session.discard_unread();
+    }
+
+    fn mark_before_unread(&mut self) -> SnapshotId {
+        self.session.snapshot_before_unread()
+    }
+
     fn back(&mut self, to: SnapshotId) -> Result<()> {
         self.session.rollback(to)
     }

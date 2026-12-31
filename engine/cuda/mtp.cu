@@ -749,7 +749,7 @@ __global__ void verify_attn_union_groups_kernel(
     int v_tokens
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    if (v_tokens <= 1 || v_tokens > 4 || group < v_tokens) return;
+    if (v_tokens <= 1 || v_tokens > 4 || group < v_tokens || max_groups <= 0) return;
     const int past_len = params->past_len;
     const int complete_min = (past_len + 1) / group;
     if (complete_min <= max_groups) return;
@@ -817,7 +817,7 @@ __global__ void verify_attn_sparse_splitk_v_kernel(
     const int complete_max = kv_len_max / group;
     const bool dense_shared = (complete_max <= max_groups) && (v_tokens <= 4);
     const bool sparse_union = !dense_shared && (v_tokens > 1) && (v_tokens <= 4)
-        && (group >= v_tokens) && (complete_min > max_groups) && (union_buf != nullptr);
+        && (group >= v_tokens) && (max_groups > 0) && (complete_min > max_groups) && (union_buf != nullptr);
 
     const int share = heads / kv_heads;
     const int warp = threadIdx.x >> 5;
@@ -3314,7 +3314,7 @@ int launch_verify_attn_v(
     QWEN4_CUDA_CHECK_LAST();
 
     // Reuse dead `scratch_scores` (v_tokens * score_stride >= 1 + v_tokens * max_groups) for sorted group union.
-    uint32_t* union_buf = (v_tokens > 1 && v_tokens <= 4 && group >= v_tokens && score_stride > max_groups)
+    uint32_t* union_buf = (v_tokens > 1 && v_tokens <= 4 && group >= v_tokens && max_groups > 0 && score_stride > max_groups)
         ? reinterpret_cast<uint32_t*>(scratch_scores)
         : nullptr;
     if (union_buf != nullptr) {

@@ -479,6 +479,7 @@ __global__ void vit_flash_attn_bf16_kernel(
                 float& dst_o = s_o[(qm + r) * dim_pad + d0 + c];
                 dst_o = fmaf(dst_o, s_alpha[qm + r], wpv[idx]);
             }
+            __syncwarp();
         }
         __syncthreads();
     }

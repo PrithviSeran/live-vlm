@@ -396,11 +396,13 @@ pub async fn spawn_wss_server(
                     SchedCmd::Deliver { slot_id, conn_id, event, now_s, active_app } => {
                         if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
                             if matches!(event, Event::Typed(_) | Event::Heard(_))
-                                && let Some(c) = conns.get(&slot_id)
-                                && c.voice_mode.load(Ordering::Acquire)
+                                && let Some(c) = conns.get_mut(&slot_id)
                             {
-                                let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                                let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                                c.interject_until_ms = 0;
+                                if c.voice_mode.load(Ordering::Acquire) {
+                                    let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                                }
                             }
                             let _ = scheduler.deliver(slot_id, event, now, now_s, active_app);
                         }

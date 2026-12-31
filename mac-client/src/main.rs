@@ -169,7 +169,7 @@ fn main() -> Result<()> {
         "test" => Arc::new(TestScreen::start(start, Made::Quiet)),
         "busy" => Arc::new(TestScreen::start(start, Made::Busy)),
         "scroll" => Arc::new(TestScreen::start(start, Made::Scroll)),
-        "screen" => Arc::new(Screen::start(start, display, max_width, sc_mic)?),
+        "screen" => Arc::new(Screen::start_with_fps(start, display, max_width, fps, sc_mic)?),
         other => bail!("unknown source {other}"),
     };
     if let Some(file) = measure {
@@ -222,7 +222,7 @@ fn main() -> Result<()> {
             if let Some(lv) = &l.local_voice {
                 lv.clear_dup_guard();
             }
-            let _ = l.writer.send_msg(&ToEngine::CanvasEvent { at, id, event, data }, &[]);
+            let _ = l.writer.send_priority_msg(&ToEngine::CanvasEvent { at, id, event, data }, &[]);
         })?;
         let (pic, cap) = *line.dims.lock().unwrap();
         let _ = overlay.update_dims(pic, cap, (width, height));
@@ -235,15 +235,15 @@ fn main() -> Result<()> {
         bail!("the engine did not start by saying it is ready");
     }
     if line.local_voice.is_some() {
-        line.writer.send_msg(&ToEngine::VoiceMode { enabled: true }, &[])?;
+        line.writer.send_priority_msg(&ToEngine::VoiceMode { enabled: true }, &[])?;
     }
     if enable_canvas {
-        line.writer.send_msg(&ToEngine::CanvasMode { enabled: true }, &[])?;
+        line.writer.send_priority_msg(&ToEngine::CanvasMode { enabled: true }, &[])?;
     }
     if line.is_screen {
-        line.writer.send_msg(&ToEngine::NativeZoom { enabled: true }, &[])?;
+        line.writer.send_priority_msg(&ToEngine::NativeZoom { enabled: true }, &[])?;
     }
-    line.writer.send_msg(&ToEngine::Clock { at: line.now() }, &[])?;
+    line.writer.send_priority_msg(&ToEngine::Clock { at: line.now() }, &[])?;
 
     let disconnected = Arc::new(AtomicBool::new(false));
     let l = line.clone();

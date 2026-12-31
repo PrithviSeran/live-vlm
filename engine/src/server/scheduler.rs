@@ -383,6 +383,8 @@ struct Slot {
 #[cfg(feature = "cuda")]
 struct BatchPlanBank {
     layout: Arc<CudaStateLayout>,
+    max_bucket: usize,
+    shared: Option<Arc<crate::cuda::batch::BatchSharedResources>>,
     plan_2: Option<CudaBatchDecodePlan>,
     plan_4: Option<CudaBatchDecodePlan>,
     plan_6: Option<CudaBatchDecodePlan>,
@@ -391,14 +393,36 @@ struct BatchPlanBank {
 
 #[cfg(feature = "cuda")]
 impl BatchPlanBank {
-    fn new(layout: Arc<CudaStateLayout>) -> Self {
-        Self { layout, plan_2: None, plan_4: None, plan_6: None, plan_8: None }
+    fn new(layout: Arc<CudaStateLayout>, max_slots: usize) -> Self {
+        let max_bucket = crate::cuda::batch::CudaBatchPlanBank::bucket_for(
+            max_slots.clamp(2, crate::cuda::batch::BATCH_MAX_B),
+        );
+        Self {
+            layout,
+            max_bucket,
+            shared: None,
+            plan_2: None,
+            plan_4: None,
+            plan_6: None,
+            plan_8: None,
+        }
     }
 
-    /// Returns a batch decode plan for `needed` lanes, capturing lazily only when missing.
+    fn ensure_shared(&mut self, model: &Model) -> Result<Arc<crate::cuda::batch::BatchSharedResources>> {
+        if let Some(s) = &self.shared {
+            return Ok(Arc::clone(s));
+        }
+        let s = model.build_batch_shared_resources(&self.layout, self.max_bucket)?;
+        self.shared = Some(Arc::clone(&s));
+        Ok(s)
+    }
+
+    /// Returns a batch decode plan for `needed` lanes, capturing lazily only when missing
+    /// and sharing ONE `BatchSharedResources` across `B ∈ {2, 4, 6, 8}` (~250-360 MiB VRAM saved).
     /// Deliberately does NOT hot-rebuild an already-captured plan mid-decode when `--ngram-gpu-async`
     /// finishes uploading; stale plans are upgraded on an idle tick via `upgrade_one_stale_plan()`.
     fn ensure_plan(&mut self, model: &Model, needed: usize) -> Result<&mut CudaBatchDecodePlan> {
+        let shared = self.ensure_shared(model)?;
         let (bucket, slot) = if needed <= 2 {
             (2usize, &mut self.plan_2)
         } else if needed <= 4 {
@@ -409,7 +433,7 @@ impl BatchPlanBank {
             (8usize, &mut self.plan_8)
         };
         if slot.is_none() {
-            *slot = Some(model.build_batch_decode_plan(&self.layout, bucket)?);
+            *slot = Some(model.build_batch_decode_plan_shared(&self.layout, bucket, shared)?);
         }
         Ok(slot.as_mut().expect("batch plan built"))
     }
@@ -418,18 +442,26 @@ impl BatchPlanBank {
     /// (invoked only on idle ticks between turns so active decoding never freezes for 150-300 ms).
     fn upgrade_one_stale_plan(&mut self, model: &Model) -> Result<bool> {
         let want_ng = model.ngram_gpu_ready();
-        for (bucket, slot) in [
-            (2usize, &mut self.plan_2),
-            (4usize, &mut self.plan_4),
-            (6usize, &mut self.plan_6),
-            (8usize, &mut self.plan_8),
-        ] {
-            if slot.as_ref().is_some_and(|p| p.has_ngram_gpu() != want_ng) {
-                *slot = Some(model.build_batch_decode_plan(&self.layout, bucket)?);
-                return Ok(true);
-            }
+        let stale_bucket = [
+            (2usize, self.plan_2.as_ref()),
+            (4usize, self.plan_4.as_ref()),
+            (6usize, self.plan_6.as_ref()),
+            (8usize, self.plan_8.as_ref()),
+        ]
+        .into_iter()
+        .find_map(|(b, p)| p.is_some_and(|plan| plan.has_ngram_gpu() != want_ng).then_some(b));
+        let Some(bucket) = stale_bucket else {
+            return Ok(false);
+        };
+        let shared = self.ensure_shared(model)?;
+        let rebuilt = model.build_batch_decode_plan_shared(&self.layout, bucket, shared)?;
+        match bucket {
+            2 => self.plan_2 = Some(rebuilt),
+            4 => self.plan_4 = Some(rebuilt),
+            6 => self.plan_6 = Some(rebuilt),
+            _ => self.plan_8 = Some(rebuilt),
         }
-        Ok(false)
+        Ok(true)
     }
 }
 
@@ -489,7 +521,7 @@ impl MultiUserScheduler {
         }
 
         #[cfg(feature = "cuda")]
-        let batch_plans = cuda_layout.map(BatchPlanBank::new);
+        let batch_plans = cuda_layout.map(|l| BatchPlanBank::new(l, cfg.max_slots));
 
         Ok(Self {
             model,
@@ -541,22 +573,20 @@ impl MultiUserScheduler {
         Ok(())
     }
 
-    /// Pre-captures `CudaBatchDecodePlan` for `B = 2, 4` (and `8` if `max_slots >= 5`) and prefills
-    /// the shared system-prompt template during `--prewarm`.
+    /// Pre-captures `CudaBatchDecodePlan` for all active buckets (`B ∈ {2, 4, 6, 8}` up to
+    /// `max_slots`) sharing one `BatchSharedResources`, and prefills the shared system-prompt
+    /// template during `--prewarm`.
     pub fn prewarm_batch_plans(&mut self) -> Result<()> {
         self.prewarm_system_template()?;
         #[cfg(feature = "cuda")]
         if self.model.can_use_cuda_graph()
+            && self.cfg.max_slots >= 2
             && let Some(bank) = self.batch_plans.as_mut()
         {
-            if self.cfg.max_slots >= 2 {
-                let _ = bank.ensure_plan(&self.model, 2)?;
-            }
-            if self.cfg.max_slots >= 3 {
-                let _ = bank.ensure_plan(&self.model, 4)?;
-            }
-            if self.cfg.max_slots >= 5 {
-                let _ = bank.ensure_plan(&self.model, 8)?;
+            for b in crate::cuda::batch::BATCH_BUCKETS {
+                if b <= bank.max_bucket {
+                    let _ = bank.ensure_plan(&self.model, b)?;
+                }
             }
         }
         Ok(())
@@ -651,9 +681,15 @@ impl MultiUserScheduler {
         let template = self.system_template.as_ref().expect("system_template prewarmed");
         let slot = &mut self.slots[slot_idx];
         let id = slot.id;
-        let mut session = slot.parked.take().expect("Free slot must hold parked Session");
         self.next_seed = self.next_seed.wrapping_add(1);
-        session.copy_prefix_from(template, self.next_seed)?;
+        {
+            let parked = slot.parked.as_mut().expect("Free slot must hold parked Session");
+            parked.copy_prefix_from(template, self.next_seed)?;
+            if self.cfg.settings.compact_idle_tokens > 0 || self.cfg.settings.compact_hard_tokens > 0 {
+                parked.set_base()?;
+            }
+        }
+        let session = slot.parked.take().expect("Free slot must hold parked Session");
         let mind = SlotMind::new(
             session,
             self.cfg.pick,
@@ -760,6 +796,9 @@ impl MultiUserScheduler {
         let Some(stream) = slot.stream.as_mut() else {
             return Ok(());
         };
+        if stream.writing() || stream.mind_mut().has_pending_prefill() {
+            return Ok(());
+        }
         stream.mind_mut().set_chunked_prefill(chunked);
         stream.ingest_video_frame(frame, now_s)
     }

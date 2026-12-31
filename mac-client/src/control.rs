@@ -938,10 +938,11 @@ impl ControlDaemon {
         let sc_mic = (cfg.mic && is_screen && !vpio_mic_active).then(|| sound_tx.clone());
         let (source, screen_arc): (Arc<dyn Source + Send + Sync>, Option<Arc<Screen>>) = match cfg.source.as_str() {
             "screen" => {
-                let s = Arc::new(Screen::start_with_excluded(
+                let s = Arc::new(Screen::start_with_excluded_fps(
                     start,
                     cfg.display,
                     cfg.max_width,
+                    cfg.fps,
                     sc_mic,
                     &cfg.excluded_app_pids,
                     &self.excluded_window_ids,
@@ -996,7 +997,7 @@ impl ControlDaemon {
                     "dry_run": false,
                     "status": "performed",
                 }));
-                let _ = w_ev.send_msg(&ToEngine::CanvasEvent { at, id, event, data }, &[]);
+                let _ = w_ev.send_priority_msg(&ToEngine::CanvasEvent { at, id, event, data }, &[]);
             }) {
                 Ok(ov) => {
                     let (pic, cap) = *dims.lock().unwrap();
@@ -1009,13 +1010,13 @@ impl ControlDaemon {
         }
 
         if local_voice.is_some() {
-            writer.send_msg(&ToEngine::VoiceMode { enabled: true }, &[])?;
+            writer.send_priority_msg(&ToEngine::VoiceMode { enabled: true }, &[])?;
         }
         if canvas_enabled {
-            writer.send_msg(&ToEngine::CanvasMode { enabled: true }, &[])?;
+            writer.send_priority_msg(&ToEngine::CanvasMode { enabled: true }, &[])?;
         }
         if is_screen {
-            writer.send_msg(&ToEngine::NativeZoom { enabled: true }, &[])?;
+            writer.send_priority_msg(&ToEngine::NativeZoom { enabled: true }, &[])?;
             let w_take = writer.clone();
             act::set_takeover_handler(Some((
                 start,
@@ -1024,7 +1025,7 @@ impl ControlDaemon {
                 }),
             )));
         }
-        writer.send_msg(&ToEngine::Clock { at: start.elapsed().as_secs_f64() }, &[])?;
+        writer.send_priority_msg(&ToEngine::Clock { at: start.elapsed().as_secs_f64() }, &[])?;
 
         flags.set_phase_activity(&self.sink, "connected", "listening");
         let trace = SessionTrace::open_default(&cfg.url, &cfg.source);

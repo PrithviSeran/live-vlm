@@ -51,7 +51,7 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
-__device__ __forceinline__ bool is_aligned16(const void* ptr) {
+__host__ __device__ __forceinline__ bool is_aligned16(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
 }
 

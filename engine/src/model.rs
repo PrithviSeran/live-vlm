@@ -1971,6 +1971,33 @@ impl Model {
         crate::cuda::batch::CudaBatchDecodePlan::build(&spec, layout, dev, batch_b)
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn build_batch_shared_resources(
+        &self,
+        layout: &crate::cuda::state::CudaStateLayout,
+        max_b: usize,
+    ) -> Result<Arc<crate::cuda::batch::BatchSharedResources>> {
+        let Device::Cuda(dev) = &self.device else {
+            anyhow::bail!("build_batch_shared_resources requires CUDA device");
+        };
+        let spec = self.build_decode_plan_spec()?;
+        crate::cuda::batch::BatchSharedResources::new(&spec, layout, dev, max_b)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn build_batch_decode_plan_shared(
+        &self,
+        layout: &crate::cuda::state::CudaStateLayout,
+        batch_b: usize,
+        shared: Arc<crate::cuda::batch::BatchSharedResources>,
+    ) -> Result<crate::cuda::batch::CudaBatchDecodePlan> {
+        let Device::Cuda(dev) = &self.device else {
+            anyhow::bail!("build_batch_decode_plan_shared requires CUDA device");
+        };
+        let spec = self.build_decode_plan_spec()?;
+        crate::cuda::batch::CudaBatchDecodePlan::build_shared(&spec, layout, dev, batch_b, shared)
+    }
+
     /// Runs a single batched KV-only `MtpHead::forward_cuda` pass over any buffered `mtp_catchup_ring`
     /// entries recorded while this slot was decoding in `B >= 2` batch mode, restoring `mtp_kv_len == kv_len`
     /// in ~0.06–0.15 ms so solo `B = 1` MTP K=3 resumes seamlessly.

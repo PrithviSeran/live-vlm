@@ -18,6 +18,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
@@ -63,6 +64,8 @@ enum WriterInner {
     Wss {
         hi_tx: tokio::sync::mpsc::Sender<WssOutbound>,
         lo_tx: tokio::sync::mpsc::Sender<WssOutbound>,
+        close_flag: Arc<AtomicBool>,
+        close_notify: Arc<tokio::sync::Notify>,
     },
 }
 
@@ -122,7 +125,9 @@ impl TransportWriter {
                     let _ = guard.shutdown(Shutdown::Both);
                 }
             }
-            WriterInner::Wss { hi_tx, .. } => {
+            WriterInner::Wss { hi_tx, close_flag, close_notify, .. } => {
+                close_flag.store(true, Ordering::Release);
+                close_notify.notify_waiters();
                 let _ = hi_tx.try_send(WssOutbound::Close);
             }
         }
@@ -228,6 +233,10 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
     // Screen PNG frames) so latency-sensitive audio always jumps ahead of queued PNG frames.
     let (hi_tx, mut hi_rx) = tokio::sync::mpsc::channel::<WssOutbound>(128);
     let (lo_tx, mut lo_rx) = tokio::sync::mpsc::channel::<WssOutbound>(16);
+    let close_flag = Arc::new(AtomicBool::new(false));
+    let close_notify = Arc::new(tokio::sync::Notify::new());
+    let close_flag_io = close_flag.clone();
+    let close_notify_io = close_notify.clone();
     let (in_tx, in_rx) = mpsc::channel::<Result<Vec<u8>>>();
 
     let url = opts.url.clone();
@@ -288,56 +297,50 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
                 let mut last_pong = tokio::time::Instant::now();
 
                 loop {
+                    if close_flag_io.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            ws_tx.send(Message::Close(None)),
+                        ).await;
+                        break;
+                    }
+                    // Priority order:
+                    // 1. Immediate shutdown notification (`close_notify_io`)
+                    // 2. Priority outbound lane (`hi_rx`: audio/barge-in/control)
+                    // 3. Inbound frames (`ws_rx`: `Out::StopSound`, replies, pongs — never starved by bulk PNGs)
+                    // 4. Keepalive ping timer (`ping_iv`)
+                    // 5. Bulk outbound lane (`lo_rx`: screen PNGs / zoom frames)
                     tokio::select! {
                         biased;
+                        _ = close_notify_io.notified() => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                ws_tx.send(Message::Close(None)),
+                            ).await;
+                            break;
+                        }
                         cmd = hi_rx.recv() => {
                             match cmd {
                                 Some(WssOutbound::Binary(bytes)) => {
-                                    if tokio::time::timeout(
-                                        Duration::from_secs(10),
-                                        ws_tx.send(Message::Binary(bytes.into())),
-                                    ).await.map_or(true, |r| r.is_err()) {
+                                    let send_res = tokio::select! {
+                                        biased;
+                                        _ = close_notify_io.notified() => Err(()),
+                                        res = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            ws_tx.send(Message::Binary(bytes.into())),
+                                        ) => res.map_err(|_| ()).and_then(|r| r.map_err(|_| ())),
+                                    };
+                                    if send_res.is_err() {
                                         break;
                                     }
                                 }
                                 Some(WssOutbound::Close) | None => {
                                     let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
+                                        Duration::from_millis(200),
                                         ws_tx.send(Message::Close(None)),
                                     ).await;
                                     break;
                                 }
-                            }
-                        }
-                        cmd = lo_rx.recv() => {
-                            match cmd {
-                                Some(WssOutbound::Binary(bytes)) => {
-                                    if tokio::time::timeout(
-                                        Duration::from_secs(10),
-                                        ws_tx.send(Message::Binary(bytes.into())),
-                                    ).await.map_or(true, |r| r.is_err()) {
-                                        break;
-                                    }
-                                }
-                                Some(WssOutbound::Close) | None => {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        ws_tx.send(Message::Close(None)),
-                                    ).await;
-                                    break;
-                                }
-                            }
-                        }
-                        _ = ping_iv.tick() => {
-                            if last_pong.elapsed() > Duration::from_secs(30) {
-                                let _ = in_tx.send(Err(anyhow!("WSS pong keepalive timeout (>30 s)")));
-                                break;
-                            }
-                            if tokio::time::timeout(
-                                Duration::from_secs(5),
-                                ws_tx.send(Message::Ping(Vec::new().into())),
-                            ).await.map_or(true, |r| r.is_err()) {
-                                break;
                             }
                         }
                         incoming = ws_rx.next() => {
@@ -350,10 +353,14 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
                                 }
                                 Some(Ok(Message::Ping(payload))) => {
                                     last_pong = tokio::time::Instant::now();
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        ws_tx.send(Message::Pong(payload)),
-                                    ).await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = close_notify_io.notified() => break,
+                                        _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            ws_tx.send(Message::Pong(payload)),
+                                        ) => {}
+                                    }
                                 }
                                 Some(Ok(Message::Pong(_))) => {
                                     last_pong = tokio::time::Instant::now();
@@ -369,6 +376,47 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
                                 }
                             }
                         }
+                        _ = ping_iv.tick() => {
+                            if last_pong.elapsed() > Duration::from_secs(30) {
+                                let _ = in_tx.send(Err(anyhow!("WSS pong keepalive timeout (>30 s)")));
+                                break;
+                            }
+                            let send_res = tokio::select! {
+                                biased;
+                                _ = close_notify_io.notified() => Err(()),
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    ws_tx.send(Message::Ping(Vec::new().into())),
+                                ) => res.map_err(|_| ()).and_then(|r| r.map_err(|_| ())),
+                            };
+                            if send_res.is_err() {
+                                break;
+                            }
+                        }
+                        cmd = lo_rx.recv() => {
+                            match cmd {
+                                Some(WssOutbound::Binary(bytes)) => {
+                                    let send_res = tokio::select! {
+                                        biased;
+                                        _ = close_notify_io.notified() => Err(()),
+                                        res = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            ws_tx.send(Message::Binary(bytes.into())),
+                                        ) => res.map_err(|_| ()).and_then(|r| r.map_err(|_| ())),
+                                    };
+                                    if send_res.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(WssOutbound::Close) | None => {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        ws_tx.send(Message::Close(None)),
+                                    ).await;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -380,7 +428,9 @@ fn connect_wss(opts: &ConnectOptions) -> Result<(TransportWriter, TransportReade
         .map_err(|_| anyhow!("WSS thread exited during connect"))??;
 
     Ok((
-        TransportWriter { inner: WriterInner::Wss { hi_tx, lo_tx } },
+        TransportWriter {
+            inner: WriterInner::Wss { hi_tx, lo_tx, close_flag, close_notify },
+        },
         TransportReader { inner: ReaderInner::Wss(in_rx) },
     ))
 }

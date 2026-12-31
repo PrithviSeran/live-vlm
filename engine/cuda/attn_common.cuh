@@ -205,6 +205,7 @@ __device__ __forceinline__ void radix_topk_block_256(
 
         const uint32_t pref = s_prefix;
         const uint32_t pmask = s_prefix_mask;
+        const int rem = s_rem_k;
         for (int g = tid; g < complete; g += 256) {
             const uint32_t key = float_to_ord_u32(row[g]);
             if ((key & pmask) == pref) {
@@ -234,7 +235,6 @@ __device__ __forceinline__ void radix_topk_block_256(
         }
         const int incl = warp_excl + val;
         const int excl = incl - cnt;
-        const int rem = s_rem_k;
         if (excl < rem && rem <= incl) {
             const uint32_t chosen = static_cast<uint32_t>(255 - tid);
             s_prefix = pref | (chosen << shift);

@@ -536,6 +536,7 @@ __global__ void attn_dense_prefill_wmma_bf16_kernel(
                 float& dst_o = s_o[r * dim + d0 + c];
                 dst_o = fmaf(dst_o, s_alpha[r], wpv[idx]);
             }
+            __syncwarp();
         }
         __syncthreads();
     }
@@ -771,6 +772,7 @@ __global__ void attn_sparse_prefill_gqa_wmma_bf16_kernel(
                 float& dst_o = s_o[r * dim + d0 + c];
                 dst_o = fmaf(dst_o, s_alpha[r], wpv[idx]);
             }
+            __syncwarp();
         }
         __syncthreads();
     }

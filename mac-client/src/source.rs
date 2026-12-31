@@ -105,6 +105,7 @@ pub struct Screen {
     start: Instant,
     size: (usize, usize),
     capture: (usize, usize),
+    capture_fps: u32,
     display_index: usize,
     sound: Option<mpsc::Sender<Vec<f32>>>,
     excluded_app_pids: Vec<i32>,
@@ -311,17 +312,43 @@ impl Screen {
     /// `index` picks one of several displays, in the order the system lists them. With `sound`, the microphone is
     /// captured too, and what it picks up is sent there. When `max_width > 0`, ScreenCaptureKit downscales frames on
     /// the Apple GPU while preserving aspect ratio.
+    #[allow(dead_code)]
     pub fn start(start: Instant, index: usize, max_width: usize, sound: Option<mpsc::Sender<Vec<f32>>>) -> Result<Self> {
-        Self::start_with_excluded(start, index, max_width, sound, &[], &[])
+        Self::start_with_excluded_fps(start, index, max_width, 15.0, sound, &[], &[])
+    }
+
+    pub fn start_with_fps(
+        start: Instant,
+        index: usize,
+        max_width: usize,
+        fps: f64,
+        sound: Option<mpsc::Sender<Vec<f32>>>,
+    ) -> Result<Self> {
+        Self::start_with_excluded_fps(start, index, max_width, fps, sound, &[], &[])
     }
 
     /// Starts screen capture while excluding `excluded_app_pids` (preferred on macOS 15+: excludes all
     /// current and future windows of `LiveVLM.app` cleanly without live `update_content_filter` calls,
     /// while leaving the separate `canvas-overlay` helper process visible) or `excluded_window_ids`.
+    #[allow(dead_code)]
     pub fn start_with_excluded(
         start: Instant,
         index: usize,
         max_width: usize,
+        sound: Option<mpsc::Sender<Vec<f32>>>,
+        excluded_app_pids: &[i32],
+        excluded_window_ids: &[u32],
+    ) -> Result<Self> {
+        Self::start_with_excluded_fps(start, index, max_width, 15.0, sound, excluded_app_pids, excluded_window_ids)
+    }
+
+    /// Like `start_with_excluded`, honoring requested `fps` (clamped to `>= 15` so capture always
+    /// beats the 5 fps poll and 450 ms liveness watchdog while never capping `--fps > 15`).
+    pub fn start_with_excluded_fps(
+        start: Instant,
+        index: usize,
+        max_width: usize,
+        fps: f64,
         sound: Option<mpsc::Sender<Vec<f32>>>,
         excluded_app_pids: &[i32],
         excluded_window_ids: &[u32],
@@ -349,9 +376,15 @@ impl Screen {
         let filter = Arc::new(Self::build_filter(&content, &display, &canonical_pids, &canonical_excl)?);
         let slot = Arc::new(SampleSlot::default());
         let last_stream_frame_ms = Arc::new(AtomicU64::new(0));
+        let capture_fps = if fps.is_finite() && fps > 0.0 {
+            (fps.ceil() as u32).max(15)
+        } else {
+            15
+        };
         let (stream, stopped) = Self::create_and_start_stream(
             &filter,
             cap,
+            capture_fps,
             slot.clone(),
             start,
             sound.clone(),
@@ -362,6 +395,7 @@ impl Screen {
             start,
             size,
             capture: cap,
+            capture_fps,
             display_index: index,
             sound,
             excluded_app_pids: canonical_pids,
@@ -405,14 +439,19 @@ impl Screen {
     fn create_and_start_stream(
         filter: &SCContentFilter,
         cap: (usize, usize),
+        capture_fps: u32,
         slot: Arc<SampleSlot>,
         start: Instant,
         sound: Option<mpsc::Sender<Vec<f32>>>,
         last_frame_ms: Arc<AtomicU64>,
     ) -> Result<(SCStream, Arc<AtomicBool>)> {
-        // 15 fps cap halves WindowServer GPU compositor work while still beating our 5 fps poll
-        // and 450 ms post-action liveness watchdog, and `SampleSlot` defers BGRA->RGB to reads.
-        let cfg = settings(cap)?.with_fps(15).with_captures_microphone(sound.is_some())?;
+        // Default 15 fps cap halves WindowServer GPU compositor work while beating our 5 fps poll
+        // and 450 ms post-action liveness watchdog (never capping `--fps > 15`); `queue_depth = 5`
+        // keeps IOSurface pool headroom while `SampleSlot` defers BGRA->RGB to reads.
+        let cfg = settings(cap)?
+            .with_fps(capture_fps.max(15))
+            .with_queue_depth(5)
+            .with_captures_microphone(sound.is_some())?;
         let stopped = Arc::new(AtomicBool::new(false));
         let delegate = ScreenDelegate { stopped: stopped.clone() };
         let mut stream = SCStream::new_with_delegate(filter, &cfg, delegate)?;
@@ -458,6 +497,7 @@ impl Screen {
         let (new_stream, new_stopped) = Self::create_and_start_stream(
             &new_filter,
             self.capture,
+            self.capture_fps,
             self.slot.clone(),
             self.start,
             self.sound.clone(),

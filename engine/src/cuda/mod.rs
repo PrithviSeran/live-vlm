@@ -1512,12 +1512,12 @@ pub fn ngram_gather_gpu(
         shard_ptrs_host.push(ptr as u64);
     }
 
-    let d_ids = dev.memcpy_stod(ids)?;
-    let d_last2 = dev.memcpy_stod(&last)?;
-    let d_ptrs = dev.memcpy_stod(&shard_ptrs_host)?;
-    let d_mult = dev.memcpy_stod(multipliers)?;
-    let d_sizes = dev.memcpy_stod(sizes)?;
-    let d_offsets = dev.memcpy_stod(offsets)?;
+    let d_ids = dev.clone_htod(ids)?;
+    let d_last2 = dev.clone_htod(&last)?;
+    let d_ptrs = dev.clone_htod(&shard_ptrs_host)?;
+    let d_mult = dev.clone_htod(multipliers)?;
+    let d_sizes = dev.clone_htod(sizes)?;
+    let d_offsets = dev.clone_htod(offsets)?;
     let mut out_slice = alloc_slice(dev, dtype, tokens * num_heads * width)?;
 
     {
