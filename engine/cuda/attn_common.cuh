@@ -213,20 +213,35 @@ __device__ __forceinline__ void radix_topk_block_256(
         }
         __syncthreads();
 
-        if (tid == 0) {
-            int rem = s_rem_k;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const int cnt = static_cast<int>(s_hist[b]);
-                if (rem <= cnt) {
-                    chosen = static_cast<uint32_t>(b);
-                    break;
-                }
-                rem -= cnt;
-            }
+        // Parallel 8-warp reverse prefix scan over the 256 histogram buckets (tid 0 -> bucket 255).
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int cnt = static_cast<int>(s_hist[255 - tid]);
+        int val = cnt;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, val, offset);
+            if (lane >= offset) val += n;
+        }
+        __shared__ int s_warp_sum[8];
+        if (lane == 31) s_warp_sum[warp] = val;
+        __syncthreads();
+
+        int warp_excl = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) warp_excl += s_warp_sum[w];
+        }
+        const int incl = warp_excl + val;
+        const int excl = incl - cnt;
+        const int rem = s_rem_k;
+        if (excl < rem && rem <= incl) {
+            const uint32_t chosen = static_cast<uint32_t>(255 - tid);
             s_prefix = pref | (chosen << shift);
             s_prefix_mask = pmask | (0xffu << shift);
-            s_rem_k = rem;
+            s_rem_k = rem - excl;
+        } else if (tid == 0 && rem <= 0) {
+            s_prefix_mask = pmask | (0xffu << shift);
         }
         __syncthreads();
     }
@@ -264,7 +279,9 @@ __device__ __forceinline__ void radix_topk_block_256(
 }
 
 // Tiled cooperative-SMEM online-softmax loop shared across GQA query warps (dim <= 256).
-template <typename T>
+// When `Contig8 == true` (BF16, dim == 256), lane owns contiguous elements [lane*8 .. lane*8+7]
+// and reads `s_k[r]` / `s_v[r]` via conflict-free 128-bit `uint4` SMEM loads.
+template <typename T, bool Contig8 = false>
 __device__ __forceinline__ void attn_flash_kv_loop(
     const float q_reg[8],
     float acc[8],
@@ -344,25 +361,55 @@ __device__ __forceinline__ void attn_flash_kv_loop(
         }
         __syncthreads();
 
-        for (int r = 0; r < tile_n; ++r) {
-            float dot = 0.0f;
-            #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const int d = lane + m * 32;
-                if (d < dim) dot = fmaf(q_reg[m], to_f32(s_k[r][d]), dot);
+        if constexpr (Contig8 && sizeof(T) == 2) {
+            for (int r = 0; r < tile_n; ++r) {
+                const uint4 kv = reinterpret_cast<const uint4*>(s_k[r])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 kf = __bfloat1622float2(k2[c]);
+                    dot = fmaf(q_reg[2 * c], kf.x, dot);
+                    dot = fmaf(q_reg[2 * c + 1], kf.y, dot);
+                }
+                dot = warp_reduce_sum(dot) * scale;
+
+                const float m_new = fmaxf(m_i, dot);
+                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                const float p = expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+
+                const uint4 vv = reinterpret_cast<const uint4*>(s_v[r])[lane];
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float2 vf = __bfloat1622float2(v2[c]);
+                    acc[2 * c] = fmaf(p, vf.x, acc[2 * c] * alpha);
+                    acc[2 * c + 1] = fmaf(p, vf.y, acc[2 * c + 1] * alpha);
+                }
             }
-            dot = warp_reduce_sum(dot) * scale;
+        } else {
+            for (int r = 0; r < tile_n; ++r) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int d = lane + m * 32;
+                    if (d < dim) dot = fmaf(q_reg[m], to_f32(s_k[r][d]), dot);
+                }
+                dot = warp_reduce_sum(dot) * scale;
 
-            const float m_new = fmaxf(m_i, dot);
-            const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-            const float p = expf(dot - m_new);
-            l_i = l_i * alpha + p;
-            m_i = m_new;
+                const float m_new = fmaxf(m_i, dot);
+                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                const float p = expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
 
-            #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const int d = lane + m * 32;
-                if (d < dim) acc[m] = fmaf(p, to_f32(s_v[r][d]), acc[m] * alpha);
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int d = lane + m * 32;
+                    if (d < dim) acc[m] = fmaf(p, to_f32(s_v[r][d]), acc[m] * alpha);
+                }
             }
         }
         __syncthreads();
@@ -370,7 +417,7 @@ __device__ __forceinline__ void attn_flash_kv_loop(
 }
 
 // Split-K combine + optional `* sigmoid(gate)` for 1 token, 1 block per head `qh = blockIdx.x`.
-template <typename T>
+template <typename T, int NumSplits = ATTN_NUM_SPLITS>
 __device__ __forceinline__ void attn_decode_combine_gate_block(
     const float* __restrict__ partial_lse,
     const float* __restrict__ partial_out,
@@ -380,11 +427,11 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     int dim
 ) {
     const int qh = blockIdx.x;
-    __shared__ float s_lse[ATTN_NUM_SPLITS];
-    __shared__ float s_w[ATTN_NUM_SPLITS];
+    __shared__ float s_lse[NumSplits];
+    __shared__ float s_w[NumSplits];
 
     float lmax = -INFINITY;
-    for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
+    for (int s = threadIdx.x; s < NumSplits; s += blockDim.x) {
         const float v = partial_lse[static_cast<size_t>(s) * heads + qh];
         s_lse[s] = v;
         lmax = fmaxf(lmax, v);
@@ -392,7 +439,7 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     const float max_l = block_reduce_max(lmax);
 
     float lsum = 0.0f;
-    for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
+    for (int s = threadIdx.x; s < NumSplits; s += blockDim.x) {
         const float v = s_lse[s];
         const float w = (v > -INFINITY && isfinite(max_l)) ? expf(v - max_l) : 0.0f;
         s_w[s] = w;
@@ -400,7 +447,7 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     }
     const float sum_w = block_reduce_sum(lsum);
     const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
-    for (int s = threadIdx.x; s < ATTN_NUM_SPLITS; s += blockDim.x) {
+    for (int s = threadIdx.x; s < NumSplits; s += blockDim.x) {
         s_w[s] *= inv;
     }
     __syncthreads();
@@ -409,7 +456,7 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     T* dst = out + static_cast<size_t>(qh) * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
         float val = 0.0f;
-        for (int s = 0; s < ATTN_NUM_SPLITS; ++s) {
+        for (int s = 0; s < NumSplits; ++s) {
             const float w = s_w[s];
             if (w > 0.0f) {
                 val = fmaf(w, partial_out[(static_cast<size_t>(s) * heads + qh) * dim + d], val);
@@ -422,8 +469,9 @@ __device__ __forceinline__ void attn_decode_combine_gate_block(
     }
 }
 
-// Split-K Sparse Flash Decoding kernel body (T = 1), shared by sparse_attn.cu (host past_len) and graph.cu (device past_len).
-template <typename T>
+// Split-K Sparse Flash Decoding kernel body (T = 1), shared by sparse_attn.cu (host past_len),
+// graph.cu (device past_len), and batch.cu (configurable NumSplits).
+template <typename T, int NumSplits = ATTN_NUM_SPLITS>
 __device__ __forceinline__ void attn_sparse_decode_splitk_body(
     const T* __restrict__ q,
     const T* __restrict__ k_slab,
@@ -452,7 +500,7 @@ __device__ __forceinline__ void attn_sparse_decode_splitk_body(
     const int tail_rem = total_tokens - complete * group;
     const int M = is_sparse ? (sparse_body + tail_rem) : total_tokens;
 
-    const int chunk = (M + ATTN_NUM_SPLITS - 1) / ATTN_NUM_SPLITS;
+    const int chunk = (M + NumSplits - 1) / NumSplits;
     const int start = split * chunk;
     const int end = (start + chunk < M) ? (start + chunk) : M;
 
@@ -467,6 +515,37 @@ __device__ __forceinline__ void attn_sparse_decode_splitk_body(
     float q_reg[8];
     float acc[8];
     const T* q_row = q + static_cast<size_t>(qh) * dim;
+    float* out_row = partial_out + (static_cast<size_t>(split) * heads + qh) * dim;
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    if constexpr (sizeof(T) == 2) {
+        if (dim == 256 && is_aligned16(q_row) && is_aligned16(out_row)) {
+            const uint4 qv = reinterpret_cast<const uint4*>(q_row)[lane];
+            const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 qf = __bfloat1622float2(q2[c]);
+                q_reg[2 * c] = qf.x;
+                q_reg[2 * c + 1] = qf.y;
+                acc[2 * c] = 0.0f;
+                acc[2 * c + 1] = 0.0f;
+            }
+            attn_flash_kv_loop<T, true>(
+                q_reg, acc, m_i, l_i, k_slab, v_slab, selected_groups,
+                start, end, is_sparse, sparse_body, complete, group, kv_h, kv_heads, dim, scale, share * 32, lane
+            );
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            if (lane == 0) {
+                partial_lse[static_cast<size_t>(split) * heads + qh] = (l_i > 0.0f) ? (m_i + logf(l_i)) : -INFINITY;
+            }
+            float4* out4 = reinterpret_cast<float4*>(out_row);
+            out4[2 * lane] = make_float4(acc[0] * inv_l, acc[1] * inv_l, acc[2] * inv_l, acc[3] * inv_l);
+            out4[2 * lane + 1] = make_float4(acc[4] * inv_l, acc[5] * inv_l, acc[6] * inv_l, acc[7] * inv_l);
+            return;
+        }
+    }
+
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const int d = lane + m * 32;
@@ -474,9 +553,7 @@ __device__ __forceinline__ void attn_sparse_decode_splitk_body(
         acc[m] = 0.0f;
     }
 
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    attn_flash_kv_loop<T>(
+    attn_flash_kv_loop<T, false>(
         q_reg, acc, m_i, l_i, k_slab, v_slab, selected_groups,
         start, end, is_sparse, sparse_body, complete, group, kv_h, kv_heads, dim, scale, share * 32, lane
     );
@@ -485,7 +562,6 @@ __device__ __forceinline__ void attn_sparse_decode_splitk_body(
     if (lane == 0) {
         partial_lse[static_cast<size_t>(split) * heads + qh] = (l_i > 0.0f) ? (m_i + logf(l_i)) : -INFINITY;
     }
-    float* out_row = partial_out + (static_cast<size_t>(split) * heads + qh) * dim;
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const int d = lane + m * 32;

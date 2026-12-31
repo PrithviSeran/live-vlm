@@ -1924,6 +1924,327 @@ mod gpu {
             }
         }
     }
+
+    #[test]
+    fn p28_plan6_v8_moe_zero_spill_and_bucket_mapping_parity() {
+        use engine::cuda::batch::CudaBatchPlanBank;
+        use engine::ops::CudaOps;
+        use engine::session::{Pick, Session};
+        use std::sync::Arc;
+
+        assert_eq!(CudaBatchPlanBank::bucket_for(1), 2);
+        assert_eq!(CudaBatchPlanBank::bucket_for(2), 2);
+        assert_eq!(CudaBatchPlanBank::bucket_for(3), 4);
+        assert_eq!(CudaBatchPlanBank::bucket_for(4), 4);
+        assert_eq!(CudaBatchPlanBank::bucket_for(5), 6);
+        assert_eq!(CudaBatchPlanBank::bucket_for(6), 6);
+        assert_eq!(CudaBatchPlanBank::bucket_for(7), 8);
+        assert_eq!(CudaBatchPlanBank::bucket_for(8), 8);
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let ids: Vec<u32> = (1..=48).map(|i| (i * 11) % cfg.text_config.vocab_size as u32).collect();
+
+        // Exercise `plan_6` (active=5 masked & active=6 full) and `plan_8` (active=7 masked & active=8 full)
+        // in both F32 and BF16: covers verify_moe_gate_up_silu_v8_bf16_kernel, zero-spill verify_moe_down_reduce_v8_bf16_kernel,
+        // specialized MConst=6,8 gemv.cu, TokensConst=6,8 stream_mix.cu, batch_gdn_conv1d_silu_bf16_vec8_kernel, and NumSplits=16.
+        for dtype in [DType::F32, DType::BF16] {
+            let w = engine::weights::Weights::open(&tiny_dir, &dev, dtype).unwrap();
+            let model = Arc::new(engine::model::Model::load(&cfg, &w, Arc::new(CudaOps)).unwrap());
+
+            for &(plan_b, active_n) in &[(6usize, 5usize), (6, 6), (8, 7), (8, 8)] {
+                let mut solo: Vec<Session> = Vec::with_capacity(active_n);
+                let mut batched: Vec<Session> = Vec::with_capacity(active_n);
+                let picks = vec![Pick::Best; active_n];
+
+                for i in 0..active_n {
+                    let seed = 300 + i as u64;
+                    let mut s_ref = Session::new_with_cap_and_keep(model.clone(), None, cfg.image_token_id, seed, 512, 4).unwrap();
+                    let mut s_bat = Session::new_with_cap_and_keep(model.clone(), None, cfg.image_token_id, seed, 512, 4).unwrap();
+                    let plen = 6 + (i * 7) % 30;
+                    s_ref.add_text(&ids[..plen]).unwrap();
+                    s_bat.add_text(&ids[..plen]).unwrap();
+                    let t_ref = s_ref.write(Pick::Best).unwrap();
+                    let t_bat = s_bat.write(Pick::Best).unwrap();
+                    assert_eq!(t_ref, t_bat, "P2.8 plan_{plan_b} initial token mismatch lane={i}");
+                    solo.push(s_ref);
+                    batched.push(s_bat);
+                }
+
+                let layout = batched[0].cuda_layout().expect("CUDA layout");
+                let mut plan = model.build_batch_decode_plan(&layout, plan_b).unwrap();
+                assert_eq!(plan.batch_b(), plan_b);
+
+                for step in 0..10 {
+                    let mut ref_out = Vec::with_capacity(active_n);
+                    for s in &mut solo {
+                        ref_out.push(s.write(Pick::Best).unwrap());
+                    }
+                    let mut refs: Vec<&mut Session> = batched.iter_mut().collect();
+                    let got_out = Session::write_batch_cuda(&mut plan, &mut refs, &picks).unwrap();
+                    if dtype == DType::F32 {
+                        assert_eq!(got_out, ref_out, "P2.8 F32 plan_{plan_b} active={active_n} step={step}");
+                    } else {
+                        for (lane, &tok) in got_out.iter().enumerate() {
+                            assert!((tok as usize) < cfg.text_config.vocab_size, "P2.8 BF16 OOB tok lane={lane}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p28_mtp_shortlist_draft_and_sparse_union_kv_parity() {
+        use engine::model::LoadOptions;
+        use engine::ops::CudaOps;
+        use engine::session::{Pick, Session};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        let tiny_dir = super::common::assets("tiny");
+        let cfg = engine::config::Config::load(&tiny_dir).unwrap();
+        let gold = candle_core::safetensors::load(tiny_dir.join("gold.safetensors"), &Device::Cpu).unwrap();
+        let ids = super::common::ids(&gold["text.ids"]);
+
+        let mut tensors: HashMap<String, Tensor> =
+            candle_core::safetensors::load(tiny_dir.join("model.safetensors"), &Device::Cpu).unwrap();
+        let hidden = cfg.text_config.hidden_size;
+        let wide = hidden * cfg.text_config.hc_count;
+        tensors.insert("mtp.pre_fc_norm_embedding.weight".into(), Tensor::zeros((hidden,), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("mtp.pre_fc_norm_hidden.weight".into(), Tensor::zeros((wide,), DType::F32, &Device::Cpu).unwrap());
+        let eye = Tensor::eye(hidden, DType::F32, &Device::Cpu).unwrap();
+        tensors.insert("mtp.fc_embedding.weight".into(), (&eye * 0.5).unwrap());
+        tensors.insert("mtp.fc_hidden.weight".into(), (&eye * 0.5).unwrap());
+        let last_attn = cfg.text_config.layer_types.iter().rposition(|k| k != "linear_attention").unwrap();
+        let src_layer = format!("model.language_model.layers.{last_attn}.");
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| Some((format!("mtp.layers.0.{}", k.strip_prefix(&src_layer)?), v.clone())))
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+        for (k, v) in tensors
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    format!("mtp.hyper_connection_mixer.{}", k.strip_prefix("model.language_model.hyper_connection_mixer.")?),
+                    v.clone(),
+                ))
+            })
+            .collect::<Vec<_>>()
+        {
+            tensors.insert(k, v);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("qwen4_p28_shortlist_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Force small sparse limit (e.g. limit=16, group=4 => max_groups=4) so prompt length 24 triggers
+        // sparse verify union-dedup (`verify_attn_union_groups_kernel` + `sparse_union`) AND group-boundary crossings!
+        let mut cfg_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tiny_dir.join("config.json")).unwrap()).unwrap();
+        cfg_val["text_config"]["sparse_attention_config"]["top_k_tokens"] = serde_json::json!(16);
+        std::fs::write(tmp_dir.join("config.json"), serde_json::to_string_pretty(&cfg_val).unwrap()).unwrap();
+        candle_core::safetensors::save(&tensors, tmp_dir.join("model.safetensors")).unwrap();
+
+        let prev_env = std::env::var("ENGINE_MTP_SHORTLIST").ok();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tmp_cfg = engine::config::Config::load(&tmp_dir).unwrap();
+            let mut prompt = ids.clone();
+            while prompt.len() < 26 {
+                prompt.extend_from_within(..prompt.len().min(26 - prompt.len()));
+            }
+            let shortlist_n = (tmp_cfg.text_config.vocab_size / 4).max(32);
+
+            for dtype in [DType::F32, DType::BF16] {
+                let w_full = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
+                let w_short = engine::weights::Weights::open(&tmp_dir, &dev, dtype).unwrap();
+                let m_full = Arc::new(
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_full, Arc::new(CudaOps), LoadOptions { ngram_gpu: true, ..Default::default() }).unwrap(),
+                );
+                let m_short = Arc::new(
+                    engine::model::Model::load_with_options(&tmp_cfg, &w_short, Arc::new(CudaOps), LoadOptions { ngram_gpu: true, ..Default::default() }).unwrap(),
+                );
+
+                // SAFETY: test-local env toggle before building each session's lazy MTP plan.
+                unsafe { std::env::set_var("ENGINE_MTP_SHORTLIST", "0") };
+                let mut s_full = Session::new(m_full, None, tmp_cfg.image_token_id, 41).unwrap();
+                s_full.add_text(&prompt).unwrap();
+                let mut full_toks = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    full_toks.push(s_full.write(Pick::Best).unwrap());
+                }
+
+                unsafe { std::env::set_var("ENGINE_MTP_SHORTLIST", shortlist_n.to_string()) };
+                let mut s_short = Session::new(m_short, None, tmp_cfg.image_token_id, 41).unwrap();
+                s_short.add_text(&prompt).unwrap();
+                let mut short_toks = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    short_toks.push(s_short.write(Pick::Best).unwrap());
+                }
+
+                assert_eq!(
+                    short_toks, full_toks,
+                    "P2.8 lossless shortlist draft + sparse union KV must produce identical greedy tokens ({dtype:?})"
+                );
+                let (lf, ls) = (s_full.logits().unwrap(), s_short.logits().unwrap());
+                let (w, _) = super::common::gap(&ls, &lf);
+                assert_eq!(w, 0.0, "P2.8 shortlist vs full MTP final logits must be bit-identical ({dtype:?})");
+            }
+        }));
+        match prev_env {
+            Some(v) => unsafe { std::env::set_var("ENGINE_MTP_SHORTLIST", v) },
+            None => unsafe { std::env::remove_var("ENGINE_MTP_SHORTLIST") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn p28_parallel_radix_topk_and_gqa_wmma_sparse_prefill_parity() {
+        use engine::ops::{CandleOps, CudaOps, Ops};
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        let group = 4usize;
+        let limit = 64usize; // max_groups = 16; past_len + tokens > 64 triggers sparse GQA WMMA + parallel radix_topk!
+
+        // Exercise Qwen4 GQA-8 dim=256 (also tests Contig8 uint4 SMEM decode at tokens=1!) and tiny GQA-2 dim=32.
+        for &(heads, kv_heads, dim) in &[(4usize, 2usize, 32usize), (16, 2, 256)] {
+            for &(past_len, tokens) in &[(128usize, 1usize), (128, 32), (52, 32), (256, 65)] {
+                let total = past_len + tokens;
+                let complete = total / group;
+                let q = Tensor::randn(0f32, 0.3f32, (heads, tokens, dim), &dev)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                let k = Tensor::randn(0f32, 0.3f32, (total, kv_heads, dim), &dev)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                let v = Tensor::randn(0f32, 0.3f32, (total, kv_heads, dim), &dev)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                // Deterministic distinct scores (including ties and negative values) to stress parallel 8-warp radix_topk!
+                let sc_v: Vec<f32> = (0..tokens * complete)
+                    .map(|idx| {
+                        if idx.is_multiple_of(17) {
+                            0.25f32
+                        } else {
+                            ((idx as f32) * 0.137).sin() * 4.0 - 0.5
+                        }
+                    })
+                    .collect();
+                let scores = Tensor::from_vec(sc_v, (tokens, complete), &dev).unwrap();
+
+                let got = CudaOps.sparse_attention(&q, &k, &v, &scores, limit, group).unwrap();
+                let want = CandleOps.sparse_attention(&q, &k, &v, &scores, limit, group).unwrap();
+                let (w, rel) = super::common::gap(&got, &want);
+                assert!(
+                    w < 2.0e-2 && (rel < 5e-2 || w <= 8e-3),
+                    "P2.8 GQA-WMMA sparse attn / parallel radix_topk mismatch (H={heads},KV={kv_heads},D={dim},past={past_len},T={tokens}): worst={w:.2e} rel={rel:.2e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p28_moe_bm32_wmma_prefill_and_warp_bitonic_parity() {
+        use engine::ops::{CandleOps, CudaOps, Experts, Ops};
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+
+        // E=256, K=8 stresses warp-bitonic router top-K; T=128/256 with E=8/16 stresses multi-tile MOE_BM_WMMA=32
+        // (both count > 16 full M-tiles and count <= 16 partial tiles + warp-parallel moe_prefill_build_tiles_kernel).
+        for &(num_experts, top_k, hidden, inner, tokens) in &[
+            (8usize, 3usize, 64usize, 32usize, 137usize),
+            (16, 4, 256, 128, 257),
+            (256, 8, 256, 64, 65),
+        ] {
+            let gate_up = Tensor::randn(0f32, 0.1f32, (num_experts, 2 * inner, hidden), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap();
+            let down = Tensor::randn(0f32, 0.1f32, (num_experts, hidden, inner), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap();
+            let experts = Experts { gate_up, down };
+            let x = Tensor::randn(0f32, 0.5f32, (tokens, hidden), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+            let logits = Tensor::randn(0f32, 1.0f32, (tokens, num_experts), &dev).unwrap();
+            let probs = engine::nn::softmax_last(&logits).unwrap();
+
+            let got = CudaOps.experts(&x, &probs, &experts, top_k).unwrap();
+            let want = CandleOps.experts(&x, &probs, &experts, top_k).unwrap();
+            let (w, rel) = super::common::gap(&got, &want);
+            assert!(
+                rel < 6e-2 && w < 2.5e-2,
+                "P2.8 MOE_BM=32 WMMA prefill mismatch (E={num_experts},K={top_k},H={hidden},I={inner},T={tokens}): worst={w:.2e} rel={rel:.2e}"
+            );
+            let got2 = CudaOps.experts(&x, &probs, &experts, top_k).unwrap();
+            let (dw, _) = super::common::gap(&got, &got2);
+            assert_eq!(dw, 0.0, "P2.8 MOE_BM=32 WMMA prefill must be bitwise deterministic");
+        }
+    }
+
+    #[test]
+    fn p28_gdn_block_solve_tril_and_tiled_recurrence_parity() {
+        use engine::ops::{CandleOps, CudaOps, DeltaInput, Ops};
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+
+        // Exercise C=64 3-step 16x16 block inversion (`gdn_chunk_mask_and_inv_64_kernel`),
+        // static GdnScratch + qwen4_cublas_sgemm_strided_batched, and tiled `vd_tile=32` recurrence
+        // across Qwen4-sized kd=128/vd=128, non-multiple-of-32 vd=40, and multi-chunk T=64, 128, 193.
+        for &(heads, kd, vd, tokens) in &[
+            (4usize, 32usize, 40usize, 64usize),
+            (4, 64, 64, 129),
+            (8, 128, 128, 64),
+            (8, 128, 128, 193),
+        ] {
+            let q = Tensor::randn(0f32, 0.15f32, (heads, tokens, kd), &dev).unwrap();
+            let k = Tensor::randn(0f32, 0.15f32, (heads, tokens, kd), &dev).unwrap();
+            let v = Tensor::randn(0f32, 0.3f32, (heads, tokens, vd), &dev).unwrap();
+            let decay = (Tensor::randn(0f32, 0.1f32, (heads, tokens), &dev).unwrap().abs().unwrap() * (-0.2)).unwrap();
+            let beta = engine::nn::sigmoid(&Tensor::randn(0f32, 0.5f32, (heads, tokens), &dev).unwrap()).unwrap();
+            let state = Tensor::randn(0f32, 0.1f32, (heads, kd, vd), &dev).unwrap();
+
+            let input = DeltaInput { q: q.clone(), k: k.clone(), v: v.clone(), decay: decay.clone(), beta: beta.clone() };
+            let (got_y, got_s) = CudaOps.delta_rule(&input, &state).unwrap();
+            let (want_y, want_s) = CandleOps.delta_rule(&input, &state).unwrap();
+
+            let (wy, ry) = super::common::gap(&got_y, &want_y);
+            let (ws, rs) = super::common::gap(&got_s, &want_s);
+            assert!(
+                ry < 1e-4 && rs < 1e-4,
+                "P2.8 GDN block solve_tril + tiled vd=32 recurrence mismatch (H={heads},kd={kd},vd={vd},T={tokens}): y=({wy:.2e},{ry:.2e}) s=({ws:.2e},{rs:.2e})"
+            );
+        }
+    }
+
+    #[test]
+    fn p28_vit_layernorm_vec8_bf16_parity() {
+        let dev = Device::new_cuda(0).expect("CUDA device 0 required");
+        for &(rows, cols) in &[(64usize, 1152usize), (129, 1152), (32, 2048)] {
+            let x_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.19 - 0.7).sin() * 4.0 + 15.0).collect();
+            let s_v: Vec<f32> = (0..cols).map(|i| 0.85 + ((i as f32) * 0.13).cos() * 0.3).collect();
+            let b_v: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.29).sin() * 0.4).collect();
+            let x = Tensor::from_vec(x_v, (rows, cols), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+            let scale = Tensor::from_vec(s_v, (cols,), &dev).unwrap();
+            let shift = Tensor::from_vec(b_v, (cols,), &dev).unwrap();
+
+            let got = engine::cuda::layernorm(&x, &scale, &shift, 1e-6).unwrap();
+            let want = layernorm_candle(&x, &scale, &shift, 1e-6).unwrap();
+            let (w, rel) = super::common::gap(&got, &want);
+            assert!(
+                rel < 1e-2,
+                "P2.8 ViT layernorm_bf16_vec8 mismatch ({rows},{cols}): worst={w:.2e} rel={rel:.2e}"
+            );
+        }
+    }
 }
 
 #[test]

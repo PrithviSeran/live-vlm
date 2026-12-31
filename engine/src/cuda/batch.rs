@@ -18,8 +18,10 @@ use anyhow::{Result, ensure};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 use candle_core::{CudaDevice, DType, Tensor};
 use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex};
 
 pub const BATCH_MAX_B: usize = 8;
+pub const BATCH_BUCKETS: [usize; 4] = [2, 4, 6, 8];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -187,7 +189,191 @@ pub struct BatchStepOutput {
     pub greedy_tokens: [u32; BATCH_MAX_B],
 }
 
-/// Pre-captured static CUDA Graph for `B ∈ {2, 4, 8}` simultaneous independent user slots.
+#[derive(Clone, Copy)]
+struct BatchSharedPtrs {
+    p_inv_axis: u64,
+    p_inv_freq: u64,
+    p_h_a: u64,
+    p_h_b: u64,
+    p_cos: u64,
+    p_sin: u64,
+    p_sm_normed: u64,
+    p_sm_low: u64,
+    p_mixed: u64,
+    p_back: u64,
+    p_layer_out: u64,
+    p_ng_k: u64,
+    p_ng_v: u64,
+    p_ng_gated: u64,
+    p_ng_cin: u64,
+    p_gdn_proj: u64,
+    p_gdn_mixed: u64,
+    p_gdn_y_f32: u64,
+    p_gdn_gated: u64,
+    p_attn_proj: u64,
+    p_attn_q: u64,
+    p_attn_sq: u64,
+    p_attn_scores: u64,
+    p_attn_sel: u64,
+    p_attn_lse: u64,
+    p_attn_part: u64,
+    p_attn_y: u64,
+    p_moe_router: u64,
+    p_moe_top_idx: u64,
+    p_moe_top_w: u64,
+    p_moe_shared_w: u64,
+    p_moe_ue: u64,
+    p_moe_um: u64,
+    p_moe_us: u64,
+    p_moe_nu: u64,
+    p_moe_inter: u64,
+    p_moe_part_out: u64,
+    p_logits: u64,
+    p_am_vals: u64,
+    p_am_idxs: u64,
+    score_stride: usize,
+}
+
+/// Shared VRAM resources (1 `dummy_active_buf`, 1 `CublasHandle` + workspace, 1 `ScratchArena`)
+/// reused across `plan_2`, `plan_4`, `plan_6`, and `plan_8` buckets — saving ~250–360 MiB VRAM!
+pub struct BatchSharedResources {
+    dev: CudaDevice,
+    dtype: DType,
+    max_b: usize,
+    total_fixed_bytes: usize,
+    total_vram_bytes: usize,
+    // Drop `cublas` before `_arena` so workspace outlives the cuBLAS handle.
+    cublas: Mutex<CublasHandle>,
+    dummy_active_buf: CudaSlice<u8>,
+    dummy_kv_slab: CudaSlice<u8>,
+    dummy_idx_slab: CudaSlice<f32>,
+    ptrs: BatchSharedPtrs,
+    _arena: ScratchArena,
+}
+
+unsafe impl Send for BatchSharedResources {}
+unsafe impl Sync for BatchSharedResources {}
+
+impl BatchSharedResources {
+    pub fn new(spec: &DecodePlanSpec, layout: &CudaStateLayout, dev: &CudaDevice, max_b: usize) -> Result<Arc<Self>> {
+        ensure!((2..=BATCH_MAX_B).contains(&max_b), "max_b must be in 2..={BATCH_MAX_B}, got {max_b}");
+        set_device(dev)?;
+        let dtype = spec.dtype;
+        ensure!(matches!(dtype, DType::F32 | DType::BF16), "BatchSharedResources supports F32/BF16");
+        let dt_b = dtype.size_in_bytes();
+        let (hidden, hc, vocab, rotary) = (spec.hidden, spec.hc_count, spec.vocab_size, spec.rotary);
+        let wide = hidden * hc;
+
+        let pinned = PinnedDecodeModel::pin(spec, dev, layout.cap)?;
+        let m = &pinned.max;
+
+        let dummy_active_buf = dev.alloc_zeros::<u8>(layout.total_fixed_bytes)?;
+        let dummy_kv_slab = dev.alloc_zeros::<u8>(4096)?;
+        let dummy_idx_slab = dev.alloc_zeros::<f32>(64)?;
+
+        let mut arena = ScratchArena::default();
+        let mut tracked_bytes = layout.total_fixed_bytes + 4096 + 64 * 4;
+        let mut alloc = |bytes: usize| -> Result<u64> {
+            let n = bytes.max(256);
+            tracked_bytes += n;
+            arena.alloc_u8(dev, n)
+        };
+
+        let p_cublas_ws = alloc(CUBLAS_WORKSPACE_BYTES)?;
+        let (p_inv_axis, p_inv_freq) = arena.upload_inv_freq(dev, &spec.inv_freq)?;
+
+        let p_h_a = alloc(max_b * wide * dt_b)?;
+        let p_h_b = alloc(max_b * wide * dt_b)?;
+        let p_cos = alloc(max_b * rotary * dt_b)?;
+        let p_sin = alloc(max_b * rotary * dt_b)?;
+
+        let p_sm_normed = alloc(max_b * wide * dt_b)?;
+        let p_sm_low = alloc(max_b * m.lowrank.max(1) * dt_b)?;
+        let p_mixed = alloc(max_b * hidden * dt_b)?;
+        let p_back = alloc(max_b * hc * dt_b)?;
+        let p_layer_out = alloc(max_b * hidden * dt_b)?;
+
+        let p_ng_k = alloc((max_b * wide * dt_b).max(16))?;
+        let p_ng_v = alloc((max_b * hidden * dt_b).max(16))?;
+        let p_ng_gated = alloc((max_b * wide * dt_b).max(16))?;
+        let p_ng_cin = alloc((max_b * wide * dt_b).max(16))?;
+
+        let p_gdn_proj = alloc((max_b * m.gdn_proj.max(1) * dt_b).max(16))?;
+        let p_gdn_mixed = alloc((max_b * m.gdn_qkv.max(1) * 4).max(16))?;
+        let p_gdn_y_f32 = alloc((max_b * m.gdn_z.max(1) * 4).max(16))?;
+        let p_gdn_gated = alloc((max_b * m.gdn_z.max(1) * dt_b).max(16))?;
+
+        let p_attn_proj = alloc((max_b * m.attn_proj.max(1) * dt_b).max(16))?;
+        let p_attn_q = alloc((max_b * m.attn_q.max(1) * dt_b).max(16))?;
+        let p_attn_sq = alloc((max_b * m.attn_sq.max(1) * 4).max(16))?;
+        let score_stride = m.attn_complete_groups.max(1);
+        let p_attn_scores = alloc((max_b * score_stride * 4).max(16))?;
+        let p_attn_sel = alloc((max_b * m.attn_sel.max(1) * 4).max(16))?;
+        // B < 4 uses 64 splits (max 3*64=192); B >= 4 uses 16 splits (max 8*16=128) — fits both!
+        let attn_split_slots = if max_b >= 4 { (max_b * 16).max(3 * 64) } else { max_b * 64 };
+        let p_attn_lse = alloc((attn_split_slots * m.attn_heads.max(1) * 4).max(16))?;
+        let p_attn_part = alloc((attn_split_slots * m.attn_q.max(1) * 4).max(16))?;
+        let p_attn_y = alloc((max_b * m.attn_q.max(1) * dt_b).max(16))?;
+
+        let max_u = max_b * m.moe_top_k.max(1) + 1;
+        let p_moe_router = alloc((max_b * (m.moe_experts + 1).max(1) * dt_b).max(16))?;
+        let p_moe_top_idx = alloc((max_b * m.moe_top_k.max(1) * 4).max(16))?;
+        let p_moe_top_w = alloc((max_b * m.moe_top_k.max(1) * 4).max(16))?;
+        let p_moe_shared_w = alloc((max_b * 4).max(16))?;
+        let p_moe_ue = alloc((max_u * 4).max(16))?;
+        let p_moe_um = alloc((max_u * 4).max(16))?;
+        let p_moe_us = alloc((max_u * BATCH_MAX_B).max(16))?;
+        let p_moe_nu = alloc(16)?;
+        let p_moe_inter = alloc((max_b * (m.moe_top_k + 1).max(1) * m.moe_inner.max(1) * dt_b).max(16))?;
+        let p_moe_part_out = alloc((max_b * (m.moe_top_k + 1).max(1) * hidden * dt_b).max(16))?;
+
+        let p_logits = alloc(max_b * vocab * dt_b)?;
+        let p_am_vals = alloc(max_b * 64 * 4)?;
+        let p_am_idxs = alloc(max_b * 64 * 4)?;
+
+        let default_stream = dev.cuda_stream();
+        default_stream.synchronize()?;
+        let cublas = CublasHandle::new(p_cublas_ws, CUBLAS_WORKSPACE_BYTES, stream_ptr(&default_stream))?;
+
+        Ok(Arc::new(Self {
+            dev: dev.clone(),
+            dtype,
+            max_b,
+            total_fixed_bytes: layout.total_fixed_bytes,
+            total_vram_bytes: tracked_bytes,
+            cublas: Mutex::new(cublas),
+            dummy_active_buf,
+            dummy_kv_slab,
+            dummy_idx_slab,
+            ptrs: BatchSharedPtrs {
+                p_inv_axis, p_inv_freq, p_h_a, p_h_b, p_cos, p_sin,
+                p_sm_normed, p_sm_low, p_mixed, p_back, p_layer_out,
+                p_ng_k, p_ng_v, p_ng_gated, p_ng_cin,
+                p_gdn_proj, p_gdn_mixed, p_gdn_y_f32, p_gdn_gated,
+                p_attn_proj, p_attn_q, p_attn_sq, p_attn_scores, p_attn_sel, p_attn_lse, p_attn_part, p_attn_y,
+                p_moe_router, p_moe_top_idx, p_moe_top_w, p_moe_shared_w,
+                p_moe_ue, p_moe_um, p_moe_us, p_moe_nu, p_moe_inter, p_moe_part_out,
+                p_logits, p_am_vals, p_am_idxs, score_stride,
+            },
+            _arena: arena,
+        }))
+    }
+
+    pub fn max_b(&self) -> usize {
+        self.max_b
+    }
+
+    pub fn total_vram_bytes(&self) -> usize {
+        self.total_vram_bytes
+    }
+
+    pub fn dummy_active_buf_addr(&self) -> u64 {
+        let st = self.dev.cuda_stream();
+        self.dummy_active_buf.device_ptr(&st).0
+    }
+}
+
+/// Pre-captured static CUDA Graph for `B ∈ {2, 4, 6, 8}` simultaneous independent user slots.
 pub struct CudaBatchDecodePlan {
     dev: CudaDevice,
     dtype: DType,
@@ -197,7 +383,6 @@ pub struct CudaBatchDecodePlan {
     has_ngram: bool,
 
     exec: CudaGraphExec,
-    _cublas: CublasHandle,
     host_params: PinnedHostBuf,
     host_ngram: PinnedHostBuf,
     host_logits_row: Vec<u8>,
@@ -207,12 +392,7 @@ pub struct CudaBatchDecodePlan {
     d_next_toks: CudaSlice<u32>,
     p_logits: u64,
 
-    // Dedicated zeroed dummy scratch buffers for inactive padded lanes (zero cross-tenant risk).
-    dummy_active_buf: CudaSlice<u8>,
-    dummy_kv_slab: CudaSlice<u8>,
-    dummy_idx_slab: CudaSlice<f32>,
-
-    _arena: ScratchArena,
+    shared: Arc<BatchSharedResources>,
     _keep_alive: Vec<Tensor>,
     _keep_ngram_gpu: Vec<NgramGpuPtrs>,
 }
@@ -235,8 +415,32 @@ impl CudaBatchDecodePlan {
         !self._keep_ngram_gpu.is_empty()
     }
 
+    pub fn shared_resources(&self) -> &Arc<BatchSharedResources> {
+        &self.shared
+    }
+
     pub fn build(spec: &DecodePlanSpec, layout: &CudaStateLayout, dev: &CudaDevice, batch_b: usize) -> Result<Self> {
+        let shared = BatchSharedResources::new(spec, layout, dev, batch_b)?;
+        Self::build_shared(spec, layout, dev, batch_b, shared)
+    }
+
+    /// Captures a `batch_b` CUDA Graph reusing `shared` (`dummy_active_buf` + `CublasHandle` + `ScratchArena`).
+    pub fn build_shared(
+        spec: &DecodePlanSpec,
+        layout: &CudaStateLayout,
+        dev: &CudaDevice,
+        batch_b: usize,
+        shared: Arc<BatchSharedResources>,
+    ) -> Result<Self> {
         ensure!((2..=BATCH_MAX_B).contains(&batch_b), "batch_b must be in 2..={BATCH_MAX_B}, got {batch_b}");
+        ensure!(batch_b <= shared.max_b, "batch_b {batch_b} exceeds shared.max_b {}", shared.max_b);
+        ensure!(spec.dtype == shared.dtype, "batch plan dtype {:?} != shared {:?}", spec.dtype, shared.dtype);
+        ensure!(
+            layout.total_fixed_bytes == shared.total_fixed_bytes,
+            "layout.total_fixed_bytes {} != shared {}",
+            layout.total_fixed_bytes,
+            shared.total_fixed_bytes
+        );
         set_device(dev)?;
         let dtype = spec.dtype;
         ensure!(matches!(dtype, DType::F32 | DType::BF16), "CudaBatchDecodePlan supports F32/BF16");
@@ -249,68 +453,22 @@ impl CudaBatchDecodePlan {
         let ngram_row_bytes = m.ngram_in * dt_b;
         let has_ngram = m.has_ngram;
 
-        // Minimal defense-in-depth dummy buffers for inactive lanes (kernels exit on `!valid_mask`
-        // before touching KV/index slabs, avoiding ~1–3 GiB of wasted dummy VRAM across B = 2, 4, 8).
-        let dummy_active_buf = dev.alloc_zeros::<u8>(layout.total_fixed_bytes)?;
-        let dummy_kv_slab = dev.alloc_zeros::<u8>(4096)?;
-        let dummy_idx_slab = dev.alloc_zeros::<f32>(64)?;
-
         let host_params = PinnedHostBuf::new(std::mem::size_of::<BatchDecodeParams>().max(64), "batch params host")?;
         let host_ngram = PinnedHostBuf::new((batch_b * ngram_row_bytes).max(64), "batch ngram host")?;
         let mut d_params = dev.alloc_zeros::<u8>(std::mem::size_of::<BatchDecodeParams>().max(64))?;
         let mut d_ngram_rows = dev.alloc_zeros::<u8>((batch_b * ngram_row_bytes).max(64))?;
         let mut d_next_toks = dev.alloc_zeros::<u32>(batch_b)?;
 
-        let mut arena = ScratchArena::default();
-        let p_cublas_ws = arena.alloc_u8(dev, CUBLAS_WORKSPACE_BYTES)?;
-        let (p_inv_axis, p_inv_freq) = arena.upload_inv_freq(dev, &spec.inv_freq)?;
-
-        let p_h_a = arena.alloc_u8(dev, batch_b * wide * dt_b)?;
-        let p_h_b = arena.alloc_u8(dev, batch_b * wide * dt_b)?;
-        let p_cos = arena.alloc_u8(dev, batch_b * rotary * dt_b)?;
-        let p_sin = arena.alloc_u8(dev, batch_b * rotary * dt_b)?;
-
-        let p_sm_normed = arena.alloc_u8(dev, batch_b * wide * dt_b)?;
-        let p_sm_low = arena.alloc_u8(dev, batch_b * m.lowrank.max(1) * dt_b)?;
-        let p_mixed = arena.alloc_u8(dev, batch_b * hidden * dt_b)?;
-        let p_back = arena.alloc_u8(dev, batch_b * hc * dt_b)?;
-        let p_layer_out = arena.alloc_u8(dev, batch_b * hidden * dt_b)?;
-
-        let p_ng_k = arena.alloc_u8(dev, (batch_b * wide * dt_b).max(16))?;
-        let p_ng_v = arena.alloc_u8(dev, (batch_b * hidden * dt_b).max(16))?;
-        let p_ng_gated = arena.alloc_u8(dev, (batch_b * wide * dt_b).max(16))?;
-        let p_ng_cin = arena.alloc_u8(dev, (batch_b * wide * dt_b).max(16))?;
-
-        let p_gdn_proj = arena.alloc_u8(dev, (batch_b * m.gdn_proj.max(1) * dt_b).max(16))?;
-        let p_gdn_mixed = arena.alloc_u8(dev, (batch_b * m.gdn_qkv.max(1) * 4).max(16))?;
-        let p_gdn_y_f32 = arena.alloc_u8(dev, (batch_b * m.gdn_z.max(1) * 4).max(16))?;
-        let p_gdn_gated = arena.alloc_u8(dev, (batch_b * m.gdn_z.max(1) * dt_b).max(16))?;
-
-        let p_attn_proj = arena.alloc_u8(dev, (batch_b * m.attn_proj.max(1) * dt_b).max(16))?;
-        let p_attn_q = arena.alloc_u8(dev, (batch_b * m.attn_q.max(1) * dt_b).max(16))?;
-        let p_attn_sq = arena.alloc_u8(dev, (batch_b * m.attn_sq.max(1) * 4).max(16))?;
-        let score_stride = m.attn_complete_groups.max(1);
-        let p_attn_scores = arena.alloc_u8(dev, (batch_b * score_stride * 4).max(16))?;
-        let p_attn_sel = arena.alloc_u8(dev, (batch_b * m.attn_sel.max(1) * 4).max(16))?;
-        let p_attn_lse = arena.alloc_u8(dev, (batch_b * 64 * m.attn_heads.max(1) * 4).max(16))?;
-        let p_attn_part = arena.alloc_u8(dev, (batch_b * 64 * m.attn_q.max(1) * 4).max(16))?;
-        let p_attn_y = arena.alloc_u8(dev, (batch_b * m.attn_q.max(1) * dt_b).max(16))?;
-
-        let max_u = batch_b * m.moe_top_k.max(1) + 1;
-        let p_moe_router = arena.alloc_u8(dev, (batch_b * (m.moe_experts + 1).max(1) * dt_b).max(16))?;
-        let p_moe_top_idx = arena.alloc_u8(dev, (batch_b * m.moe_top_k.max(1) * 4).max(16))?;
-        let p_moe_top_w = arena.alloc_u8(dev, (batch_b * m.moe_top_k.max(1) * 4).max(16))?;
-        let p_moe_shared_w = arena.alloc_u8(dev, (batch_b * 4).max(16))?;
-        let p_moe_ue = arena.alloc_u8(dev, (max_u * 4).max(16))?;
-        let p_moe_um = arena.alloc_u8(dev, (max_u * 4).max(16))?;
-        let p_moe_us = arena.alloc_u8(dev, (max_u * BATCH_MAX_B).max(16))?;
-        let p_moe_nu = arena.alloc_u8(dev, 16)?;
-        let p_moe_inter = arena.alloc_u8(dev, (batch_b * (m.moe_top_k + 1).max(1) * m.moe_inner.max(1) * dt_b).max(16))?;
-        let p_moe_part_out = arena.alloc_u8(dev, (batch_b * (m.moe_top_k + 1).max(1) * hidden * dt_b).max(16))?;
-
-        let p_logits = arena.alloc_u8(dev, batch_b * vocab * dt_b)?;
-        let p_am_vals = arena.alloc_u8(dev, batch_b * 64 * 4)?;
-        let p_am_idxs = arena.alloc_u8(dev, batch_b * 64 * 4)?;
+        let BatchSharedPtrs {
+            p_inv_axis, p_inv_freq, p_h_a, p_h_b, p_cos, p_sin,
+            p_sm_normed, p_sm_low, p_mixed, p_back, p_layer_out,
+            p_ng_k, p_ng_v, p_ng_gated, p_ng_cin,
+            p_gdn_proj, p_gdn_mixed, p_gdn_y_f32, p_gdn_gated,
+            p_attn_proj, p_attn_q, p_attn_sq, p_attn_scores, p_attn_sel, p_attn_lse, p_attn_part, p_attn_y,
+            p_moe_router, p_moe_top_idx, p_moe_top_w, p_moe_shared_w,
+            p_moe_ue, p_moe_um, p_moe_us, p_moe_nu, p_moe_inter, p_moe_part_out,
+            p_logits, p_am_vals, p_am_idxs, score_stride,
+        } = shared.ptrs;
 
         let default_stream = dev.cuda_stream();
         let (p_params, _gp) = d_params.device_ptr_mut(&default_stream);
@@ -321,11 +479,12 @@ impl CudaBatchDecodePlan {
         drop(_gt);
 
         // Synchronize Candle's default stream so all scratch/weight allocations are visible to `cap_stream`,
-        // then warm up cuBLAS/cuBLASLt outside capture for every distinct GEMM shape used in the graph.
+        // then lock the shared `CublasHandle` exclusively for warmup + graph capture.
         default_stream.synchronize()?;
         let cap_stream = CudaRawStream::new_nonblocking()?;
         let raw_stream = cap_stream.raw();
-        let cublas = CublasHandle::new(p_cublas_ws, CUBLAS_WORKSPACE_BYTES, raw_stream)?;
+        let cublas = shared.cublas.lock().unwrap_or_else(|e| e.into_inner());
+        cublas.set_stream(raw_stream)?;
 
         let gemm = |x: u64, w: u64, y: u64, m_rows: usize, n_cols: usize, k_dim: usize, trans_w: bool| -> Result<()> {
             cublas.gemm(c_int::from(trans_w), x, w, y, m_rows, n_cols, k_dim, dtype)
@@ -682,6 +841,7 @@ impl CudaBatchDecodePlan {
             check_cuda(rc_am, "batch verify_argmax_v")
         })?;
         cublas.set_stream(stream_ptr(&default_stream))?;
+        drop(cublas);
         drop(cap_stream);
 
         let keep_ngram_gpu: Vec<NgramGpuPtrs> =
@@ -695,7 +855,6 @@ impl CudaBatchDecodePlan {
             ngram_row_bytes,
             has_ngram,
             exec,
-            _cublas: cublas,
             host_params,
             host_ngram,
             host_logits_row: vec![0u8; vocab * dt_b],
@@ -703,10 +862,7 @@ impl CudaBatchDecodePlan {
             d_ngram_rows,
             d_next_toks,
             p_logits,
-            dummy_active_buf,
-            dummy_kv_slab,
-            dummy_idx_slab,
-            _arena: arena,
+            shared,
             _keep_alive: pinned.keep_alive,
             _keep_ngram_gpu: keep_ngram_gpu,
         })
@@ -720,9 +876,9 @@ impl CudaBatchDecodePlan {
         let stream = self.dev.cuda_stream();
         let raw_stream = stream_ptr(&stream);
 
-        let (dummy_act, _) = self.dummy_active_buf.device_ptr(&stream);
-        let (dummy_kv, _) = self.dummy_kv_slab.device_ptr(&stream);
-        let (dummy_idx, _) = self.dummy_idx_slab.device_ptr(&stream);
+        let (dummy_act, _) = self.shared.dummy_active_buf.device_ptr(&stream);
+        let (dummy_kv, _) = self.shared.dummy_kv_slab.device_ptr(&stream);
+        let (dummy_idx, _) = self.shared.dummy_idx_slab.device_ptr(&stream);
 
         let mut params = BatchDecodeParams::default();
         for b in 0..self.batch_b {
@@ -844,5 +1000,79 @@ impl CudaBatchDecodePlan {
                 .collect()),
             _ => unreachable!(),
         }
+    }
+}
+
+/// Bucketed multi-user batch plan bank (`B ∈ {2, 4, 6, 8}`) sharing ONE `BatchSharedResources`
+/// (`dummy_active_buf` + `CublasHandle` + `ScratchArena`) across all buckets (~250–360 MiB VRAM saved).
+pub struct CudaBatchPlanBank {
+    dev: CudaDevice,
+    shared: Arc<BatchSharedResources>,
+    plan_2: Option<CudaBatchDecodePlan>,
+    plan_4: Option<CudaBatchDecodePlan>,
+    plan_6: Option<CudaBatchDecodePlan>,
+    plan_8: Option<CudaBatchDecodePlan>,
+}
+
+impl CudaBatchPlanBank {
+    pub fn bucket_for(needed: usize) -> usize {
+        match needed {
+            0..=2 => 2,
+            3..=4 => 4,
+            5..=6 => 6,
+            _ => 8,
+        }
+    }
+
+    pub fn new(spec: &DecodePlanSpec, layout: &CudaStateLayout, dev: &CudaDevice, max_b: usize) -> Result<Self> {
+        let bucket_max = Self::bucket_for(max_b.clamp(2, BATCH_MAX_B));
+        let shared = BatchSharedResources::new(spec, layout, dev, bucket_max)?;
+        Ok(Self {
+            dev: dev.clone(),
+            shared,
+            plan_2: None,
+            plan_4: None,
+            plan_6: None,
+            plan_8: None,
+        })
+    }
+
+    pub fn shared(&self) -> &Arc<BatchSharedResources> {
+        &self.shared
+    }
+
+    pub fn prewarm_buckets(&mut self, spec: &DecodePlanSpec, layout: &CudaStateLayout) -> Result<()> {
+        for b in BATCH_BUCKETS {
+            if b <= self.shared.max_b {
+                let _ = self.ensure_plan(spec, layout, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure_plan(
+        &mut self,
+        spec: &DecodePlanSpec,
+        layout: &CudaStateLayout,
+        needed: usize,
+    ) -> Result<&mut CudaBatchDecodePlan> {
+        ensure!((2..=self.shared.max_b).contains(&needed), "needed {needed} out of 2..={}", self.shared.max_b);
+        let bucket = Self::bucket_for(needed);
+        let slot = match bucket {
+            2 => &mut self.plan_2,
+            4 => &mut self.plan_4,
+            6 => &mut self.plan_6,
+            _ => &mut self.plan_8,
+        };
+        if slot.is_none() {
+            *slot = Some(CudaBatchDecodePlan::build_shared(
+                spec,
+                layout,
+                &self.dev,
+                bucket,
+                Arc::clone(&self.shared),
+            )?);
+        }
+        Ok(slot.as_mut().expect("plan just initialized"))
     }
 }

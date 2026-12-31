@@ -205,6 +205,77 @@ __global__ void batch_ngram_conv_silu_add_kernel(
 
 // ---------------------------------------------------------------- Stateful Kernel 1: Multi-Slot Gated DeltaNet
 
+// Vectorized BF16 `uint4` (8-element) multi-slot causal depthwise conv1d + SiLU.
+__global__ void batch_gdn_conv1d_silu_bf16_vec8_kernel(
+    const BatchDecodeParams* __restrict__ params,
+    const __nv_bfloat16* __restrict__ proj,
+    const __nv_bfloat16* __restrict__ conv_w,
+    float* __restrict__ mixed_f32,
+    uint64_t rec_conv_offset,
+    int proj_cols,
+    int qkv_dim,
+    int kernel_size,
+    int batch_b
+) {
+    const int b = blockIdx.y;
+    const int n8 = qkv_dim >> 3;
+    const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch_b || c8 >= n8 || !(params->valid_mask & (1u << b))) return;
+
+    const int keep = kernel_size - 1;
+    const uint4* proj8 = reinterpret_cast<const uint4*>(proj + static_cast<size_t>(b) * proj_cols);
+    const uint4* conv8 = reinterpret_cast<const uint4*>(conv_w);
+    uint4* past8 = reinterpret_cast<uint4*>(params->active_buf_ptrs[b] + rec_conv_offset);
+    float4* mixed4 = reinterpret_cast<float4*>(mixed_f32 + static_cast<size_t>(b) * qkv_dim);
+
+    const uint4 x_cur = proj8[c8];
+    const uint4 w_last = conv8[static_cast<size_t>(keep) * n8 + c8];
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_cur);
+    const __nv_bfloat162* wl2 = reinterpret_cast<const __nv_bfloat162*>(&w_last);
+
+    float acc[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(x2[i]);
+        const float2 wf = __bfloat1622float2(wl2[i]);
+        acc[2 * i] = xf.x * wf.x;
+        acc[2 * i + 1] = xf.y * wf.y;
+    }
+
+    uint4 p_reg[8];
+    for (int k = 0; k < keep; ++k) {
+        const size_t idx8 = static_cast<size_t>(k) * n8 + c8;
+        const uint4 pr = past8[idx8];
+        const uint4 wr = conv8[idx8];
+        p_reg[k] = pr;
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pr);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pf = __bfloat1622float2(p2[i]);
+            const float2 wf = __bfloat1622float2(w2[i]);
+            acc[2 * i] = fmaf(pf.x, wf.x, acc[2 * i]);
+            acc[2 * i + 1] = fmaf(pf.y, wf.y, acc[2 * i + 1]);
+        }
+    }
+
+    for (int k = 0; k < keep - 1; ++k) {
+        past8[static_cast<size_t>(k) * n8 + c8] = p_reg[k + 1];
+    }
+    if (keep > 0) {
+        past8[static_cast<size_t>(keep - 1) * n8 + c8] = x_cur;
+    }
+
+    mixed4[2 * c8] = make_float4(
+        qwen4::silu_f32(acc[0]), qwen4::silu_f32(acc[1]),
+        qwen4::silu_f32(acc[2]), qwen4::silu_f32(acc[3])
+    );
+    mixed4[2 * c8 + 1] = make_float4(
+        qwen4::silu_f32(acc[4]), qwen4::silu_f32(acc[5]),
+        qwen4::silu_f32(acc[6]), qwen4::silu_f32(acc[7])
+    );
+}
+
 template <typename T>
 __global__ void batch_gdn_conv1d_silu_kernel(
     const BatchDecodeParams* __restrict__ params,
@@ -538,7 +609,7 @@ __global__ void batch_attn_indexer_topk_kernel(
     );
 }
 
-template <typename T>
+template <typename T, int NumSplits>
 __global__ void batch_attn_sparse_splitk_kernel(
     const BatchDecodeParams* __restrict__ params,
     const T* __restrict__ q_all,
@@ -559,13 +630,13 @@ __global__ void batch_attn_sparse_splitk_kernel(
     const int total_tokens = params->past_lens[b] + 1;
     const T* k_slab = reinterpret_cast<const T*>(params->k_slab_ptrs[b] + kv_layer_byte_off);
     const T* v_slab = reinterpret_cast<const T*>(params->v_slab_ptrs[b] + kv_layer_byte_off);
-    qwen4::attn_sparse_decode_splitk_body<T>(
+    qwen4::attn_sparse_decode_splitk_body<T, NumSplits>(
         q_all + static_cast<size_t>(b) * heads * dim,
         k_slab,
         v_slab,
         sel_all + static_cast<size_t>(b) * max_groups,
-        partial_lse_all + static_cast<size_t>(b) * qwen4::ATTN_NUM_SPLITS * heads,
-        partial_out_all + static_cast<size_t>(b) * qwen4::ATTN_NUM_SPLITS * heads * dim,
+        partial_lse_all + static_cast<size_t>(b) * NumSplits * heads,
+        partial_out_all + static_cast<size_t>(b) * NumSplits * heads * dim,
         total_tokens,
         heads,
         kv_heads,
@@ -576,7 +647,7 @@ __global__ void batch_attn_sparse_splitk_kernel(
     );
 }
 
-template <typename T>
+template <typename T, int NumSplits>
 __global__ void batch_attn_combine_gate_kernel(
     const BatchDecodeParams* __restrict__ params,
     const float* __restrict__ partial_lse_all,
@@ -598,9 +669,9 @@ __global__ void batch_attn_combine_gate_kernel(
         }
         return;
     }
-    qwen4::attn_decode_combine_gate_block<T>(
-        partial_lse_all + static_cast<size_t>(b) * qwen4::ATTN_NUM_SPLITS * heads,
-        partial_out_all + static_cast<size_t>(b) * qwen4::ATTN_NUM_SPLITS * heads * dim,
+    qwen4::attn_decode_combine_gate_block<T, NumSplits>(
+        partial_lse_all + static_cast<size_t>(b) * NumSplits * heads,
+        partial_out_all + static_cast<size_t>(b) * NumSplits * heads * dim,
         proj_all + static_cast<size_t>(b) * proj_cols,
         out_all + static_cast<size_t>(b) * heads * dim,
         heads,
@@ -620,9 +691,33 @@ int launch_batch_gdn(
     const int z_offset = qkv_dim;
     const int proj_cols = qkv_dim + heads * vd + 2 * heads;
 
-    batch_gdn_conv1d_silu_kernel<T><<<dim3((qkv_dim + 255) / 256, batch_b), 256, 0, stream>>>(
-        params, proj, conv_w, scratch_mixed, rec_conv_offset, proj_cols, qkv_dim, kernel_size, batch_b
-    );
+    bool vec_conv = false;
+    if constexpr (sizeof(T) == 2) {
+        const int keep = kernel_size - 1;
+        if (keep <= 8 && (qkv_dim & 7) == 0 && (proj_cols & 7) == 0 && (rec_conv_offset & 15u) == 0u
+            && ((reinterpret_cast<uintptr_t>(proj) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(conv_w) & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(scratch_mixed) & 15u) == 0u)) {
+            const int n8 = qkv_dim >> 3;
+            batch_gdn_conv1d_silu_bf16_vec8_kernel<<<dim3((n8 + 127) / 128, batch_b), 128, 0, stream>>>(
+                params,
+                reinterpret_cast<const __nv_bfloat16*>(proj),
+                reinterpret_cast<const __nv_bfloat16*>(conv_w),
+                scratch_mixed,
+                rec_conv_offset,
+                proj_cols,
+                qkv_dim,
+                kernel_size,
+                batch_b
+            );
+            vec_conv = true;
+        }
+    }
+    if (!vec_conv) {
+        batch_gdn_conv1d_silu_kernel<T><<<dim3((qkv_dim + 255) / 256, batch_b), 256, 0, stream>>>(
+            params, proj, conv_w, scratch_mixed, rec_conv_offset, proj_cols, qkv_dim, kernel_size, batch_b
+        );
+    }
     QWEN4_CUDA_CHECK_LAST();
 
     batch_gdn_delta_rule_kernel<T><<<dim3(heads, (vd + 31) / 32, batch_b), dim3(16, 16), 0, stream>>>(
@@ -673,15 +768,29 @@ int launch_batch_attn(
 
     const float scale = rsqrtf(static_cast<float>(dim));
     const int share = heads / kv_heads;
-    batch_attn_sparse_splitk_kernel<T><<<dim3(qwen4::ATTN_NUM_SPLITS, kv_heads, batch_b), share * 32, 0, stream>>>(
-        params, scratch_q, scratch_sel, scratch_lse, scratch_part_out, kv_layer_byte_off,
-        heads, kv_heads, dim, group, max_groups, scale, batch_b
-    );
-    QWEN4_CUDA_CHECK_LAST();
+    if (batch_b >= 4) {
+        constexpr int SPLITS = 16;
+        batch_attn_sparse_splitk_kernel<T, SPLITS><<<dim3(SPLITS, kv_heads, batch_b), share * 32, 0, stream>>>(
+            params, scratch_q, scratch_sel, scratch_lse, scratch_part_out, kv_layer_byte_off,
+            heads, kv_heads, dim, group, max_groups, scale, batch_b
+        );
+        QWEN4_CUDA_CHECK_LAST();
 
-    batch_attn_combine_gate_kernel<T><<<dim3(heads, batch_b), qwen4::next_pow2_clamped(dim), 0, stream>>>(
-        params, scratch_lse, scratch_part_out, proj, out, heads, dim, proj_cols, batch_b
-    );
+        batch_attn_combine_gate_kernel<T, SPLITS><<<dim3(heads, batch_b), qwen4::next_pow2_clamped(dim), 0, stream>>>(
+            params, scratch_lse, scratch_part_out, proj, out, heads, dim, proj_cols, batch_b
+        );
+    } else {
+        constexpr int SPLITS = qwen4::ATTN_NUM_SPLITS;
+        batch_attn_sparse_splitk_kernel<T, SPLITS><<<dim3(SPLITS, kv_heads, batch_b), share * 32, 0, stream>>>(
+            params, scratch_q, scratch_sel, scratch_lse, scratch_part_out, kv_layer_byte_off,
+            heads, kv_heads, dim, group, max_groups, scale, batch_b
+        );
+        QWEN4_CUDA_CHECK_LAST();
+
+        batch_attn_combine_gate_kernel<T, SPLITS><<<dim3(heads, batch_b), qwen4::next_pow2_clamped(dim), 0, stream>>>(
+            params, scratch_lse, scratch_part_out, proj, out, heads, dim, proj_cols, batch_b
+        );
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

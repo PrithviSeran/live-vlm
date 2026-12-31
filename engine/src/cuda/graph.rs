@@ -10,6 +10,21 @@ use candle_core::backend::BackendDevice;
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits};
 use candle_core::{CudaDevice, DType, Storage, Tensor};
 use std::ffi::{c_int, c_void};
+use std::sync::OnceLock;
+
+/// Maximum batch/verify `M` routed to our custom `qwen4_gemv_bf16` kernel when `N >= 2048`
+/// (`ENGINE_GEMV_MAX_M`, default `3`, so `M >= 4 && N >= 2048` uses cuBLAS Tensor Cores;
+/// set `ENGINE_GEMV_MAX_M=8` on H200 to A/B pure GEMV against cuBLAS for `M = 4, 6, 8`).
+fn gemv_max_m() -> usize {
+    static MAX_M: OnceLock<usize> = OnceLock::new();
+    *MAX_M.get_or_init(|| {
+        std::env::var("ENGINE_GEMV_MAX_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .min(8)
+    })
+}
 
 pub(super) const CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const HOST_NGRAM_OFFSET: usize = 64;
@@ -180,11 +195,17 @@ impl Drop for CudaGraphExec {
 
 pub(super) struct CublasHandle(*mut c_void);
 
+unsafe impl Send for CublasHandle {}
+
 impl CublasHandle {
     pub(super) fn new(ws_addr: u64, ws_bytes: usize, stream: *mut c_void) -> Result<Self> {
         let mut handle = std::ptr::null_mut();
         check_cublas(unsafe { super::qwen4_cublas_create(&mut handle, ws_addr as *mut c_void, ws_bytes, stream) }, "qwen4_cublas_create")?;
         Ok(Self(handle))
+    }
+
+    pub(super) fn raw(&self) -> *mut c_void {
+        self.0
     }
 
     pub(super) fn set_stream(&self, stream: *mut c_void) -> Result<()> {
@@ -207,12 +228,19 @@ impl CublasHandle {
 
     /// Native `[N, K]` linear projection (`y[m, n] = x[m, k] @ w_nk[n, k]^T`):
     /// dispatches small-M BF16 (`1 <= m <= 8`) to our high-bandwidth `qwen4_gemv_bf16` kernel
+    /// unless `m > ENGINE_GEMV_MAX_M && n >= 2048` (where cuBLAS `trans_w = 1` Tensor Cores win),
     /// and falls back to cuBLAS `trans_w = 1` for F32 / unaligned / `m > 8`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_nk(
         &self, x: u64, w_nk: u64, y: u64, m: usize, n: usize, k: usize, dtype: DType, stream: *mut c_void,
     ) -> Result<()> {
-        if dtype == DType::BF16 && (1..=8).contains(&m) && (k & 7) == 0 && (x & 15) == 0 && (w_nk & 15) == 0 {
+        let use_gemv = dtype == DType::BF16
+            && (1..=8).contains(&m)
+            && (m <= gemv_max_m() || n < 2048)
+            && (k & 7) == 0
+            && (x & 15) == 0
+            && (w_nk & 15) == 0;
+        if use_gemv {
             check_cuda(
                 unsafe {
                     super::qwen4_gemv_bf16(

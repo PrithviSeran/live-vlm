@@ -430,7 +430,11 @@ __global__ void stream_mix_up_mean_1tok_kernel(
 
 constexpr int SM_VERIFY_MAX_V = 8;
 
-template <typename T>
+__device__ __forceinline__ uint4 sm_ldg_evict_first_u4(const uint4* ptr) {
+    return __ldcs(ptr);
+}
+
+template <typename T, int TokensConst>
 __global__ void stream_mix_down_back_v_kernel(
     const T* __restrict__ normed,
     const T* __restrict__ down_and_back,
@@ -441,6 +445,8 @@ __global__ void stream_mix_down_back_v_kernel(
     int lowrank,
     int streams
 ) {
+    constexpr int MAX_T = (TokensConst > 0) ? TokensConst : SM_VERIFY_MAX_V;
+    const int mt = (TokensConst > 0) ? TokensConst : tokens;
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -449,9 +455,9 @@ __global__ void stream_mix_down_back_v_kernel(
     const size_t W = static_cast<size_t>(wide);
     const T* w_row = down_and_back + static_cast<size_t>(row) * W;
 
-    float acc[SM_VERIFY_MAX_V];
+    float acc[MAX_T];
     #pragma unroll
-    for (int t = 0; t < SM_VERIFY_MAX_V; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     bool vec = false;
     if constexpr (sizeof(T) == 2) {
@@ -460,13 +466,14 @@ __global__ void stream_mix_down_back_v_kernel(
             const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
             #pragma unroll 4
             for (int i = tid; i < n8; i += blockDim.x) {
-                const uint4 wr = __ldg(wv8 + i);
+                const uint4 wr = sm_ldg_evict_first_u4(wv8 + i);
                 const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
                 float2 wf[4];
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) wf[c] = __bfloat1622float2(w2[c]);
-                for (int t = 0; t < tokens; ++t) {
-                    const uint4 nr = reinterpret_cast<const uint4*>(normed + static_cast<size_t>(t) * W)[i];
+                #pragma unroll
+                for (int t = 0; t < mt; ++t) {
+                    const uint4 nr = __ldg(reinterpret_cast<const uint4*>(normed + static_cast<size_t>(t) * W) + i);
                     const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nr);
                     float a = acc[t];
                     #pragma unroll
@@ -484,14 +491,16 @@ __global__ void stream_mix_down_back_v_kernel(
     if (!vec) {
         for (int j = tid; j < wide; j += blockDim.x) {
             const float wv = qwen4::to_f32(w_row[j]);
-            for (int t = 0; t < tokens; ++t) {
+            #pragma unroll
+            for (int t = 0; t < mt; ++t) {
                 acc[t] = fmaf(qwen4::to_f32(normed[static_cast<size_t>(t) * W + static_cast<size_t>(j)]), wv, acc[t]);
             }
         }
     }
 
-    __shared__ float smem[SM_VERIFY_MAX_V][8];
-    for (int t = 0; t < tokens; ++t) {
+    __shared__ float smem[MAX_T][8];
+    #pragma unroll
+    for (int t = 0; t < mt; ++t) {
         const float v = qwen4::warp_reduce_sum(acc[t]);
         if (lane == 0) smem[t][warp] = v;
     }
@@ -499,7 +508,8 @@ __global__ void stream_mix_down_back_v_kernel(
 
     if (warp == 0) {
         const float inv_s = 1.0f / static_cast<float>(streams);
-        for (int t = 0; t < tokens; ++t) {
+        #pragma unroll
+        for (int t = 0; t < mt; ++t) {
             float total = (lane < nwarps) ? smem[t][lane] : 0.0f;
             total = qwen4::warp_reduce_sum(total);
             if (lane == 0) {
@@ -516,7 +526,7 @@ __global__ void stream_mix_down_back_v_kernel(
     }
 }
 
-template <typename T, bool Fast4x8>
+template <typename T, bool Fast4x8, int TokensConst>
 __global__ void stream_mix_up_mean_v_kernel(
     const T* __restrict__ low,
     const T* __restrict__ up,
@@ -527,9 +537,11 @@ __global__ void stream_mix_up_mean_v_kernel(
     int lowrank,
     int streams
 ) {
+    constexpr int MAX_T = (TokensConst > 0) ? TokensConst : SM_VERIFY_MAX_V;
+    const int mt = (TokensConst > 0) ? TokensConst : tokens;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     T* s_low = reinterpret_cast<T*>(smem_raw);
-    const int total_low = tokens * lowrank;
+    const int total_low = mt * lowrank;
     if constexpr (sizeof(T) == 2) {
         if ((total_low & 7) == 0 && qwen4::is_aligned16(low) && qwen4::is_aligned16(s_low)) {
             const int n8 = total_low >> 3;
@@ -559,18 +571,19 @@ __global__ void stream_mix_up_mean_v_kernel(
         const uint4* wv8 = reinterpret_cast<const uint4*>(up + (static_cast<size_t>(s) * H + static_cast<size_t>(d)) * L);
         const uint4* sl8 = reinterpret_cast<const uint4*>(s_low);
 
-        float dot[SM_VERIFY_MAX_V];
+        float dot[MAX_T];
         #pragma unroll
-        for (int t = 0; t < SM_VERIFY_MAX_V; ++t) dot[t] = 0.0f;
+        for (int t = 0; t < MAX_T; ++t) dot[t] = 0.0f;
 
         #pragma unroll 4
         for (int i = sl; i < n8; i += 8) {
-            const uint4 wr = __ldg(wv8 + i);
+            const uint4 wr = sm_ldg_evict_first_u4(wv8 + i);
             const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
             float2 wf[4];
             #pragma unroll
             for (int c = 0; c < 4; ++c) wf[c] = __bfloat1622float2(w2[c]);
-            for (int t = 0; t < tokens; ++t) {
+            #pragma unroll
+            for (int t = 0; t < mt; ++t) {
                 const uint4 lr = sl8[t * n8 + i];
                 const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lr);
                 float a = dot[t];
@@ -584,7 +597,8 @@ __global__ void stream_mix_up_mean_v_kernel(
             }
         }
 
-        for (int t = 0; t < tokens; ++t) {
+        #pragma unroll
+        for (int t = 0; t < mt; ++t) {
             float dt = dot[t];
             #pragma unroll
             for (int offset = 4; offset > 0; offset >>= 1) {
@@ -599,15 +613,15 @@ __global__ void stream_mix_up_mean_v_kernel(
             }
         }
     } else {
-        float sum_streams[SM_VERIFY_MAX_V];
+        float sum_streams[MAX_T];
         #pragma unroll
-        for (int t = 0; t < SM_VERIFY_MAX_V; ++t) sum_streams[t] = 0.0f;
+        for (int t = 0; t < MAX_T; ++t) sum_streams[t] = 0.0f;
 
         for (int s = 0; s < streams; ++s) {
             const T* w_row = up + (static_cast<size_t>(s) * H + static_cast<size_t>(d)) * L;
-            float dot[SM_VERIFY_MAX_V];
+            float dot[MAX_T];
             #pragma unroll
-            for (int t = 0; t < SM_VERIFY_MAX_V; ++t) dot[t] = 0.0f;
+            for (int t = 0; t < MAX_T; ++t) dot[t] = 0.0f;
 
             bool vec = false;
             if constexpr (sizeof(T) == 2) {
@@ -616,12 +630,13 @@ __global__ void stream_mix_up_mean_v_kernel(
                     const uint4* wv8 = reinterpret_cast<const uint4*>(w_row);
                     const uint4* sl8 = reinterpret_cast<const uint4*>(s_low);
                     for (int i = lane; i < n8; i += 32) {
-                        const uint4 wr = __ldg(wv8 + i);
+                        const uint4 wr = sm_ldg_evict_first_u4(wv8 + i);
                         const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
                         float2 wf[4];
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) wf[c] = __bfloat1622float2(w2[c]);
-                        for (int t = 0; t < tokens; ++t) {
+                        #pragma unroll
+                        for (int t = 0; t < mt; ++t) {
                             const uint4 lr = sl8[t * n8 + i];
                             const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lr);
                             float a = dot[t];
@@ -640,12 +655,14 @@ __global__ void stream_mix_up_mean_v_kernel(
             if (!vec) {
                 for (int j = lane; j < lowrank; j += 32) {
                     const float wv = qwen4::to_f32(w_row[j]);
-                    for (int t = 0; t < tokens; ++t) {
+                    #pragma unroll
+                    for (int t = 0; t < mt; ++t) {
                         dot[t] = fmaf(qwen4::to_f32(s_low[static_cast<size_t>(t) * L + static_cast<size_t>(j)]), wv, dot[t]);
                     }
                 }
             }
-            for (int t = 0; t < tokens; ++t) {
+            #pragma unroll
+            for (int t = 0; t < mt; ++t) {
                 const float dt = qwen4::warp_reduce_sum(dot[t]);
                 if (lane == 0) {
                     const size_t n_idx = (static_cast<size_t>(t) * static_cast<size_t>(streams) + static_cast<size_t>(s)) * H + static_cast<size_t>(d);
@@ -655,7 +672,8 @@ __global__ void stream_mix_up_mean_v_kernel(
         }
         if (lane == 0) {
             const float inv_s = 1.0f / static_cast<float>(streams);
-            for (int t = 0; t < tokens; ++t) {
+            #pragma unroll
+            for (int t = 0; t < mt; ++t) {
                 mixed_out[static_cast<size_t>(t) * H + static_cast<size_t>(d)] = qwen4::from_f32<T>(sum_streams[t] * inv_s);
             }
         }
@@ -821,6 +839,30 @@ int launch_stream_mix_decode_impl(
     return static_cast<int>(cudaGetLastError());
 }
 
+template <typename T, int TokensConst>
+int dispatch_stream_mix_verify_v_t(
+    const T* down_and_back, const T* up,
+    T* scratch_normed, T* scratch_low, T* mixed_out, T* back_out,
+    int tokens, int hidden, int wide, int db_rows, int lowrank, int streams,
+    size_t up_smem, bool fast4x8, cudaStream_t stream
+) {
+    stream_mix_down_back_v_kernel<T, TokensConst><<<db_rows, 256, 0, stream>>>(
+        scratch_normed, down_and_back, scratch_low, back_out, tokens, wide, lowrank, streams
+    );
+    QWEN4_CUDA_CHECK_LAST();
+
+    if (fast4x8) {
+        stream_mix_up_mean_v_kernel<T, true, TokensConst><<<(hidden + 3) / 4, 128, up_smem, stream>>>(
+            scratch_low, up, scratch_normed, mixed_out, tokens, hidden, lowrank, streams
+        );
+    } else {
+        stream_mix_up_mean_v_kernel<T, false, TokensConst><<<(hidden + 3) / 4, 128, up_smem, stream>>>(
+            scratch_low, up, scratch_normed, mixed_out, tokens, hidden, lowrank, streams
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 template <typename T>
 int launch_stream_mix_verify_v(
     const T* x, const float* norm_scale, const T* down_and_back, const T* up,
@@ -844,25 +886,21 @@ int launch_stream_mix_verify_v(
     }
 
     const int db_rows = lowrank + (back_out != nullptr ? streams : 0);
-    stream_mix_down_back_v_kernel<T><<<db_rows, 256, 0, stream>>>(
-        scratch_normed, down_and_back, scratch_low, back_out, tokens, wide, lowrank, streams
-    );
-    QWEN4_CUDA_CHECK_LAST();
-
     const size_t up_smem = static_cast<size_t>(tokens) * static_cast<size_t>(lowrank) * sizeof(T);
     if (up_smem > 48u * 1024u) return static_cast<int>(cudaErrorInvalidValue);
     const bool fast4x8 = (sizeof(T) == 2) && (streams == 4) && ((lowrank & 63) == 0)
         && ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u);
-    if (fast4x8) {
-        stream_mix_up_mean_v_kernel<T, true><<<(hidden + 3) / 4, 128, up_smem, stream>>>(
-            scratch_low, up, scratch_normed, mixed_out, tokens, hidden, lowrank, streams
-        );
-    } else {
-        stream_mix_up_mean_v_kernel<T, false><<<(hidden + 3) / 4, 128, up_smem, stream>>>(
-            scratch_low, up, scratch_normed, mixed_out, tokens, hidden, lowrank, streams
-        );
+
+    switch (tokens) {
+        case 2: return dispatch_stream_mix_verify_v_t<T, 2>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 3: return dispatch_stream_mix_verify_v_t<T, 3>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 4: return dispatch_stream_mix_verify_v_t<T, 4>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 5: return dispatch_stream_mix_verify_v_t<T, 5>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 6: return dispatch_stream_mix_verify_v_t<T, 6>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 7: return dispatch_stream_mix_verify_v_t<T, 7>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        case 8: return dispatch_stream_mix_verify_v_t<T, 8>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
+        default: return dispatch_stream_mix_verify_v_t<T, 0>(down_and_back, up, scratch_normed, scratch_low, mixed_out, back_out, tokens, hidden, wide, db_rows, lowrank, streams, up_smem, fast4x8, stream);
     }
-    return static_cast<int>(cudaGetLastError());
 }
 
 template <typename T>

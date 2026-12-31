@@ -7,6 +7,63 @@ namespace {
 
 constexpr int GEMV_MAX_M = 8;
 
+// Streaming L1/L2 evict-first 128-bit weight load (`LDG.E.EF.128` on Hopper) to avoid
+// polluting L2 with single-use weight matrices while keeping activations L1/L2-resident.
+__device__ __forceinline__ uint4 ldg_evict_first_u4(const uint4* ptr) {
+    return __ldcs(ptr);
+}
+
+// High-occupancy Split-K multi-warp BF16 GEMV for M = 1, N <= 2048 (`out_w`, `router_sg`).
+// Each block computes 1 output row with `WarpsPerRow` warps splitting `K`, strictly deterministic
+// FP32 accumulation (zero atomics, zero dynamic SMEM, STACK:0).
+template <int WarpsPerRow>
+__global__ void gemv_bf16_m1_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int n,
+    int k
+) {
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n8 = k >> 3;
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const uint4* w8 = reinterpret_cast<const uint4*>(w) + static_cast<size_t>(row) * static_cast<size_t>(n8);
+
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = tid; i < n8; i += WarpsPerRow * 32) {
+        const uint4 xr = __ldg(x8 + i);
+        const uint4 wr = ldg_evict_first_u4(w8 + i);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wr);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float2 xf = __bfloat1622float2(x2[c]);
+            const float2 wf = __bfloat1622float2(w2[c]);
+            acc = fmaf(xf.x, wf.x, acc);
+            acc = fmaf(xf.y, wf.y, acc);
+        }
+    }
+
+    acc = qwen4::warp_reduce_sum(acc);
+    __shared__ float s_red[WarpsPerRow];
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int wp = 0; wp < WarpsPerRow; ++wp) {
+            total += s_red[wp];
+        }
+        y[row] = __float2bfloat16(total);
+    }
+}
+
 // High-bandwidth Hopper/Ada BF16 multi-row warp GEMV for native [N, K] row-major weights:
 //   y[M, N] = x[M, K] @ w[N, K]^T
 // Strict IEEE FP32 accumulation (fmaf), BF16 output rounding, zero atomics.
@@ -58,8 +115,8 @@ __global__ void gemv_bf16_nk_kernel(
                 #pragma unroll 4
                 for (int i = lane; i < n8; i += 32) {
                     const uint4 xr = sx8[i];
-                    const uint4 w0r = __ldg(w0 + i);
-                    const uint4 w1r = __ldg(w1 + i);
+                    const uint4 w0r = ldg_evict_first_u4(w0 + i);
+                    const uint4 w1r = ldg_evict_first_u4(w1 + i);
                     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                     const __nv_bfloat162* w1_2 = reinterpret_cast<const __nv_bfloat162*>(&w1r);
@@ -76,7 +133,7 @@ __global__ void gemv_bf16_nk_kernel(
                 #pragma unroll 4
                 for (int i = lane; i < n8; i += 32) {
                     const uint4 xr = sx8[i];
-                    const uint4 w0r = __ldg(w0 + i);
+                    const uint4 w0r = ldg_evict_first_u4(w0 + i);
                     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                     #pragma unroll
@@ -105,8 +162,8 @@ __global__ void gemv_bf16_nk_kernel(
             if (has_r1) {
                 #pragma unroll 2
                 for (int i = lane; i < n8; i += 32) {
-                    const uint4 w0r = __ldg(w0 + i);
-                    const uint4 w1r = __ldg(w1 + i);
+                    const uint4 w0r = ldg_evict_first_u4(w0 + i);
+                    const uint4 w1r = ldg_evict_first_u4(w1 + i);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                     const __nv_bfloat162* w1_2 = reinterpret_cast<const __nv_bfloat162*>(&w1r);
                     float2 w0f[4], w1f[4];
@@ -115,6 +172,7 @@ __global__ void gemv_bf16_nk_kernel(
                         w0f[c] = __bfloat1622float2(w0_2[c]);
                         w1f[c] = __bfloat1622float2(w1_2[c]);
                     }
+                    #pragma unroll
                     for (int t = 0; t < mt; ++t) {
                         const uint4 xr = sx8[static_cast<size_t>(t) * K8 + i];
                         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
@@ -133,11 +191,12 @@ __global__ void gemv_bf16_nk_kernel(
             } else {
                 #pragma unroll 2
                 for (int i = lane; i < n8; i += 32) {
-                    const uint4 w0r = __ldg(w0 + i);
+                    const uint4 w0r = ldg_evict_first_u4(w0 + i);
                     const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                     float2 w0f[4];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) w0f[c] = __bfloat1622float2(w0_2[c]);
+                    #pragma unroll
                     for (int t = 0; t < mt; ++t) {
                         const uint4 xr = sx8[static_cast<size_t>(t) * K8 + i];
                         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
@@ -152,6 +211,7 @@ __global__ void gemv_bf16_nk_kernel(
                 }
             }
 
+            #pragma unroll
             for (int t = 0; t < mt; ++t) {
                 const float s0 = qwen4::warp_reduce_sum(acc0[t]);
                 if (lane == 0) y[static_cast<size_t>(t) * N + static_cast<size_t>(row0)] = __float2bfloat16(s0);
@@ -171,7 +231,7 @@ __global__ void gemv_bf16_nk_kernel(
             #pragma unroll 4
             for (int i = lane; i < n8; i += 32) {
                 const uint4 xr = sx8[i];
-                const uint4 w0r = __ldg(w0 + i);
+                const uint4 w0r = ldg_evict_first_u4(w0 + i);
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
                 const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                 #pragma unroll
@@ -190,11 +250,12 @@ __global__ void gemv_bf16_nk_kernel(
 
             #pragma unroll 4
             for (int i = lane; i < n8; i += 32) {
-                const uint4 w0r = __ldg(w0 + i);
+                const uint4 w0r = ldg_evict_first_u4(w0 + i);
                 const __nv_bfloat162* w0_2 = reinterpret_cast<const __nv_bfloat162*>(&w0r);
                 float2 w0f[4];
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) w0f[c] = __bfloat1622float2(w0_2[c]);
+                #pragma unroll
                 for (int t = 0; t < mt; ++t) {
                     const uint4 xr = sx8[static_cast<size_t>(t) * K8 + i];
                     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xr);
@@ -207,6 +268,7 @@ __global__ void gemv_bf16_nk_kernel(
                     acc0[t] = a0;
                 }
             }
+            #pragma unroll
             for (int t = 0; t < mt; ++t) {
                 const float s0 = qwen4::warp_reduce_sum(acc0[t]);
                 if (lane == 0) y[static_cast<size_t>(t) * N + static_cast<size_t>(row)] = __float2bfloat16(s0);
@@ -255,8 +317,13 @@ void dispatch_gemv_bf16_shape(
     cudaStream_t stream
 ) {
     if constexpr (MConst == 1) {
-        // M = 1: zero SMEM copy (x is <= 8 KB and L1/L2 resident), maximize active warps/SM on Hopper.
-        if (n >= 1024) {
+        // M = 1: zero SMEM copy (x is <= 8 KB and L1/L2 resident).
+        // Use Split-K multi-warp for N <= 2048 (`router_sg`, `out_w`) to saturate all 132 H200 SMs.
+        if (n <= 512 && k >= 1024) {
+            gemv_bf16_m1_splitk_kernel<8><<<n, 256, 0, stream>>>(x, w, y, n, k);
+        } else if (n <= 2048 && k >= 2048) {
+            gemv_bf16_m1_splitk_kernel<4><<<n, 128, 0, stream>>>(x, w, y, n, k);
+        } else if (n >= 1024) {
             const int blocks = (n + 3) / 4;
             gemv_bf16_nk_kernel<1, 4, 1, false><<<blocks, 128, 0, stream>>>(x, w, y, m, n, k);
         } else {
@@ -311,6 +378,10 @@ int qwen4_gemv_bf16(
         case 2: dispatch_gemv_bf16_shape<2>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
         case 3: dispatch_gemv_bf16_shape<3>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
         case 4: dispatch_gemv_bf16_shape<4>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
+        case 5: dispatch_gemv_bf16_shape<5>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
+        case 6: dispatch_gemv_bf16_shape<6>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
+        case 7: dispatch_gemv_bf16_shape<7>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
+        case 8: dispatch_gemv_bf16_shape<8>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
         default: dispatch_gemv_bf16_shape<0>(x, w, y, m, n, k, x_smem, use_smem, stream); break;
     }
     return static_cast<int>(cudaGetLastError());
