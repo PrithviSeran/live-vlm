@@ -102,6 +102,34 @@ impl Clone for State {
 }
 
 impl State {
+    /// Deep-copies all non-CUDA tensors (including `Rows::data`) so cloned template states never
+    /// share mutable KV storage across concurrent sessions on CPU/Metal.
+    pub(crate) fn deep_clone_non_cuda(&self) -> Result<Self> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            match l {
+                LayerState::Recurrent { memory, conv } => layers.push(LayerState::Recurrent {
+                    memory: memory.copy()?,
+                    conv: conv.copy()?,
+                }),
+                LayerState::Attention { keys, values, index, tail } => layers.push(LayerState::Attention {
+                    keys: Rows { data: keys.data.copy()?, len: keys.len },
+                    values: Rows { data: values.data.copy()?, len: values.len },
+                    index: Rows { data: index.data.copy()?, len: index.len },
+                    tail: tail.copy()?,
+                }),
+            }
+        }
+        Ok(Self {
+            layers,
+            ngram_conv: self.ngram_conv.as_ref().map(|t| t.copy()).transpose()?,
+            #[cfg(feature = "cuda")]
+            cuda: None,
+            last: self.last,
+            tokens: self.tokens,
+        })
+    }
+
     /// Copies every remembered value out, to compare two states exactly in tests.
     pub fn values(&self) -> Result<Vec<Tensor>> {
         #[cfg(feature = "cuda")]
@@ -770,6 +798,8 @@ struct Ngram {
     backing: NgramBacking,
     #[cfg(feature = "cuda")]
     gpu_parts: Arc<OnceLock<Vec<Tensor>>>,
+    #[cfg(feature = "cuda")]
+    gpu_gather: OnceLock<crate::cuda::state::NgramGpuGatherCache>,
     part_rows: usize,
     width: usize,
     multipliers: Vec<i64>,
@@ -832,6 +862,8 @@ impl Ngram {
             backing,
             #[cfg(feature = "cuda")]
             gpu_parts: Arc::new(OnceLock::new()),
+            #[cfg(feature = "cuda")]
+            gpu_gather: OnceLock::new(),
             part_rows,
             width,
             multipliers,
@@ -1041,9 +1073,45 @@ impl Ngram {
         Ok(picked)
     }
 
+    #[cfg(feature = "cuda")]
+    fn lookup_gpu(&self, ids: &[u32], last: [u32; 2], like: &Tensor) -> Result<Option<Tensor>> {
+        if !like.device().is_cuda() || !matches!(like.dtype(), DType::F32 | DType::BF16) {
+            return Ok(None);
+        }
+        let Some(parts) = self.gpu_parts.get() else {
+            return Ok(None);
+        };
+        if parts.first().is_none_or(|p| p.dtype() != like.dtype()) {
+            return Ok(None);
+        }
+        let cache = if let Some(c) = self.gpu_gather.get() {
+            c
+        } else {
+            let built = crate::cuda::state::NgramGpuGatherCache::new(
+                parts,
+                &self.multipliers,
+                &self.sizes,
+                &self.offsets,
+                self.per_ngram,
+                self.width,
+                self.part_rows,
+                self.eos,
+            )?;
+            let _ = self.gpu_gather.set(built);
+            self.gpu_gather.get().expect("gpu_gather initialized")
+        };
+        Ok(Some(cache.gather(ids, last, like.dtype())?))
+    }
+
     fn forward(&self, x: &Tensor, ids: &[u32], last: [u32; 2], past: &mut Tensor) -> Result<Tensor> {
         let (t, wide) = x.dims2()?;
         let hidden = wide / self.streams;
+        #[cfg(feature = "cuda")]
+        let e = match self.lookup_gpu(ids, last, x)? {
+            Some(gpu_e) => gpu_e,
+            None => self.lookup(&self.rows(ids, last), t, x)?,
+        };
+        #[cfg(not(feature = "cuda"))]
         let e = self.lookup(&self.rows(ids, last), t, x)?;
         #[cfg(feature = "cuda")]
         if x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::BF16) {
@@ -1115,7 +1183,10 @@ impl Ngram {
     #[allow(clippy::too_many_arguments)]
     fn forward_cuda(&self, x: &Tensor, ids: &[u32], last: [u32; 2], cs: &mut crate::cuda::state::CudaState) -> Result<Tensor> {
         let t = ids.len();
-        let e = self.lookup(&self.rows(ids, last), t, x)?;
+        let e = match self.lookup_gpu(ids, last, x)? {
+            Some(gpu_e) => gpu_e,
+            None => self.lookup(&self.rows(ids, last), t, x)?,
+        };
         let k_raw = self.key.forward(&e)?;
         let val = self.value.forward(&e)?;
         crate::cuda::ngram_fused_state(

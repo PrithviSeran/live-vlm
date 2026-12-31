@@ -9,18 +9,19 @@ use crate::server::stt_pool::{SttOutput, SttWorker};
 use crate::stream::{Event, Out};
 use crate::wire::{Arrived, Receiver, ToEngine, decode_frame, encode_frame};
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -61,14 +62,156 @@ enum SchedCmd {
         frame: crate::stream::Frame,
         now_s: f64,
     },
+    UserInput {
+        slot_id: usize,
+        conn_id: u64,
+        kind: String,
+        now_s: f64,
+    },
+    NativeZoom {
+        slot_id: usize,
+        conn_id: u64,
+        enabled: bool,
+    },
+    CanvasMode {
+        slot_id: usize,
+        conn_id: u64,
+        enabled: bool,
+    },
+    Stt(SttOutput),
     Shutdown,
+}
+
+struct SchedQueueState {
+    queue: VecDeque<(SchedCmd, bool)>,
+    closed: bool,
+}
+
+/// Async-friendly bounded queue feeding the dedicated OS `gpu-scheduler` thread:
+/// - Async Tokio tasks call `send().await` (bounded by `Semaphore`, never stalling Tokio workers).
+/// - Blocking decode threads call `blocking_send()`.
+/// - High-priority control/STT messages (`SttOutput`, `Detach`, `Shutdown`) call `send_unbounded()`
+///   and wake `gpu-scheduler` via `Condvar::notify_one()` in microseconds (0-5 ms polling eliminated).
+struct SchedQueueInner {
+    state: Mutex<SchedQueueState>,
+    cvar: Condvar,
+    sem: Semaphore,
+}
+
+#[derive(Clone)]
+struct SchedTx(Arc<SchedQueueInner>);
+
+struct SchedRx(Arc<SchedQueueInner>);
+
+#[allow(clippy::large_enum_variant)]
+enum RecvStatus {
+    Msg(SchedCmd),
+    Empty,
+    Closed,
+}
+
+fn sched_channel(cap: usize) -> (SchedTx, SchedRx) {
+    let inner = Arc::new(SchedQueueInner {
+        state: Mutex::new(SchedQueueState { queue: VecDeque::with_capacity(cap), closed: false }),
+        cvar: Condvar::new(),
+        sem: Semaphore::new(cap),
+    });
+    (SchedTx(inner.clone()), SchedRx(inner))
+}
+
+impl SchedTx {
+    async fn send(&self, cmd: SchedCmd) -> Result<()> {
+        let permit = self.0.sem.acquire().await.map_err(|_| anyhow::anyhow!("scheduler stopped"))?;
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            bail!("scheduler stopped");
+        }
+        st.queue.push_back((cmd, true));
+        permit.forget();
+        drop(st);
+        self.0.cvar.notify_one();
+        Ok(())
+    }
+
+    fn blocking_send(&self, cmd: SchedCmd) -> Result<()> {
+        tokio::runtime::Handle::current().block_on(self.send(cmd))
+    }
+
+    fn send_unbounded(&self, cmd: SchedCmd) -> Result<()> {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            bail!("scheduler stopped");
+        }
+        st.queue.push_back((cmd, false));
+        drop(st);
+        self.0.cvar.notify_one();
+        Ok(())
+    }
+}
+
+impl SchedRx {
+    fn try_recv(&self) -> RecvStatus {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cmd, has_permit)) = st.queue.pop_front() {
+            if has_permit {
+                self.0.sem.add_permits(1);
+            }
+            RecvStatus::Msg(cmd)
+        } else if st.closed {
+            RecvStatus::Closed
+        } else {
+            RecvStatus::Empty
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> RecvStatus {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((cmd, has_permit)) = st.queue.pop_front() {
+                if has_permit {
+                    self.0.sem.add_permits(1);
+                }
+                return RecvStatus::Msg(cmd);
+            }
+            if st.closed {
+                return RecvStatus::Closed;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return RecvStatus::Empty;
+            }
+            let (guard, res) = self
+                .0
+                .cvar
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() && st.queue.is_empty() {
+                return if st.closed { RecvStatus::Closed } else { RecvStatus::Empty };
+            }
+        }
+    }
+}
+
+impl Drop for SchedRx {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.queue.clear();
+        drop(st);
+        self.0.sem.close();
+        self.0.cvar.notify_all();
+    }
 }
 
 struct ActiveConn {
     conn_id: u64,
     egress_tx: tokio_mpsc::Sender<Out>,
     voice_mode: Arc<AtomicBool>,
+    canvas_mode: bool,
     epoch: Arc<AtomicU64>,
+    interject_until_ms: u64,
 }
 
 /// Handle to a running TLS 1.3 WSS multi-user server.
@@ -78,12 +221,13 @@ pub struct WssServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     accept_task: tokio::task::JoinHandle<()>,
     sched_thread: Option<std::thread::JoinHandle<()>>,
-    sched_tx: std_mpsc::SyncSender<SchedCmd>,
+    sched_tx: SchedTx,
 }
 
 impl WssServerHandle {
     /// Initiates graceful drain: flips `BootStage::Draining` (HTTP 503 for new clients), waits up
-    /// to `timeout` for active sessions to finish, then shuts down the GPU scheduler cleanly.
+    /// to `timeout` for both active AND detached sticky-reconnect slots to finish/expire, then
+    /// shuts down the GPU scheduler cleanly.
     pub async fn drain_and_shutdown(mut self, timeout: Duration, progress: &BootProgress) {
         self.draining.store(true, Ordering::Release);
         progress.set_stage(BootStage::Draining);
@@ -93,12 +237,12 @@ impl WssServerHandle {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let snap = progress.snapshot();
-            if snap.capacity.used_slots == 0 {
+            if snap.capacity.used_slots == 0 && snap.capacity.held_slots == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let _ = self.sched_tx.send(SchedCmd::Shutdown);
+        let _ = self.sched_tx.send_unbounded(SchedCmd::Shutdown);
         let _ = self.accept_task.await;
         if let Some(h) = self.sched_thread.take() {
             let _ = h.join();
@@ -143,13 +287,26 @@ pub async fn spawn_wss_server(
         .with_context(|| format!("binding WSS server on {}", cfg.bind))?;
     let local_addr = listener.local_addr()?;
 
-    let (sched_tx, sched_rx) = std_mpsc::sync_channel::<SchedCmd>(256);
+    let (sched_tx, sched_rx) = sched_channel(256);
     let max_conns = (scheduler.max_slots() * 4).max(16);
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
     let draining = Arc::new(AtomicBool::new(false));
     let progress = cfg.progress.clone();
     let stt_for_sched = stt.clone();
     let epoch_start = Instant::now();
+
+    // Forward STT outputs directly into the scheduler wakeup channel so `gpu-scheduler` wakes
+    // instantaneously on speech/barge-in/pause instead of polling every 5 ms.
+    if let Some(rx) = stt_rx {
+        let stt_sched_tx = sched_tx.clone();
+        std::thread::Builder::new().name("stt-forward".into()).spawn(move || {
+            for out in rx {
+                if stt_sched_tx.send_unbounded(SchedCmd::Stt(out)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    }
 
     // Dedicated GPU scheduler thread owns `MultiUserScheduler` (all GPU work serialized here).
     let sched_thread = std::thread::Builder::new().name("gpu-scheduler".into()).spawn(move || {
@@ -159,21 +316,33 @@ pub async fn spawn_wss_server(
         let mut running = true;
 
         while running {
-            // 1. Drain control/event commands without blocking when GPU work is ready.
+            // 1. Drain control/event/STT commands without blocking when GPU work is ready;
+            //    when idle, sleep on Condvar until next command, wake timer, or 250 ms sweep.
             let now_s = epoch_start.elapsed().as_secs_f64();
             let has_work = scheduler.has_any_work(now_s);
             let first = if has_work {
-                sched_rx.try_recv().ok()
+                match sched_rx.try_recv() {
+                    RecvStatus::Msg(c) => Some(c),
+                    RecvStatus::Empty => None,
+                    RecvStatus::Closed => break,
+                }
             } else {
-                match sched_rx.recv_timeout(Duration::from_millis(5)) {
-                    Ok(c) => Some(c),
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                let sweep_rem = Duration::from_millis(250).saturating_sub(last_sweep.elapsed());
+                let wake_rem = scheduler
+                    .next_wake_s()
+                    .map(|w| Duration::from_secs_f64((w - now_s).clamp(0.001, 0.25)));
+                let wait = wake_rem.map_or(sweep_rem, |w| w.min(sweep_rem)).max(Duration::from_millis(1));
+                match sched_rx.recv_timeout(wait) {
+                    RecvStatus::Msg(c) => Some(c),
+                    RecvStatus::Empty => None,
+                    RecvStatus::Closed => break,
                 }
             };
 
-            for cmd in first.into_iter().chain(sched_rx.try_iter()) {
+            let mut next_cmd = first;
+            while let Some(cmd) = next_cmd {
                 let now = Instant::now();
+                let now_s = epoch_start.elapsed().as_secs_f64();
                 match cmd {
                     SchedCmd::Attach { claims, egress_tx, voice_mode, epoch, reply } => {
                         let res = scheduler.attach(
@@ -198,7 +367,17 @@ pub async fn spawn_wss_server(
                                     }
                                 }
                                 let _ = egress_tx.try_send(Out::Hello);
-                                conns.insert(slot_id, ActiveConn { conn_id, egress_tx, voice_mode, epoch });
+                                conns.insert(
+                                    slot_id,
+                                    ActiveConn {
+                                        conn_id,
+                                        egress_tx,
+                                        voice_mode,
+                                        canvas_mode: false,
+                                        epoch,
+                                        interject_until_ms: 0,
+                                    },
+                                );
                                 scheduler.sync_health(&progress);
                                 let _ = reply.send(Ok((outcome, conn_id)));
                             }
@@ -228,7 +407,60 @@ pub async fn spawn_wss_server(
                     }
                     SchedCmd::PassiveFrame { slot_id, conn_id, frame, now_s } => {
                         if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
-                            let _ = scheduler.deliver(slot_id, Event::Frame(frame), now, now_s, None);
+                            let _ = scheduler.ingest_video_frame(slot_id, frame, now, now_s);
+                        }
+                    }
+                    SchedCmd::UserInput { slot_id, conn_id, kind, now_s } => {
+                        if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
+                            let _ = scheduler.notify_user_input(slot_id, &kind, now, now_s);
+                        }
+                    }
+                    SchedCmd::NativeZoom { slot_id, conn_id, enabled } => {
+                        if conns.get(&slot_id).is_some_and(|c| c.conn_id == conn_id) {
+                            let _ = scheduler.set_client_native_zoom(slot_id, enabled);
+                        }
+                    }
+                    SchedCmd::CanvasMode { slot_id, conn_id, enabled } => {
+                        if let Some(c) = conns.get_mut(&slot_id)
+                            && c.conn_id == conn_id
+                        {
+                            c.canvas_mode = enabled;
+                        }
+                    }
+                    SchedCmd::Stt(out) => {
+                        let now_ms = epoch_start.elapsed().as_millis() as u64;
+                        match out {
+                            SttOutput::VadBargeIn { slot_id, conn_id, .. } => {
+                                if let Some(c) = conns.get(&slot_id)
+                                    && c.conn_id == conn_id
+                                    && now_ms >= c.interject_until_ms
+                                    && c.voice_mode.load(Ordering::Acquire)
+                                {
+                                    let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                                }
+                            }
+                            SttOutput::Word { slot_id, conn_id, word } => {
+                                if let Some(c) = conns.get(&slot_id)
+                                    && c.conn_id == conn_id
+                                {
+                                    if now_ms >= c.interject_until_ms && c.voice_mode.load(Ordering::Acquire) {
+                                        let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
+                                    }
+                                    let _ = c.egress_tx.try_send(Out::Word(word.clone()));
+                                    let _ = scheduler.deliver(slot_id, Event::Word(word), now, now_s, None);
+                                }
+                            }
+                            SttOutput::Pause { slot_id, conn_id } => {
+                                if let Some(c) = conns.get_mut(&slot_id)
+                                    && c.conn_id == conn_id
+                                {
+                                    c.interject_until_ms = 0;
+                                    let _ = c.egress_tx.try_send(Out::Pause);
+                                    let _ = scheduler.deliver(slot_id, Event::Pause, now, now_s, None);
+                                }
+                            }
                         }
                     }
                     SchedCmd::Shutdown => {
@@ -236,51 +468,20 @@ pub async fn spawn_wss_server(
                         break;
                     }
                 }
+                next_cmd = match sched_rx.try_recv() {
+                    RecvStatus::Msg(c) => Some(c),
+                    RecvStatus::Empty => None,
+                    RecvStatus::Closed => {
+                        running = false;
+                        None
+                    }
+                };
             }
             if !running {
                 break;
             }
 
-            // 2. Drain any multi-slot STT outputs without blocking (strictly matching active `conn_id`).
-            if let Some(rx) = &stt_rx {
-                let now = Instant::now();
-                let now_s = epoch_start.elapsed().as_secs_f64();
-                for out in rx.try_iter() {
-                    match out {
-                        SttOutput::VadBargeIn { slot_id, conn_id, .. } => {
-                            if let Some(c) = conns.get(&slot_id)
-                                && c.conn_id == conn_id
-                                && c.voice_mode.load(Ordering::Acquire)
-                            {
-                                let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                                let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
-                            }
-                        }
-                        SttOutput::Word { slot_id, conn_id, word } => {
-                            if let Some(c) = conns.get(&slot_id)
-                                && c.conn_id == conn_id
-                            {
-                                if c.voice_mode.load(Ordering::Acquire) {
-                                    let new_ep = c.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = c.egress_tx.try_send(Out::StopSound { epoch: new_ep });
-                                }
-                                let _ = c.egress_tx.try_send(Out::Word(word.clone()));
-                                let _ = scheduler.deliver(slot_id, Event::Word(word), now, now_s, None);
-                            }
-                        }
-                        SttOutput::Pause { slot_id, conn_id } => {
-                            if let Some(c) = conns.get(&slot_id)
-                                && c.conn_id == conn_id
-                            {
-                                let _ = c.egress_tx.try_send(Out::Pause);
-                                let _ = scheduler.deliver(slot_id, Event::Pause, now, now_s, None);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Sweep expired detached/idle slots every 250 ms & zeroize VRAM.
+            // 2. Sweep expired detached/idle slots every 250 ms & zeroize VRAM.
             if last_sweep.elapsed() >= Duration::from_millis(250) {
                 last_sweep = Instant::now();
                 if let Ok(closed) = scheduler.sweep_expired(last_sweep)
@@ -296,15 +497,18 @@ pub async fn spawn_wss_server(
                 }
             }
 
-            // 4. Execute one GPU scheduler tick (P0 -> P1-Decode(B=1..8) -> P1-Interactive -> P2-Passive).
+            // 3. Execute one GPU scheduler tick (P0 -> P1-TinyInteractive -> P1-Decode(B=1..8) -> P1-Interactive -> P2-Passive).
             let now = Instant::now();
             let now_s = epoch_start.elapsed().as_secs_f64();
             match scheduler.tick(now, now_s) {
                 Ok((worked, outputs)) => {
                     let mut slow_slots = Vec::new();
                     for (slot_id, outs) in outputs {
-                        if let Some(c) = conns.get(&slot_id) {
+                        if let Some(c) = conns.get_mut(&slot_id) {
                             for o in outs {
+                                if matches!(o, Out::Interject) {
+                                    c.interject_until_ms = epoch_start.elapsed().as_millis() as u64 + 1800;
+                                }
                                 if c.egress_tx.try_send(o).is_err() {
                                     // Never silently drop protocol frames: detach & drop egress_tx so
                                     // the slow client disconnects cleanly and can sticky-reconnect.
@@ -384,6 +588,18 @@ fn reject_http(status: StatusCode, body: &str) -> ErrorResponse {
         .unwrap()
 }
 
+/// Peeks at the unverified `resume` flag of a structurally valid 3-segment JWT so transient
+/// HTTP 503 capacity rejections happen BEFORE `JwtVerifier::verify()` records (and burns) `jti`.
+fn peek_jwt_resume(token: &str) -> Option<bool> {
+    let mut parts = token.split('.');
+    let (_, payload_b64, _, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else {
+        return None;
+    };
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    Some(v.get("resume").and_then(|r| r.as_bool()).unwrap_or(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_wss_client(
     tcp: tokio::net::TcpStream,
@@ -391,7 +607,7 @@ async fn handle_wss_client(
     verifier: Arc<JwtVerifier>,
     draining: Arc<AtomicBool>,
     progress: Arc<BootProgress>,
-    sched_tx: std_mpsc::SyncSender<SchedCmd>,
+    sched_tx: SchedTx,
     stt: Option<Arc<SttWorker>>,
     epoch_start: Instant,
 ) -> Result<()> {
@@ -417,15 +633,18 @@ async fn handle_wss_client(
             let Some(token) = auth_val.strip_prefix("Bearer ").or_else(|| auth_val.strip_prefix("bearer ")) else {
                 return Err(reject_http(StatusCode::UNAUTHORIZED, "expected Bearer token"));
             };
-            let claims = match verifier.verify(token.trim()) {
+            let token = token.trim();
+            // Fast-path capacity pre-check BEFORE `verifier.verify()` so a transient 503 never
+            // permanently burns the client's single-use `jti` replay token.
+            let snap = progress.snapshot();
+            let slots_full = (snap.capacity.used_slots + snap.capacity.held_slots) >= snap.capacity.max_slots;
+            if slots_full && peek_jwt_resume(token) == Some(false) {
+                return Err(reject_http(StatusCode::SERVICE_UNAVAILABLE, "all inference slots full"));
+            }
+            let claims = match verifier.verify(token) {
                 Ok(c) => c,
                 Err(e) => return Err(reject_http(StatusCode::UNAUTHORIZED, &format!("invalid JWT: {e}"))),
             };
-            // Fast-path pre-check: reject immediately with 503 if all slots are occupied and not resuming.
-            let snap = progress.snapshot();
-            if !claims.resume && (snap.capacity.used_slots + snap.capacity.held_slots) >= snap.capacity.max_slots {
-                return Err(reject_http(StatusCode::SERVICE_UNAVAILABLE, "all inference slots full"));
-            }
             *claims_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(claims);
             Ok(resp)
         }),
@@ -452,20 +671,30 @@ async fn handle_wss_client(
             epoch,
             reply: reply_tx,
         })
+        .await
         .map_err(|_| anyhow::anyhow!("scheduler stopped"))?;
 
     let (outcome, conn_id) = match reply_rx.await.context("scheduler dropped attach reply")? {
         Ok(o) => o,
         Err(e) => {
             let (mut ws_tx, _) = ws.split();
-            let reason = if e.downcast_ref::<AttachError>() == Some(&AttachError::CapacityFull) {
-                "all slots busy"
-            } else {
-                "attach failed"
+            let (code, reason) = match e.downcast_ref::<AttachError>() {
+                Some(AttachError::CapacityFull) => (
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                    "all slots busy",
+                ),
+                Some(AttachError::ResumeNotFound) => (
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    "resume session not found or expired",
+                ),
+                None => (
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                    "attach failed",
+                ),
             };
             let _ = ws_tx
                 .send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                    code,
                     reason: reason.into(),
                 })))
                 .await;
@@ -502,7 +731,7 @@ async fn handle_wss_client(
                 }
                 Arrived::Event(mut ev) => {
                     adjust_event_clock(&mut ev, clock_offset);
-                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::Deliver {
                         slot_id,
                         conn_id,
                         event: ev,
@@ -512,7 +741,7 @@ async fn handle_wss_client(
                 }
                 Arrived::FrameWithApp { mut frame, active_app } => {
                     frame.at += clock_offset;
-                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::Deliver {
                         slot_id,
                         conn_id,
                         event: Event::Frame(frame),
@@ -525,7 +754,7 @@ async fn handle_wss_client(
                         Some(out) => Event::PerformedOutput { id, at: at + clock_offset, output: out },
                         None => Event::Performed { id, at: at + clock_offset },
                     };
-                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::Deliver {
                         slot_id,
                         conn_id,
                         event: ev,
@@ -535,7 +764,7 @@ async fn handle_wss_client(
                 }
                 Arrived::PassiveFrame(mut frame) => {
                     frame.at += clock_offset;
-                    let _ = sched_tx_dec.send(SchedCmd::PassiveFrame {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::PassiveFrame {
                         slot_id,
                         conn_id,
                         frame,
@@ -543,7 +772,7 @@ async fn handle_wss_client(
                     });
                 }
                 Arrived::CanvasEvent { id, event, data, .. } => {
-                    let _ = sched_tx_dec.send(SchedCmd::Deliver {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::Deliver {
                         slot_id,
                         conn_id,
                         event: Event::CanvasEvent { id, event, data },
@@ -551,7 +780,29 @@ async fn handle_wss_client(
                         active_app: None,
                     });
                 }
-                Arrived::Sound(_) | Arrived::VoiceMode(_) | Arrived::CanvasMode(_) | Arrived::NativeZoom(_) | Arrived::UserInput { .. } => {}
+                Arrived::UserInput { kind, .. } => {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::UserInput {
+                        slot_id,
+                        conn_id,
+                        kind,
+                        now_s: recv_at,
+                    });
+                }
+                Arrived::NativeZoom(enabled) => {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::NativeZoom {
+                        slot_id,
+                        conn_id,
+                        enabled,
+                    });
+                }
+                Arrived::CanvasMode(enabled) => {
+                    let _ = sched_tx_dec.blocking_send(SchedCmd::CanvasMode {
+                        slot_id,
+                        conn_id,
+                        enabled,
+                    });
+                }
+                Arrived::Sound(_) | Arrived::VoiceMode(_) => {}
             }
         }
     });
@@ -590,7 +841,7 @@ async fn handle_wss_client(
 
     drop(raw_tx);
     let _ = decoder.await;
-    let _ = sched_tx.send(SchedCmd::Detach { slot_id, conn_id });
+    let _ = sched_tx.send_unbounded(SchedCmd::Detach { slot_id, conn_id });
     writer.abort();
     Ok(())
 }

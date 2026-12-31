@@ -248,6 +248,68 @@ impl Session {
         self.live.unread.is_some()
     }
 
+    /// Discards the most recently predicted unread token in O(1) (0 GPU bytes), leaving the
+    /// session state positioned immediately after the preceding committed token.
+    pub fn discard_unread(&mut self) {
+        self.live.unread = None;
+    }
+
+    /// Takes a snapshot of the exact state immediately preceding the currently buffered unread
+    /// token (so rolling back to this snapshot removes the unread token as well).
+    pub fn snapshot_before_unread(&mut self) -> SnapshotId {
+        let saved = self.live.unread.take();
+        let id = self.snapshot();
+        self.live.unread = saved;
+        id
+    }
+
+    /// Clones a prefilled read-only template session's prefix (e.g., shared system prompt) into
+    /// `self` while preserving `self`'s pre-allocated GPU slab addresses (~0.08 ms D2D on H200).
+    pub fn copy_prefix_from(&mut self, template: &Session, seed: u64) -> Result<()> {
+        ensure!(template.live.unread.is_none(), "template session must not have unread token");
+        #[cfg(feature = "cuda")]
+        if let (Some(dst_cs), Some(src_cs)) = (self.live.state.cuda.as_mut(), template.live.state.cuda.as_ref()) {
+            ensure!(template.cuda.mtp_window.is_none(), "template session must not have active mtp_window");
+            dst_cs.copy_prefix_from(src_cs)?;
+            if let Some(pool) = self.cuda.pool.as_mut() {
+                for s in self.cuda.snaps.drain(..) {
+                    pool.release_slot(s.slot);
+                }
+            } else {
+                self.cuda.snaps.clear();
+            }
+            self.cuda.base = None;
+            self.cuda.episode = None;
+            self.cuda.has_last = template.cuda.has_last;
+            self.cuda.mtp_window = None;
+            self.live.state.last = template.live.state.last;
+            self.live.state.tokens = template.live.state.tokens;
+            self.live.position = template.live.position;
+            self.live.last = None;
+            self.live.unread = None;
+            self.live.random = seed;
+            self.snapshots.clear();
+            self.base = None;
+            self.episode = None;
+            self.next_id = 0;
+            return Ok(());
+        }
+        let state = template.live.state.deep_clone_non_cuda()?;
+        let last = template.live.last.as_ref().map(|t| t.copy()).transpose()?;
+        self.live = Live {
+            state,
+            position: template.live.position,
+            last,
+            unread: None,
+            random: seed,
+        };
+        self.snapshots.clear();
+        self.base = None;
+        self.episode = None;
+        self.next_id = 0;
+        Ok(())
+    }
+
     pub fn model(&self) -> &Arc<Model> {
         &self.model
     }
@@ -539,7 +601,8 @@ impl Session {
         let token = match pick {
             Pick::Best => {
                 #[cfg(feature = "cuda")]
-                if let Some(win) = self.cuda.mtp_window.as_mut()
+                if self.live.unread.is_some()
+                    && let Some(win) = self.cuda.mtp_window.as_mut()
                     && win.consumed < win.queued_outputs.len()
                 {
                     let read_tok = self.live.unread.expect("active mtp window requires unread token");
@@ -694,71 +757,123 @@ impl Session {
     ) -> Result<Vec<u32>> {
         ensure!(sessions.len() == picks.len(), "sessions/picks length mismatch");
         ensure!(!sessions.is_empty() && sessions.len() <= plan.batch_b(), "batch size {} out of bounds", sessions.len());
-        // Check every lane is eligible for the static batch graph (has unread token + CudaState).
-        for s in sessions.iter_mut() {
+
+        let mut tokens_out: Vec<Option<u32>> = vec![None; sessions.len()];
+        let mut batch_count = 0usize;
+
+        // Partition lanes so:
+        // 1) Any lane with already-verified free CPU tokens in `MtpWindow` (scaling 1 -> 2+) drains
+        //    its next token in 0 GPU us without discarding speculative work via `flush_mtp_to_logical()`.
+        // 2) Any lane on token 0 after `open()` (`live.unread == None`, or non-CUDA) runs its cheap
+        //    `0.32 ms` `lm_head(last_hidden)` step alone without kicking sibling lanes out of the
+        //    `CudaBatchDecodePlan` graph or triggering cold `CudaMtpPlan` capture.
+        // 3) Any batch-ready lane whose `mtp_catchup_ring` reached 64 entries flushes it (~0.15 ms)
+        //    before `launch_batch` so returning to solo `B = 1` never loses MTP K=3.
+        for (i, (s, &pick)) in sessions.iter_mut().zip(picks).enumerate() {
+            if matches!(pick, Pick::Best)
+                && s.live.unread.is_some()
+                && let Some(win) = s.cuda.mtp_window.as_mut()
+                && win.consumed < win.queued_outputs.len()
+            {
+                let read_tok = s.live.unread.expect("checked");
+                let next = win.queued_outputs[win.consumed];
+                win.consumed += 1;
+                s.live.state.last = [s.live.state.last[1], read_tok];
+                s.live.state.tokens += 1;
+                s.live.position += 1;
+                s.cuda.has_last = true;
+                s.live.last = None;
+                s.live.unread = Some(next);
+                tokens_out[i] = Some(next);
+                continue;
+            }
+
             s.flush_mtp_to_logical()?;
-        }
-        let all_ready = sessions
-            .iter()
-            .all(|s| s.live.unread.is_some() && s.live.state.cuda.is_some() && s.model.can_use_cuda_graph());
-        if !all_ready {
-            let mut out = Vec::with_capacity(sessions.len());
-            for (s, &p) in sessions.iter_mut().zip(picks) {
-                out.push(s.write(p)?);
+            let batch_ready = s.live.unread.is_some() && s.live.state.cuda.is_some() && s.model.can_use_cuda_graph();
+            if !batch_ready {
+                tokens_out[i] = Some(s.write(pick)?);
+                continue;
             }
-            return Ok(out);
-        }
 
-        let need_cpu_ngram = !plan.has_ngram_gpu();
-        let mut cpu_ng_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(sessions.len());
-        let mut meta: Vec<(u32, u32, [u32; 2])> = Vec::with_capacity(sessions.len());
-        for s in sessions.iter() {
-            let tok = s.live.unread.expect("checked");
-            let pos = s.live.position;
-            let last2 = s.live.state.last;
-            meta.push((tok, pos, last2));
-            if need_cpu_ngram {
-                let mut buf = Vec::new();
-                let gathered = s.model.gather_cpu_ngram_for_host_plan(tok, last2, &mut buf)?;
-                cpu_ng_bufs.push(gathered.then_some(buf));
-            } else {
-                cpu_ng_bufs.push(None);
+            if s.live
+                .state
+                .cuda
+                .as_ref()
+                .is_some_and(|cs| cs.mtp_catchup_meta.len() >= crate::cuda::state::MTP_CATCHUP_RING_CAP)
+            {
+                s.model.flush_mtp_catchup_ring(&mut s.live.state)?;
             }
+            batch_count += 1;
         }
 
-        let step_out = {
-            let mut lanes: Vec<crate::cuda::batch::BatchLaneInput<'_>> = Vec::with_capacity(sessions.len());
-            for ((s, &(tok, pos, last2)), ng_opt) in sessions.iter_mut().zip(meta.iter()).zip(cpu_ng_bufs.iter()) {
-                let cs = s.live.state.cuda.as_mut().expect("checked");
-                lanes.push(crate::cuda::batch::BatchLaneInput {
-                    token_id: tok,
-                    pos: [pos, pos, pos],
-                    last2,
-                    state: cs,
-                    cpu_ngram_bytes: ng_opt.as_deref(),
-                });
-            }
-            plan.launch_batch(&mut lanes)?
-        };
-
-        let mut tokens_out = Vec::with_capacity(sessions.len());
-        for (b, ((s, &pick), &(tok, _, _))) in sessions.iter_mut().zip(picks).zip(meta.iter()).enumerate() {
-            let next = match pick {
-                Pick::Best => step_out.greedy_tokens[b],
-                Pick::Random { temperature, top_p } => {
-                    let scores = plan.read_lane_logits_f32(b)?;
-                    choose(&scores, temperature, top_p, random(&mut s.live.random))
+        if batch_count > 0 {
+            let need_cpu_ngram = !plan.has_ngram_gpu();
+            let mut cpu_ng_bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(batch_count);
+            let mut meta: Vec<(u32, u32, [u32; 2])> = Vec::with_capacity(batch_count);
+            for (i, s) in sessions.iter().enumerate() {
+                if tokens_out[i].is_some() {
+                    continue;
                 }
+                let tok = s.live.unread.expect("checked");
+                let pos = s.live.position;
+                let last2 = s.live.state.last;
+                meta.push((tok, pos, last2));
+                if need_cpu_ngram {
+                    let mut buf = Vec::new();
+                    let gathered = s.model.gather_cpu_ngram_for_host_plan(tok, last2, &mut buf)?;
+                    cpu_ng_bufs.push(gathered.then_some(buf));
+                } else {
+                    cpu_ng_bufs.push(None);
+                }
+            }
+
+            let step_out = {
+                let mut lanes: Vec<crate::cuda::batch::BatchLaneInput<'_>> = Vec::with_capacity(batch_count);
+                let mut b = 0usize;
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    if tokens_out[i].is_some() {
+                        continue;
+                    }
+                    let &(tok, pos, last2) = &meta[b];
+                    let ng_opt = &cpu_ng_bufs[b];
+                    let cs = s.live.state.cuda.as_mut().expect("checked");
+                    lanes.push(crate::cuda::batch::BatchLaneInput {
+                        token_id: tok,
+                        pos: [pos, pos, pos],
+                        last2,
+                        state: cs,
+                        cpu_ngram_bytes: ng_opt.as_deref(),
+                    });
+                    b += 1;
+                }
+                plan.launch_batch(&mut lanes)?
             };
-            s.live.state.last = [s.live.state.last[1], tok];
-            s.live.state.tokens += 1;
-            s.live.position += 1;
-            s.cuda.has_last = true;
-            s.live.last = None;
-            s.live.unread = Some(next);
-            tokens_out.push(next);
+
+            let mut b = 0usize;
+            for (i, (s, &pick)) in sessions.iter_mut().zip(picks).enumerate() {
+                if tokens_out[i].is_some() {
+                    continue;
+                }
+                let &(tok, _, _) = &meta[b];
+                let next = match pick {
+                    Pick::Best => step_out.greedy_tokens[b],
+                    Pick::Random { temperature, top_p } => {
+                        let scores = plan.read_lane_logits_f32(b)?;
+                        choose(&scores, temperature, top_p, random(&mut s.live.random))
+                    }
+                };
+                s.live.state.last = [s.live.state.last[1], tok];
+                s.live.state.tokens += 1;
+                s.live.position += 1;
+                s.cuda.has_last = true;
+                s.live.last = None;
+                s.live.unread = Some(next);
+                tokens_out[i] = Some(next);
+                b += 1;
+            }
         }
-        Ok(tokens_out)
+
+        Ok(tokens_out.into_iter().map(|t| t.expect("every lane produced a token")).collect())
     }
 
     /// Writes one token across `sessions` (sequentially on CPU/Metal; delegates to `write_batch_cuda` on CUDA).

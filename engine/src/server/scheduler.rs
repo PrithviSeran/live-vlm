@@ -35,6 +35,7 @@ pub struct SlotMind {
     pick: Pick,
     vocab: u32,
     prefill_chunk: usize,
+    chunked_prefill: bool,
     pending_prefill: Option<PendingPrefill>,
     precomputed_token: Option<u32>,
     pre_step_mark: Option<SnapshotId>,
@@ -48,11 +49,18 @@ impl SlotMind {
             pick,
             vocab,
             prefill_chunk: prefill_chunk.max(1),
+            chunked_prefill: true,
             pending_prefill: None,
             precomputed_token: None,
             pre_step_mark: None,
             pending_err: None,
         }
+    }
+
+    /// Enables or disables `prefill_chunk` splitting (bypassed when `active_slots == 1` so solo
+    /// `--full-frames` prefill runs in 1 pass instead of `4x256` chunks).
+    pub fn set_chunked_prefill(&mut self, chunked: bool) {
+        self.chunked_prefill = chunked;
     }
 
     pub fn session(&self) -> &Session {
@@ -69,6 +77,13 @@ impl SlotMind {
 
     pub fn has_pending_prefill(&self) -> bool {
         self.pending_prefill.as_ref().is_some_and(|p| !p.is_done())
+    }
+
+    pub fn pending_prefill_remaining(&self) -> Option<usize> {
+        self.pending_prefill
+            .as_ref()
+            .filter(|p| !p.is_done())
+            .map(PendingPrefill::remaining_tokens)
     }
 
     pub fn set_precomputed_token(&mut self, token: u32) {
@@ -92,9 +107,14 @@ impl SlotMind {
         Ok(())
     }
 
-    /// Advances any in-progress chunked prefill by at most `self.prefill_chunk` tokens.
+    /// Advances any in-progress chunked prefill by at most `self.prefill_chunk` tokens (or drains
+    /// all remaining tokens in 1 pass when solo-user unchunked mode is active).
     /// Returns `Ok(true)` once the prefill is finished (or none was pending).
     pub fn step_prefill_chunk(&mut self) -> Result<bool> {
+        if !self.chunked_prefill {
+            self.drain_pending_prefill()?;
+            return Ok(true);
+        }
         let Some(mut pending) = self.pending_prefill.take() else {
             return Ok(true);
         };
@@ -166,6 +186,10 @@ impl Mind for SlotMind {
             })
             .collect();
 
+        if !self.chunked_prefill {
+            return self.session.add(&pieces);
+        }
+
         let Some(mut pending) = self.session.begin_chunked_add(&pieces)? else {
             return Ok(());
         };
@@ -206,6 +230,26 @@ impl Mind for SlotMind {
 
     fn unmark(&mut self, mark: SnapshotId) {
         self.session.release_snapshot(mark);
+    }
+
+    fn supports_deferred_unread(&self) -> bool {
+        true
+    }
+
+    fn discard_unread(&mut self) {
+        self.session.discard_unread();
+    }
+
+    fn mark_before_unread(&mut self) -> SnapshotId {
+        if let Some(m) = self.pre_step_mark.take() {
+            return m;
+        }
+        if let Err(e) = self.drain_pending_prefill()
+            && self.pending_err.is_none()
+        {
+            self.pending_err = Some(e);
+        }
+        self.session.snapshot_before_unread()
     }
 
     fn back(&mut self, to: SnapshotId) -> Result<()> {
@@ -350,8 +394,10 @@ impl BatchPlanBank {
         Self { layout, plan_2: None, plan_4: None, plan_8: None }
     }
 
+    /// Returns a batch decode plan for `needed` lanes, capturing lazily only when missing.
+    /// Deliberately does NOT hot-rebuild an already-captured plan mid-decode when `--ngram-gpu-async`
+    /// finishes uploading; stale plans are upgraded on an idle tick via `upgrade_one_stale_plan()`.
     fn ensure_plan(&mut self, model: &Model, needed: usize) -> Result<&mut CudaBatchDecodePlan> {
-        let want_ng = model.ngram_gpu_ready();
         let (bucket, slot) = if needed <= 2 {
             (2usize, &mut self.plan_2)
         } else if needed <= 4 {
@@ -359,14 +405,23 @@ impl BatchPlanBank {
         } else {
             (8usize, &mut self.plan_8)
         };
-        let needs_build = match slot.as_ref() {
-            Some(p) => p.has_ngram_gpu() != want_ng,
-            None => true,
-        };
-        if needs_build {
+        if slot.is_none() {
             *slot = Some(model.build_batch_decode_plan(&self.layout, bucket)?);
         }
         Ok(slot.as_mut().expect("batch plan built"))
+    }
+
+    /// Upgrades at most ONE already-built plan whose `has_ngram_gpu()` lags `model.ngram_gpu_ready()`
+    /// (invoked only on idle ticks between turns so active decoding never freezes for 150-300 ms).
+    fn upgrade_one_stale_plan(&mut self, model: &Model) -> Result<bool> {
+        let want_ng = model.ngram_gpu_ready();
+        for (bucket, slot) in [(2usize, &mut self.plan_2), (4usize, &mut self.plan_4), (8usize, &mut self.plan_8)] {
+            if slot.as_ref().is_some_and(|p| p.has_ngram_gpu() != want_ng) {
+                *slot = Some(model.build_batch_decode_plan(&self.layout, bucket)?);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -376,6 +431,9 @@ pub struct MultiUserScheduler {
     tok: Arc<Tokenizer>,
     cfg: SchedulerConfig,
     slots: Vec<Slot>,
+    /// Shared read-only template `Session` prefilled once with `cfg.system_tokens` so `attach()`
+    /// clones the system prompt prefix via D2D (~0.08 ms) instead of blocking sibling users for 250-350 ms.
+    system_template: Option<Session>,
     next_seed: u64,
     decode_streak: usize,
     rr_decode_cursor: usize,
@@ -430,6 +488,7 @@ impl MultiUserScheduler {
             tok,
             cfg,
             slots,
+            system_template: None,
             next_seed: 10_000,
             decode_streak: 0,
             rr_decode_cursor: 0,
@@ -440,8 +499,44 @@ impl MultiUserScheduler {
         })
     }
 
-    /// Pre-captures `CudaBatchDecodePlan` for `B = 2, 4` (and `8` if `max_slots >= 5`) during `--prewarm`.
+    /// Prefills the shared system-prompt template once into a compact read-only `Session` so
+    /// every `attach()` clones the prefix via D2D (~0.08 ms) instead of blocking sibling users.
+    pub fn prewarm_system_template(&mut self) -> Result<()> {
+        if self.system_template.is_some() {
+            return Ok(());
+        }
+        let vocab = self.model.config.vocab_size as u32;
+        let folded: Vec<u32> = if self.cfg.system_tokens.iter().any(|&t| t >= vocab) {
+            let span = vocab.saturating_sub(100).max(1);
+            self.cfg
+                .system_tokens
+                .iter()
+                .map(|&t| if t < vocab { t } else { 2 + t % span })
+                .collect()
+        } else {
+            self.cfg.system_tokens.clone()
+        };
+        let min_cap = folded.len().max(256).next_multiple_of(32);
+        let template_cap = min_cap.min(self.cfg.slot_kv_cap.max(folded.len().max(1)));
+        let mut tpl = Session::new_with_cap_and_keep(
+            self.model.clone(),
+            None,
+            self.cfg.image_token,
+            1,
+            template_cap,
+            1,
+        )?;
+        if !folded.is_empty() {
+            tpl.add_text(&folded)?;
+        }
+        self.system_template = Some(tpl);
+        Ok(())
+    }
+
+    /// Pre-captures `CudaBatchDecodePlan` for `B = 2, 4` (and `8` if `max_slots >= 5`) and prefills
+    /// the shared system-prompt template during `--prewarm`.
     pub fn prewarm_batch_plans(&mut self) -> Result<()> {
+        self.prewarm_system_template()?;
         #[cfg(feature = "cuda")]
         if self.model.can_use_cuda_graph()
             && let Some(bank) = self.batch_plans.as_mut()
@@ -512,46 +607,52 @@ impl MultiUserScheduler {
 
         // 1. Check sticky reconnect match first when `resume == true` (handles both `Detached`
         //    and fast-reconnecting `Active` slots before the previous TCP socket finishes closing).
-        if resume
-            && let Some(slot) = self.slots.iter_mut().find(|s| {
+        //    If `resume == true` and no matching slot exists (expired or unknown), return `ResumeNotFound`
+        //    explicitly instead of silently claiming a fresh slot.
+        if resume {
+            if let Some(slot) = self.slots.iter_mut().find(|s| {
                 matches!(
                     &s.lifecycle,
                     SlotLifecycle::Detached { sub: s_sub, sid: s_sid, .. }
                         | SlotLifecycle::Active { sub: s_sub, sid: s_sid, .. }
                         if s_sub == &sub && s_sid == &sid
                 )
-            })
-        {
-            let id = slot.id;
-            if let Some(st) = slot.stream.as_mut() {
-                st.request_full_frame_on_reconnect();
+            }) {
+                let id = slot.id;
+                if let Some(st) = slot.stream.as_mut() {
+                    st.request_full_frame_on_reconnect();
+                }
+                slot.lifecycle = SlotLifecycle::Active {
+                    sub,
+                    sid,
+                    started_at: now,
+                    last_activity: now,
+                    max_idle_s: idle_limit,
+                    trace_opt_in,
+                };
+                return Ok(AttachOutcome::Resumed { slot_id: id });
             }
-            slot.lifecycle = SlotLifecycle::Active {
-                sub,
-                sid,
-                started_at: now,
-                last_activity: now,
-                max_idle_s: idle_limit,
-                trace_opt_in,
-            };
-            return Ok(AttachOutcome::Resumed { slot_id: id });
+            return Err(AttachError::ResumeNotFound.into());
         }
 
-        // 2. Claim a free pre-allocated slot.
-        let Some(slot) = self.slots.iter_mut().find(|s| matches!(s.lifecycle, SlotLifecycle::Free)) else {
+        // 2. Claim a free pre-allocated slot and clone the cached system-prompt template (~0.08 ms D2D).
+        self.prewarm_system_template()?;
+        let Some(slot_idx) = self.slots.iter().position(|s| matches!(s.lifecycle, SlotLifecycle::Free)) else {
             return Err(AttachError::CapacityFull.into());
         };
+        let template = self.system_template.as_ref().expect("system_template prewarmed");
+        let slot = &mut self.slots[slot_idx];
         let id = slot.id;
         let mut session = slot.parked.take().expect("Free slot must hold parked Session");
         self.next_seed = self.next_seed.wrapping_add(1);
-        session.reseed(self.next_seed);
+        session.copy_prefix_from(template, self.next_seed)?;
         let mind = SlotMind::new(
             session,
             self.cfg.pick,
             self.model.config.vocab_size as u32,
             self.cfg.prefill_chunk,
         );
-        let stream = Stream::new(mind, self.tok.clone(), &self.cfg.system_tokens, self.cfg.settings.clone(), None)?;
+        let stream = Stream::new_from_preloaded(mind, self.tok.clone(), self.cfg.settings.clone(), None)?;
         slot.stream = Some(stream);
         slot.passive_wait_since = None;
         slot.lifecycle = SlotLifecycle::Active {
@@ -640,6 +741,43 @@ impl MultiUserScheduler {
         stream.deliver(event, now_s)
     }
 
+    /// Passively ingests a video/gameplay frame through `Stream::ingest_video_frame` (without
+    /// triggering an assistant opening), updating `last_activity` and chunking mode.
+    pub fn ingest_video_frame(&mut self, slot_id: usize, frame: crate::stream::Frame, now: Instant, now_s: f64) -> Result<()> {
+        let chunked = self.active_slots() > 1;
+        let Some(slot) = self.slots.get_mut(slot_id) else { bail!("invalid slot_id {slot_id}") };
+        if let SlotLifecycle::Active { last_activity, .. } = &mut slot.lifecycle {
+            *last_activity = now;
+        }
+        let Some(stream) = slot.stream.as_mut() else {
+            return Ok(());
+        };
+        stream.mind_mut().set_chunked_prefill(chunked);
+        stream.ingest_video_frame(frame, now_s)
+    }
+
+    /// Forwards physical human input (`mouse`, `key`, `scroll`, `move`) into an active slot for
+    /// passive takeover backoff.
+    pub fn notify_user_input(&mut self, slot_id: usize, kind: &str, now: Instant, now_s: f64) -> Result<()> {
+        let Some(slot) = self.slots.get_mut(slot_id) else { bail!("invalid slot_id {slot_id}") };
+        if let SlotLifecycle::Active { last_activity, .. } = &mut slot.lifecycle {
+            *last_activity = now;
+        }
+        if let Some(stream) = slot.stream.as_mut() {
+            stream.notify_user_input(kind, now_s);
+        }
+        Ok(())
+    }
+
+    /// Configures client-side native-resolution Retina zoom negotiation on an active slot.
+    pub fn set_client_native_zoom(&mut self, slot_id: usize, enabled: bool) -> Result<()> {
+        let Some(slot) = self.slots.get_mut(slot_id) else { bail!("invalid slot_id {slot_id}") };
+        if let Some(stream) = slot.stream.as_mut() {
+            stream.set_client_native_zoom(enabled);
+        }
+        Ok(())
+    }
+
     /// Returns a read-only view of an active/detached slot's `Stream` (useful in tests & telemetry).
     pub fn slot_stream(&self, slot_id: usize) -> Option<&Stream<SlotMind>> {
         self.slots.get(slot_id).and_then(|s| s.stream.as_ref())
@@ -657,6 +795,8 @@ impl MultiUserScheduler {
     /// Returns `(did_work, outputs_per_slot)`.
     pub fn tick(&mut self, now: Instant, now_s: f64) -> Result<(bool, SlotOutputs)> {
         let mut results: Vec<(usize, Vec<Out>)> = Vec::new();
+        let active_count = self.active_slots();
+        let chunked_prefill = active_count > 1;
 
         // ---------------- Tier P0: Urgent barge-in preemption (off-GPU rollback, <0.5 ms)
         let mut ran_p0 = false;
@@ -667,6 +807,7 @@ impl MultiUserScheduler {
             if let Some(stream) = slot.stream.as_mut()
                 && stream.has_urgent_barge_in()
             {
+                stream.mind_mut().set_chunked_prefill(chunked_prefill);
                 let (worked, out) = stream.step(now_s)?;
                 if worked {
                     ran_p0 = true;
@@ -680,9 +821,10 @@ impl MultiUserScheduler {
             return Ok((true, results));
         }
 
-        // ---------------- Classify Active slots into P1-Decode, P1-Interactive, and P2-Passive
+        // ---------------- Classify Active slots into P1-Decode, P1-TinyInteractive, P1-Interactive, and P2-Passive
         let promote_after = Duration::from_millis(self.cfg.passive_promote_ms);
         let mut decode_ids: Vec<usize> = Vec::new();
+        let mut tiny_interactive_ids: Vec<usize> = Vec::new();
         let mut interactive_ids: Vec<usize> = Vec::new();
         let mut passive_ids: Vec<usize> = Vec::new();
 
@@ -692,15 +834,23 @@ impl MultiUserScheduler {
                 continue;
             }
             let Some(stream) = slot.stream.as_ref() else { continue };
-            if stream.mind().has_pending_prefill() {
+            if let Some(rem) = stream.mind().pending_prefill_remaining() {
                 slot.passive_wait_since = None;
-                interactive_ids.push(slot.id);
+                if rem <= 32 {
+                    tiny_interactive_ids.push(slot.id);
+                } else {
+                    interactive_ids.push(slot.id);
+                }
             } else if stream.is_decoding_next() {
                 slot.passive_wait_since = None;
                 decode_ids.push(slot.id);
             } else if stream.is_interactive_ready(now_s) {
                 slot.passive_wait_since = None;
-                interactive_ids.push(slot.id);
+                if stream.has_tiny_interactive_work(now_s) {
+                    tiny_interactive_ids.push(slot.id);
+                } else {
+                    interactive_ids.push(slot.id);
+                }
             } else if stream.is_passive_ready(now_s) {
                 let since = *slot.passive_wait_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= promote_after {
@@ -713,6 +863,26 @@ impl MultiUserScheduler {
             }
         }
 
+        // ---------------- Tier P1-TinyInteractive (bypass `decode_burst` for <= 32 tok text prefills:
+        //                  `Event::Word`, `Pause`, `open(<think>)`, short tool results)
+        if !tiny_interactive_ids.is_empty() {
+            let chosen = pick_round_robin(&tiny_interactive_ids, 1, &mut self.rr_interactive_cursor);
+            let id = chosen[0];
+            let slot = &mut self.slots[id];
+            slot.passive_wait_since = None;
+            let stream = slot.stream.as_mut().unwrap();
+            stream.mind_mut().set_chunked_prefill(chunked_prefill);
+            if stream.mind().has_pending_prefill() {
+                let _done = stream.mind_mut().step_prefill_chunk()?;
+                return Ok((true, results));
+            }
+            let (worked, out) = stream.step(now_s)?;
+            if !out.is_empty() {
+                results.push((id, out));
+            }
+            return Ok((worked, results));
+        }
+
         // ---------------- Tier P1-Decode (interleaved with P1-Interactive via `decode_burst`)
         if !decode_ids.is_empty() && (self.decode_streak < self.cfg.decode_burst || interactive_ids.is_empty()) {
             let chosen = pick_round_robin(&decode_ids, 8, &mut self.rr_decode_cursor);
@@ -720,7 +890,9 @@ impl MultiUserScheduler {
                 // Solo B = 1 fast path -> native MTP K = 3 (with automatic `flush_mtp_catchup_ring`!).
                 let id = chosen[0];
                 let slot = &mut self.slots[id];
-                let (worked, out) = slot.stream.as_mut().unwrap().step(now_s)?;
+                let stream = slot.stream.as_mut().unwrap();
+                stream.mind_mut().set_chunked_prefill(chunked_prefill);
+                let (worked, out) = stream.step(now_s)?;
                 if worked {
                     slot.total_tokens_generated += 1;
                     self.decode_streak += 1;
@@ -731,8 +903,8 @@ impl MultiUserScheduler {
                 }
             } else {
                 // Multi-user B >= 2 parallel decode step (1 CUDA Graph launch for all active lanes!).
-                // Snapshot pre-token state BEFORE advancing `Session` so `Stream::write_token` rollbacks
-                // (`self.end` in `Thought`, cancelled `<tool_call>`, etc.) restore exact pre-token state!
+                // Snapshot pre-token state BEFORE advancing `Session` ONLY when `needs_pre_write_mark()`
+                // is true (false for `SlotMind` since `supports_deferred_unread() == true`).
                 for &id in &chosen {
                     let stream = self.slots[id].stream.as_mut().unwrap();
                     if stream.needs_pre_write_mark() {
@@ -752,6 +924,7 @@ impl MultiUserScheduler {
                 for (&id, tok) in chosen.iter().zip(tokens) {
                     let slot = &mut self.slots[id];
                     let stream = slot.stream.as_mut().unwrap();
+                    stream.mind_mut().set_chunked_prefill(chunked_prefill);
                     stream.mind_mut().set_precomputed_token(tok);
                     let step_res = stream.step(now_s);
                     stream.mind_mut().release_unused_pre_step_mark();
@@ -766,7 +939,7 @@ impl MultiUserScheduler {
             }
         }
 
-        // ---------------- Tier P1-Interactive (256-tok chunked prefill / ViT / speech / turn open)
+        // ---------------- Tier P1-Interactive (solo unchunked / multi-user 256-tok chunked prefill / ViT)
         if !interactive_ids.is_empty() {
             self.decode_streak = 0;
             let chosen = pick_round_robin(&interactive_ids, 1, &mut self.rr_interactive_cursor);
@@ -774,6 +947,7 @@ impl MultiUserScheduler {
             let slot = &mut self.slots[id];
             slot.passive_wait_since = None;
             let stream = slot.stream.as_mut().unwrap();
+            stream.mind_mut().set_chunked_prefill(chunked_prefill);
             if stream.mind().has_pending_prefill() {
                 let _done = stream.mind_mut().step_prefill_chunk()?;
                 return Ok((true, results));
@@ -792,11 +966,29 @@ impl MultiUserScheduler {
             let id = chosen[0];
             let slot = &mut self.slots[id];
             slot.passive_wait_since = None;
-            let (worked, out) = slot.stream.as_mut().unwrap().step(now_s)?;
+            let stream = slot.stream.as_mut().unwrap();
+            stream.mind_mut().set_chunked_prefill(chunked_prefill);
+            let (worked, out) = stream.step(now_s)?;
             if !out.is_empty() {
                 results.push((id, out));
             }
             return Ok((worked, results));
+        }
+
+        // ---------------- Idle maintenance: hot-upgrade `--ngram-gpu-async` batch plans between turns
+        //                  so active decoding never suffers a 150-300 ms synchronous rebuild freeze.
+        #[cfg(feature = "cuda")]
+        {
+            let any_writing = self.slots.iter().any(|s| {
+                matches!(s.lifecycle, SlotLifecycle::Active { .. })
+                    && s.stream.as_ref().is_some_and(|st| st.writing())
+            });
+            if !any_writing
+                && self.model.can_use_cuda_graph()
+                && let Some(bank) = self.batch_plans.as_mut()
+            {
+                let _ = bank.upgrade_one_stale_plan(&self.model)?;
+            }
         }
 
         Ok((false, results))

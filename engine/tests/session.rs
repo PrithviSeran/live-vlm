@@ -269,3 +269,116 @@ fn release_snapshot_lifo_frees_top_and_preserves_older() {
     a.rollback(s1).unwrap();
     identical(&a, &b);
 }
+
+#[test]
+fn discard_unread_and_snapshot_before_unread_match_exact_rollback() {
+    let s = setup();
+    let (mut a, mut b) = (s.session(), s.session());
+    a.add_text(&s.ids[..40]).unwrap();
+    b.add_text(&s.ids[..40]).unwrap();
+
+    // Generate 3 tokens on both so `live.unread` is populated and `state` has advanced.
+    for _ in 0..3 {
+        assert_eq!(a.write(Pick::Best).unwrap(), b.write(Pick::Best).unwrap());
+    }
+    assert!(a.has_unread());
+
+    // Reference `b`: take a pre-write snapshot, generate 1 more token, then roll back.
+    let pre = b.snapshot();
+    let _tok_b = b.write(Pick::Best).unwrap();
+    b.rollback(pre).unwrap();
+
+    // Candidate `a`: generate 1 more token (consuming prior unread, buffering new token), then
+    // take `snapshot_before_unread()` and verify `discard_unread()` matches exact post-previous-token state!
+    let mut c = s.session();
+    c.add_text(&s.ids[..40]).unwrap();
+    for _ in 0..3 {
+        let _ = c.write(Pick::Best).unwrap();
+    }
+    c.add(&[]).unwrap(); // commits the 3rd token into state with unread = None
+
+    let _tok_a = a.write(Pick::Best).unwrap();
+    assert!(a.has_unread());
+    let snap_before_call = a.snapshot_before_unread();
+    assert!(a.has_unread(), "snapshot_before_unread must preserve live.unread");
+
+    // Advance further (simulating writing a `<tool_call>` body) and roll back to `snap_before_call`.
+    let _ = a.write(Pick::Best).unwrap();
+    let _ = a.write(Pick::Best).unwrap();
+    a.rollback(snap_before_call).unwrap();
+    assert!(!a.has_unread(), "rollback to snapshot_before_unread must clear unread token");
+    identical(&a, &c);
+
+    // Now test `discard_unread()` directly: write 1 token, discard it, and verify exact match with `c`.
+    let before_tokens = a.tokens();
+    let _discarded = a.write(Pick::Best).unwrap();
+    assert_eq!(a.tokens(), before_tokens + 1);
+    a.discard_unread();
+    assert!(!a.has_unread());
+    assert_eq!(a.tokens(), before_tokens);
+    identical(&a, &c);
+}
+
+#[test]
+fn copy_prefix_from_matches_fresh_prefill_and_isolates_tenants() {
+    let s = setup();
+    let mut tpl = s.session();
+    tpl.add_text(&s.ids[..48]).unwrap();
+
+    let mut u1 = s.session();
+    let mut u2 = s.session();
+    u1.copy_prefix_from(&tpl, 101).unwrap();
+    u2.copy_prefix_from(&tpl, 202).unwrap();
+
+    // Reference sessions prefilled independently with matching seeds must match bit-for-bit.
+    let mut r1 = Session::new(s.model.clone(), None, s.image_token, 101).unwrap();
+    let mut r2 = Session::new(s.model.clone(), None, s.image_token, 202).unwrap();
+    r1.add_text(&s.ids[..48]).unwrap();
+    r2.add_text(&s.ids[..48]).unwrap();
+    identical(&u1, &r1);
+    identical(&u2, &r2);
+
+    // Mutate u1 and u2 with divergent inputs: must NEVER cross-contaminate KV storage!
+    u1.add_text(&s.ids[48..90]).unwrap();
+    r1.add_text(&s.ids[48..90]).unwrap();
+    u2.add_text(&s.ids[100..145]).unwrap();
+    r2.add_text(&s.ids[100..145]).unwrap();
+    identical(&u1, &r1);
+    identical(&u2, &r2);
+    for _ in 0..8 {
+        assert_eq!(u1.write(Pick::Best).unwrap(), r1.write(Pick::Best).unwrap());
+        assert_eq!(u2.write(Pick::Best).unwrap(), r2.write(Pick::Best).unwrap());
+    }
+}
+
+#[test]
+fn vision_geom_cache_is_bit_exact_and_lru_bounded() {
+    let t = tiny();
+    let vision = engine::vision::Vision::load(&t.config, &t.weights).unwrap();
+    let unit = vision.unit();
+    let (w, h) = (unit * 4, unit * 4);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+    let img = engine::vision::Image::new(w, h, rgb).unwrap();
+
+    assert_eq!(vision.geom_cache_len(), 0);
+    let first = vision.encode_image(&img, None).unwrap();
+    assert_eq!(vision.geom_cache_len(), 1);
+    let second = vision.encode_image(&img, None).unwrap();
+    assert_eq!(vision.geom_cache_len(), 1, "repeated full-frame shape must hit cache");
+    assert_eq!(gap(&first, &second).0, 0.0, "cached full-frame encode must be bit-identical");
+
+    // Subset encoding caches separately by `(rows, cols, only)`.
+    let sub_a = vision.encode_image(&img, Some(&[0, 1, 4, 5])).unwrap();
+    assert_eq!(vision.geom_cache_len(), 2);
+    let sub_a2 = vision.encode_image(&img, Some(&[0, 1, 4, 5])).unwrap();
+    assert_eq!(vision.geom_cache_len(), 2);
+    assert_eq!(gap(&sub_a, &sub_a2).0, 0.0, "cached subset encode must be bit-identical");
+
+    // Insert > 8 distinct shapes/subsets and verify LRU cap stays <= 8 and evicted entries still match bit-identically.
+    for sq in 0..10usize {
+        let _ = vision.encode_image(&img, Some(&[sq])).unwrap();
+    }
+    assert_eq!(vision.geom_cache_len(), 8, "geom cache must cap at 8 entries");
+    let full_after_evict = vision.encode_image(&img, None).unwrap();
+    assert_eq!(gap(&first, &full_after_evict).0, 0.0, "recomputed post-eviction encode must remain bit-identical");
+}
