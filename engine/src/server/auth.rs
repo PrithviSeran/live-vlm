@@ -47,6 +47,8 @@ pub struct JwtClaims {
 #[derive(Debug, Deserialize)]
 struct JwtHeader {
     alg: String,
+    #[serde(default)]
+    typ: Option<String>,
 }
 
 pub struct JwtVerifier {
@@ -100,6 +102,11 @@ impl JwtVerifier {
         let header_bytes = URL_SAFE_NO_PAD.decode(h_b64).context("invalid JWT header base64url")?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes).context("invalid JWT header JSON")?;
         ensure!(header.alg == "EdDSA", "unsupported JWT alg {:?}, expected EdDSA", header.alg);
+        ensure!(
+            header.typ.as_deref().is_none_or(|t| t == "JWT"),
+            "unsupported JWT typ {:?}, expected JWT",
+            header.typ
+        );
 
         let sig_bytes = URL_SAFE_NO_PAD.decode(s_b64).context("invalid JWT signature base64url")?;
         ensure!(sig_bytes.len() == 64, "invalid Ed25519 signature length {}", sig_bytes.len());

@@ -481,7 +481,7 @@ pub fn upload_mapped_ngram_shard_cuda(
             convert_slice_into(&src_bytes[src_off..src_off + src_len], shard.dtype, target_dtype, pinned_dst)?;
         }
         let dst_ptr = (dst_base + elem_off * dst_elem_bytes) as *mut c_void;
-        memcpy_h2d_async(dst_ptr, pinned.as_ptr(), dst_len, raw_stream, "ngram chunk h2d")?;
+        memcpy_h2d_async(dst_ptr, pinned.as_ptr() as *const c_void, dst_len, raw_stream, "ngram chunk h2d")?;
         ev.record(raw_stream)?;
         ev.sync()?;
         if progress.is_some_and(|p| p.active_decoding_count() > 0) {
@@ -490,7 +490,7 @@ pub fn upload_mapped_ngram_shard_cuda(
         elem_off += take_elems;
     }
     check_cuda(unsafe { qwen4_cuda_stream_sync(raw_stream) }, "ngram h2d sync")?;
-    cuda_tensor(dev, slice, shard.shape.as_slice())
+    Ok(cuda_tensor(dev, slice, shard.shape.as_slice()))
 }
 
 /// Streams remote `ngram.lvlm` straight from a `ChunkSource` (Cloudflare R2/S3) into a pre-allocated
@@ -583,7 +583,7 @@ pub fn upload_remote_ngram_cuda(
             convert_slice_into(&scratch[..src_len], src_dt, target_dtype, pinned_dst)?;
         }
         let dst_ptr = (dst_base + elem_off * dst_elem_bytes) as *mut c_void;
-        memcpy_h2d_async(dst_ptr, pinned.as_ptr(), dst_len, raw_stream, "remote ngram h2d")?;
+        memcpy_h2d_async(dst_ptr, pinned.as_ptr() as *const c_void, dst_len, raw_stream, "remote ngram h2d")?;
         ev.record(raw_stream)?;
         ev.sync()?;
         if progress.is_some_and(|p| p.active_decoding_count() > 0) {
@@ -592,7 +592,7 @@ pub fn upload_remote_ngram_cuda(
         elem_off += take_elems;
     }
     check_cuda(unsafe { qwen4_cuda_stream_sync(raw_stream) }, "remote ngram h2d sync")?;
-    cuda_tensor(dev, slice, &[total_rows, width])
+    Ok(cuda_tensor(dev, slice, &[total_rows, width]))
 }
 
 fn convert_slice_into(raw: &[u8], src: DType, dst_dt: DType, dst: &mut [u8]) -> Result<()> {

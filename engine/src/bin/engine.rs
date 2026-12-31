@@ -245,11 +245,17 @@ fn main() -> Result<()> {
         } else {
             None
         };
-        Some((rt, ephemeral_tls, hb_stop, hb_handle, hb_cmd_rx))
+        Some((rt, ephemeral_tls, hb_stop, hb_handle, Some(hb_cmd_rx)))
     } else {
         None
     };
+    #[cfg(feature = "server")]
+    let early_hb_stop = early_server_state.as_ref().map(|s| s.2.clone());
+    #[cfg(feature = "server")]
+    let hb_url_for_err = heartbeat_url.clone();
+    let progress_for_err = progress.clone();
 
+    let run_result: Result<()> = (|| {
     let mut set = if live { Settings::default().with_live() } else { Settings::default() };
     if measure_quiet {
         set.measure_quiet = true;
@@ -436,9 +442,8 @@ fn main() -> Result<()> {
             use engine::server::ws::{WssServerConfig, spawn_wss_server};
 
             let bind: std::net::SocketAddr = bind_str.parse().with_context(|| format!("invalid --wss-bind {bind_str:?}"))?;
-            let (rt, ephemeral_tls, hb_stop, _hb_handle, mut hb_cmd_rx) =
-                early_server_state.take().expect("early_server_state initialized for --wss-bind");
-            let (cert, key) = if ephemeral_tls.is_some() {
+            let has_ephemeral_tls = early_server_state.as_ref().is_some_and(|s| s.1.is_some());
+            let (cert, key) = if has_ephemeral_tls {
                 (PathBuf::new(), PathBuf::new())
             } else {
                 (
@@ -495,6 +500,11 @@ fn main() -> Result<()> {
                 progress.set_graphs_warmed(true);
             }
 
+            let (rt, ephemeral_tls_opt, hb_stop, _hb_handle, hb_cmd_rx_opt) =
+                early_server_state.as_mut().expect("early_server_state initialized for --wss-bind");
+            let ephemeral_tls = ephemeral_tls_opt.take();
+            let mut hb_cmd_rx = hb_cmd_rx_opt.take().expect("hb_cmd_rx initialized");
+            let hb_stop_run = hb_stop.clone();
             rt.block_on(async move {
                 let handle = spawn_wss_server(
                     WssServerConfig {
@@ -544,7 +554,7 @@ fn main() -> Result<()> {
                 }
                 println!("drain signal received — draining active sessions (timeout {drain_timeout_s}s)...");
                 handle.drain_and_shutdown(Duration::from_secs(drain_timeout_s), &progress).await;
-                hb_stop.store(true, Ordering::Release);
+                hb_stop_run.store(true, Ordering::Release);
                 Ok::<(), anyhow::Error>(())
             })?;
             return Ok(());
@@ -594,6 +604,29 @@ fn main() -> Result<()> {
         if once {
             break;
         }
+    }
+    Ok(())
+    })();
+
+    if let Err(err) = run_result {
+        progress_for_err.set_error(format!("{err:#}"));
+        #[cfg(feature = "server")]
+        if let Some(url) = hb_url_for_err {
+            eprintln!("fatal boot/server error: {err:#} — sending error heartbeat before exit");
+            if let Some(stop) = early_hb_stop {
+                stop.store(true, Ordering::Release);
+            }
+            if let Some((rt, _, _, _, _)) = early_server_state.as_ref() {
+                let token = std::env::var("ENGINE_HEARTBEAT_TOKEN").ok();
+                let _ = rt.block_on(engine::server::heartbeat::send_heartbeat_once(
+                    &url,
+                    &progress_for_err,
+                    token.as_deref(),
+                ));
+            }
+            drop(early_server_state);
+        }
+        return Err(err);
     }
     Ok(())
 }

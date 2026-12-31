@@ -37,6 +37,12 @@ struct CloudReconnectGrant: Sendable {
     let jwt: String
 }
 
+struct CloudAuthTokens: Sendable {
+    let token: String
+    let refreshToken: String
+    let expiresIn: Int
+}
+
 enum CloudClientError: LocalizedError, Equatable {
     case invalidBaseURL(String)
     case unauthorized
@@ -147,6 +153,40 @@ enum CloudClient {
             throw CloudClientError.invalidBaseURL("Could not build sign-in URL.")
         }
         return url
+    }
+
+    static func refreshAuth(baseURL: String, refreshToken: String) async throws -> CloudAuthTokens {
+        let base = try validatedBaseURL(baseURL)
+        var req = URLRequest(url: base.appendingPathComponent("v1/auth/refresh"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("LiveVLM-Mac/0.1.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["refresh_token": refreshToken])
+
+        let (data, resp) = try await apiSession.data(for: req)
+        try checkStatus(resp: resp, data: data)
+
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = obj["token"] as? String, !token.isEmpty,
+              let newRefresh = obj["refresh_token"] as? String, !newRefresh.isEmpty
+        else {
+            throw CloudClientError.invalidResponse("Unexpected /v1/auth/refresh response.")
+        }
+        let expiresIn = obj["expires_in"] as? Int ?? 3600
+        return CloudAuthTokens(token: token, refreshToken: newRefresh, expiresIn: expiresIn)
+    }
+
+    /// Best-effort server-side refresh token revocation on sign-out.
+    static func logout(baseURL: String, refreshToken: String) async {
+        guard let base = try? validatedBaseURL(baseURL) else { return }
+        var req = URLRequest(url: base.appendingPathComponent("v1/auth/logout"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 2
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("LiveVLM-Mac/0.1.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": refreshToken])
+        _ = try? await quickQuitSession.data(for: req)
     }
 
     static func fetchMe(baseURL: String, token: String) async throws -> CloudAccount {
@@ -332,6 +372,22 @@ enum CloudClient {
         }
         try validateWssEndpoint(wssUrl: wssUrl, spki: spki)
         return CloudReconnectGrant(sessionId: sid, podId: podId, wssUrl: wssUrl, spkiSha256: spki, jwt: jwt)
+    }
+
+    /// Releases a session (`DELETE /v1/sessions/{id}`) and throws `.unauthorized` on 401 so
+    /// long-running (>1h) sessions can refresh their access token and release their slot cleanly.
+    static func endSessionStrict(baseURL: String, token: String, sessionId: String) async throws {
+        let base = try validatedBaseURL(baseURL)
+        var req = URLRequest(url: base.appendingPathComponent("v1/sessions/\(sessionId)"))
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 3
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("LiveVLM-Mac/0.1.0", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await quickQuitSession.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 410 {
+            return
+        }
+        try checkStatus(resp: resp, data: data)
     }
 
     /// Best-effort session release (`DELETE /v1/sessions/{id}`) with a strict 2-second wall-clock cap

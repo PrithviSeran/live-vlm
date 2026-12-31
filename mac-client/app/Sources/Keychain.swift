@@ -9,6 +9,7 @@ enum Keychain {
     enum Account: String {
         case runpodApiKey = "runpod_api_key"
         case cloudAuthToken = "cloud_auth_token"
+        case cloudRefreshToken = "cloud_refresh_token"
     }
 
     static func save(_ value: String, account: Account) -> Bool {

@@ -88,6 +88,29 @@ fn build_tls_connector(roots: Arc<RootCertStore>) -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
+/// Sends a single bounded one-shot heartbeat POST (used to deterministically flush fatal boot
+/// errors to the Control Plane before process exit).
+pub async fn send_heartbeat_once(
+    url: &str,
+    progress: &BootProgress,
+    bearer_token: Option<&str>,
+) -> Result<()> {
+    let parsed = parse_url(url)?;
+    let tls = if parsed.https {
+        Some(build_tls_connector(default_roots())?)
+    } else {
+        None
+    };
+    let body = serde_json::to_vec(&progress.snapshot())?;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(4),
+        post_once(&parsed, tls.as_ref(), &body, bearer_token),
+    )
+    .await
+    .context("one-shot heartbeat timed out")??;
+    Ok(())
+}
+
 /// Spawns a background heartbeat task posting `BootProgress::snapshot()` every `interval`.
 pub fn spawn_heartbeat_task(
     url: String,

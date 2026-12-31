@@ -67,16 +67,20 @@ while true; do
   body=$(curl -sS --max-time 5 "$HEALTH_URL" 2>/dev/null || true)
 
   if [ -z "$body" ]; then
+    if [ -f /tmp/engine.pid ]; then
+      ep=$(cat /tmp/engine.pid || true)
+      if [ -n "$ep" ] && ! kill -0 "$ep" 2>/dev/null; then
+        if [ "$became_ready" -eq 1 ]; then
+          stop_pod "engine_crashed_post_boot"
+        else
+          stop_pod "engine_crashed_during_boot"
+        fi
+      fi
+    fi
     if [ "$became_ready" -eq 0 ] && [ $((now - start_ts)) -ge "$BOOT_TIMEOUT" ]; then
       stop_pod "health_unreachable_after_${BOOT_TIMEOUT}s"
     fi
     if [ "$became_ready" -eq 1 ]; then
-      if [ -f /tmp/engine.pid ]; then
-        ep=$(cat /tmp/engine.pid || true)
-        if [ -n "$ep" ] && ! kill -0 "$ep" 2>/dev/null; then
-          stop_pod "engine_crashed_post_boot"
-        fi
-      fi
       missed_after_ready=$((missed_after_ready + 1))
       if [ "$missed_after_ready" -ge 3 ]; then
         stop_pod "health_unreachable_post_boot"

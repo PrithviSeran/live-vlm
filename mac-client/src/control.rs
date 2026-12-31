@@ -214,6 +214,13 @@ impl SessionTrace {
         if cfg!(test) {
             return None;
         }
+        if let Ok(override_dir) = std::env::var("LIVEVLM_TRACE_DIR") {
+            let trimmed = override_dir.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                return None;
+            }
+            return Self::open_in_dir(Path::new(trimmed), url, source).ok();
+        }
         let home = std::env::var_os("HOME")?;
         let dir = PathBuf::from(home).join("Library/Logs/LiveVLM");
         Self::open_in_dir(&dir, url, source).ok()
@@ -229,7 +236,7 @@ impl SessionTrace {
         let mut path = dir.join(format!("session-{ts}.jsonl"));
         if path.exists() {
             let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
-            path = dir.join(format!("session-{ts}-{ms}.jsonl"));
+            path = dir.join(format!("session-{ts}-{ms}-{}.jsonl", std::process::id()));
         }
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).truncate(true);

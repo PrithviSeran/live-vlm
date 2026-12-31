@@ -1,0 +1,22 @@
+# Allowlist build context for `docker build -f engine/pod/Dockerfile .`
+# Keeps build context minimal (Rust/CUDA sources + tokenizer + Kyutai STT weights only).
+*
+
+!engine/Cargo.toml
+!engine/Cargo.lock
+!engine/build.rs
+!engine/cuda/
+!engine/cuda/**
+!engine/src/
+!engine/src/**
+!engine/pod/
+!engine/pod/**
+!engine/assets/
+engine/assets/*
+!engine/assets/qwen4/
+!engine/assets/qwen4/**
+engine/assets/qwen4/*.safetensors
+engine/assets/qwen4/*.lvlm
+!engine/assets/stt/
+!engine/assets/stt/**
+engine/assets/stt/try.wav

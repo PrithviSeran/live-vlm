@@ -95,16 +95,18 @@ fi
 [ "${ENGINE_PREWARM:-1}" = "1" ] && ARGS+=(--prewarm)
 [ "${ENGINE_FULL_FRAMES:-1}" = "1" ] && ARGS+=(--full-frames)
 
-# Start pod-local dead-man's switch watchdog.
-/opt/live-vlm/watchdog.sh >> /tmp/watchdog.log 2>&1 &
-
 # Prefer freshly built /workspace binary if present during dev, else baked /usr/local/bin/engine.
 ENGINE_BIN="/usr/local/bin/engine"
 if [ "${ENGINE_PREFER_WORKSPACE_BIN:-0}" = "1" ] && [ -x /workspace/engine/target/release/engine ]; then
   ENGINE_BIN="/workspace/engine/target/release/engine"
 fi
 
-# Launch engine in background so `/post_start.sh` returns cleanly to `/start.sh`.
-nohup "$ENGINE_BIN" "${ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+# Launch engine and write /tmp/engine.pid BEFORE starting the watchdog so the watchdog never
+# inspects a stale PID from a previous run.
+rm -f /tmp/engine.pid
+nohup "$ENGINE_BIN" "${ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
 echo $! > /tmp/engine.pid
 echo "[post_start] launched engine pid=$(cat /tmp/engine.pid) health=:${ENGINE_HEALTH_PORT:-7879}"
+
+# Start pod-local dead-man's switch watchdog detached from the SSH/init terminal.
+nohup /opt/live-vlm/watchdog.sh >> /tmp/watchdog.log 2>&1 < /dev/null &

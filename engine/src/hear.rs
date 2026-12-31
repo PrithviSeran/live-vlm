@@ -24,8 +24,17 @@ use std::sync::Arc;
 pub const RATE: usize = 24_000;
 /// The speech model takes 80 ms at a time.
 pub const CHUNK: usize = 1920;
-/// Default consecutive 80 ms frames with `talking && finished` before emitting `Event::Pause` (3 frames = 240 ms).
-pub const DEFAULT_PAUSE_FRAMES: usize = 3;
+/// Default consecutive 80 ms frames with `talking && finished` before emitting `Event::Pause`
+/// (6 frames = 480 ms — avoids cutting off natural mid-sentence breaths while keeping turn-end snappy).
+pub const DEFAULT_PAUSE_FRAMES: usize = 6;
+/// Additional 80 ms frames (+320 ms -> 800 ms total) waited before firing `Event::Pause` when the
+/// last emitted word is an obvious mid-clause trailing connector (e.g. "for", "the", "called", "see",
+/// or ends with a comma), preventing premature turn splits mid-sentence.
+pub const CLAUSE_GRACE_EXTRA_FRAMES: usize = 4;
+/// Minimum mic RMS required alongside 3 consecutive semantic-VAD speech frames (`finished_prob < 0.15`)
+/// to trigger instant speech-onset barge-in (`Out::StopSound`). Calibrated low enough (`0.025`) to fire
+/// reliably even when macOS CoreAudio `VoiceProcessingIO` hardware AEC ducks double-talk speech.
+const SPEECH_ONSET_MIN_RMS: f32 = 0.025;
 /// Its memory runs out after about twenty minutes of sound. After ten, it starts afresh at the next pause.
 const FRESH_AFTER: usize = 7500;
 /// Reset after 20 s (250 × 80 ms) of continuous VAD-confirmed silence so the 60 s sliding context (`context = 750`)
@@ -90,6 +99,7 @@ impl EarsPool {
             quiet_steps: 0,
             pause_steps: 0,
             pause_frames: self.pause_frames,
+            last_word: String::new(),
             speech_onset_steps: 0,
             speech_barge_armed: true,
             delay: self.delay,
@@ -115,8 +125,10 @@ pub struct Ears {
     /// before emitting `Event::Pause`).
     pause_steps: usize,
     /// Threshold of consecutive `talking && finished` 80 ms frames before emitting `Event::Pause`
-    /// (default: [`DEFAULT_PAUSE_FRAMES`] = 3 frames = 240 ms).
+    /// (default: [`DEFAULT_PAUSE_FRAMES`] = 6 frames = 480 ms).
     pause_frames: usize,
+    /// Most recent non-empty word emitted in the current utterance (used for mid-clause grace).
+    last_word: String,
     /// Consecutive 80 ms steps with zero-delay VAD reporting active speech (`finished_prob < 0.15`)
     /// and audible mic energy, used to trigger ~240 ms barge-in ahead of `Event::Word`.
     speech_onset_steps: usize,
@@ -160,6 +172,7 @@ impl Ears {
             quiet_steps: 0,
             pause_steps: 0,
             pause_frames: DEFAULT_PAUSE_FRAMES,
+            last_word: String::new(),
             speech_onset_steps: 0,
             speech_barge_armed: true,
             delay,
@@ -186,6 +199,7 @@ impl Ears {
             quiet_steps: 0,
             pause_steps: 0,
             pause_frames: self.pause_frames,
+            last_word: String::new(),
             speech_onset_steps: 0,
             speech_barge_armed: true,
             delay: self.delay,
@@ -219,6 +233,7 @@ impl Ears {
     pub fn fresh(&mut self) -> Result<()> {
         self.state.reset()?;
         self.rest.clear();
+        self.last_word.clear();
         (self.talking, self.steps, self.quiet_steps, self.pause_steps, self.speech_onset_steps, self.speech_barge_armed, self.silent_idle) =
             (false, 0, 0, 0, 0, true, false);
         Ok(())
@@ -363,7 +378,7 @@ impl Ears {
         speech_onset_rms: &mut Option<f32>,
     ) -> Result<()> {
         let finished = finished_prob > 0.5;
-        if finished_prob < 0.15 && chunk_rms > 0.060 {
+        if finished_prob < 0.15 && chunk_rms > SPEECH_ONSET_MIN_RMS {
             self.speech_onset_steps += 1;
             if self.speech_onset_steps >= 3 && self.speech_barge_armed {
                 *speech_onset_rms = Some(chunk_rms);
@@ -372,20 +387,28 @@ impl Ears {
         } else {
             self.speech_onset_steps = 0;
         }
+        if let Some(last) = words.last() {
+            self.last_word.clear();
+            self.last_word.push_str(last);
+        }
         self.talking |= !words.is_empty();
         out.extend(words.into_iter().map(Event::Word));
         if finished && self.talking {
             self.pause_steps += 1;
-            if self.pause_steps >= self.pause_frames {
+            let required_pause = required_pause_frames(self.pause_frames, &self.last_word);
+            if self.pause_steps >= required_pause {
                 // `pause_steps` chunks of real silence have already flowed through Kyutai's
-                // `audio_delay_seconds` lookahead; batch the remaining silence flush into a
-                // single `step_pcm` call (chained on-device with 1 D2H sync on CUDA!).
-                let flush_chunks = self.behind.saturating_sub(self.pause_steps).max(1);
-                let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), DType::F32, &self.device)?;
-                out.extend(self.step_tensor(&silence, flush_chunks)?.0.into_iter().map(Event::Word));
+                // `audio_delay_seconds` lookahead; only inject synthetic zero-flush chunks if
+                // lookahead has not already been drained naturally by real silence.
+                let flush_chunks = self.behind.saturating_sub(self.pause_steps);
+                if flush_chunks > 0 {
+                    let silence = Tensor::zeros((1, 1, flush_chunks * CHUNK), DType::F32, &self.device)?;
+                    out.extend(self.step_tensor(&silence, flush_chunks)?.0.into_iter().map(Event::Word));
+                }
                 self.talking = false;
                 self.quiet_steps = 0;
                 self.pause_steps = 0;
+                self.last_word.clear();
                 self.speech_onset_steps = 0;
                 self.speech_barge_armed = true;
                 out.push(Event::Pause);
@@ -455,6 +478,83 @@ fn chunk_stats(slice: &[f32]) -> (f32, f32) {
         sum_sq += s * s;
     }
     (peak, (sum_sq / slice.len() as f32).sqrt())
+}
+
+/// Returns `true` when the latest emitted STT word strongly indicates the speaker is still mid-clause
+/// (explicit comma/dash punctuation, or a trailing article/conjunction/preposition/relative/auxiliary).
+pub(crate) fn is_mid_clause_trailing(word: &str) -> bool {
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with(['.', '?', '!']) {
+        return false;
+    }
+    if trimmed.ends_with([',', ';', ':', '-', '\u{2013}', '\u{2014}']) {
+        return true;
+    }
+    let last_token = trimmed.split_whitespace().last().unwrap_or(trimmed);
+    let clean = last_token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
+    matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "so"
+            | "because"
+            | "if"
+            | "when"
+            | "while"
+            | "that"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "where"
+            | "for"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "with"
+            | "from"
+            | "by"
+            | "about"
+            | "into"
+            | "as"
+            | "called"
+            | "see"
+            | "hear"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "this"
+            | "these"
+            | "those"
+    )
+}
+
+#[inline]
+pub(crate) fn required_pause_frames(base_frames: usize, last_word: &str) -> usize {
+    if is_mid_clause_trailing(last_word) {
+        base_frames.saturating_add(CLAUSE_GRACE_EXTRA_FRAMES)
+    } else {
+        base_frames
+    }
 }
 
 /// The word pieces of a SentencePiece model, in order. The file is a list of entries, each a piece of text with a score
@@ -595,6 +695,23 @@ mod tests {
         assert_eq!(wav(&file).unwrap(), back);
         file[22] = 2;
         assert!(wav(&file).is_err(), "two channels are not taken");
+    }
+
+    #[test]
+    fn mid_clause_trailing_extends_pause_grace_only_for_incomplete_clauses() {
+        // Real cut-off boundaries observed in live H200 trace `session-1798750291.jsonl`:
+        for incomplete in ["hear", "called", "for", "the", "who", "are", "see", "also,", "and", "to", "Wait,"] {
+            assert!(is_mid_clause_trailing(incomplete), "expected mid-clause grace for {incomplete:?}");
+            assert_eq!(
+                required_pause_frames(DEFAULT_PAUSE_FRAMES, incomplete),
+                DEFAULT_PAUSE_FRAMES + CLAUSE_GRACE_EXTRA_FRAMES
+            );
+        }
+        // Complete utterances / terminal punctuation stay on the snappy base pause threshold (480 ms):
+        for complete in ["me?", "Gemini?", "mode.", "down", "now!", "antigravity", "that.", ""] {
+            assert!(!is_mid_clause_trailing(complete), "unexpected mid-clause grace for {complete:?}");
+            assert_eq!(required_pause_frames(DEFAULT_PAUSE_FRAMES, complete), DEFAULT_PAUSE_FRAMES);
+        }
     }
 
     #[test]

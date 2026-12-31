@@ -175,6 +175,9 @@ final class AppState: ObservableObject {
     private var managedPodIds: Set<String> = []
     private var coreRestartAttempts = 0
     private var cloudAuthToken: String?
+    private var cloudRefreshToken: String?
+    private var activeRefreshTask: Task<String, Error>?
+    private var refreshGeneration: UInt64 = 0
     private var pendingAuthState: String?
     private var pendingAuthStartedAt: Date?
     private var webAuthSession: ASWebAuthenticationSession?
@@ -210,6 +213,7 @@ final class AppState: ObservableObject {
         }
         self.hasRunPodKey = false
         self.cloudAuthToken = Keychain.load(account: .cloudAuthToken)
+        self.cloudRefreshToken = Keychain.load(account: .cloudRefreshToken)
 
         startBridge()
         startHotKeys()
@@ -284,11 +288,11 @@ final class AppState: ObservableObject {
                     callbackURLScheme: "livevlm"
                 ) { [weak self] callbackURL, error in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.pendingAuthState == nonce else { return }
                         self.webAuthSession = nil
                         self.webAuthContextProvider = nil
                         if let callbackURL {
-                            if self.handleDeepLink(callbackURL) {
+                            if self.handleDeepLink(callbackURL, fromWebAuthSession: true) {
                                 self.onOAuthCompleted?()
                             }
                         } else {
@@ -327,7 +331,7 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func handleDeepLink(_ url: URL) -> Bool {
+    func handleDeepLink(_ url: URL, fromWebAuthSession: Bool = false) -> Bool {
         guard url.scheme?.lowercased() == "livevlm" else { return false }
         let host = url.host?.lowercased() ?? ""
         let path = url.path.lowercased()
@@ -335,6 +339,11 @@ final class AppState: ObservableObject {
         let items = comps?.queryItems ?? []
 
         if host == "auth" && (path == "/callback" || path.isEmpty) {
+            // While an isolated ASWebAuthenticationSession is active, ignore external browser callbacks
+            // so another Safari tab cannot inject a Login CSRF deep link.
+            if !fromWebAuthSession && webAuthSession != nil {
+                return false
+            }
             // Silently ignore stray external auth callbacks if no login is in progress.
             guard let expectedState = pendingAuthState,
                   let started = pendingAuthStartedAt
@@ -342,6 +351,7 @@ final class AppState: ObservableObject {
                 return false
             }
             let token = items.first(where: { $0.name == "token" })?.value ?? ""
+            let refreshToken = items.first(where: { $0.name == "refresh_token" })?.value ?? ""
             let returnedState = items.first(where: { $0.name == "state" })?.value ?? ""
             guard Date().timeIntervalSince(started) <= 900,
                   Self.constantTimeEquals(returnedState, expectedState),
@@ -359,6 +369,13 @@ final class AppState: ObservableObject {
             clearBanner()
             if Keychain.save(token, account: .cloudAuthToken) {
                 cloudAuthToken = token
+                if !refreshToken.isEmpty {
+                    _ = Keychain.save(refreshToken, account: .cloudRefreshToken)
+                    cloudRefreshToken = refreshToken
+                } else {
+                    Keychain.delete(account: .cloudRefreshToken)
+                    cloudRefreshToken = nil
+                }
                 accountCheckFailed = false
                 recomputeOnboardingStage()
                 Task { await refreshCloudAccount() }
@@ -392,6 +409,86 @@ final class AppState: ObservableObject {
         return diff == 0
     }
 
+    /// Single-flight access token refresh on 401 so concurrent callers coalesce onto one rotation
+    /// and never trigger refresh-token replay revocation.
+    /// Throws `CloudClientError.unauthorized` ONLY when no refresh token exists or the server
+    /// explicitly rejects the refresh token with 401; transient network/5xx errors propagate
+    /// unchanged so valid Keychain credentials are never wiped on flaky Wi-Fi or deploys.
+    private func tryRefreshCloudToken(failedToken: String) async throws -> String {
+        if let current = cloudAuthToken, !current.isEmpty, current != failedToken {
+            return current
+        }
+        if let existing = activeRefreshTask {
+            return try await existing.value
+        }
+        guard let rt = cloudRefreshToken, !rt.isEmpty else {
+            throw CloudClientError.unauthorized
+        }
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        let base = cloudBaseURL
+        let task = Task<String, Error> { @MainActor [weak self] in
+            defer {
+                if let self, self.refreshGeneration == gen {
+                    self.activeRefreshTask = nil
+                }
+            }
+            do {
+                let refreshed = try await CloudClient.refreshAuth(baseURL: base, refreshToken: rt)
+                guard let self else { throw CancellationError() }
+                // Only commit if user hasn't signed out or re-logged in while refresh was in flight.
+                guard self.refreshGeneration == gen, self.cloudRefreshToken == rt else {
+                    throw CancellationError()
+                }
+                if Keychain.save(refreshed.token, account: .cloudAuthToken) {
+                    self.cloudAuthToken = refreshed.token
+                }
+                if Keychain.save(refreshed.refreshToken, account: .cloudRefreshToken) {
+                    self.cloudRefreshToken = refreshed.refreshToken
+                }
+                return refreshed.token
+            } catch CloudClientError.unauthorized {
+                if let self, self.refreshGeneration == gen, self.cloudRefreshToken == rt {
+                    self.cloudRefreshToken = nil
+                    Keychain.delete(account: .cloudRefreshToken)
+                }
+                throw CloudClientError.unauthorized
+            }
+        }
+        activeRefreshTask = task
+        return try await task.value
+    }
+
+    private func withValidCloudToken<T>(_ op: (String) async throws -> T) async throws -> T {
+        guard let token = cloudAuthToken, !token.isEmpty else {
+            throw CloudClientError.unauthorized
+        }
+        do {
+            return try await op(token)
+        } catch CloudClientError.unauthorized {
+            let refreshed = try await tryRefreshCloudToken(failedToken: token)
+            return try await op(refreshed)
+        }
+    }
+
+    private func endCloudSessionBestEffort(sessionId: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            let base = self.cloudBaseURL
+            if let token = self.cloudAuthToken, !token.isEmpty {
+                do {
+                    try await self.withValidCloudToken { tok in
+                        try await CloudClient.endSessionStrict(baseURL: base, token: tok, sessionId: sessionId)
+                    }
+                    return
+                } catch {
+                    // Best-effort cleanup only; never force logout on background disconnect error.
+                }
+                await CloudClient.endSession(baseURL: base, token: token, sessionId: sessionId)
+            }
+        }
+    }
+
     func refreshCloudAccount() async {
         guard !isLocalDevOverride else {
             recomputeOnboardingStage()
@@ -402,8 +499,11 @@ final class AppState: ObservableObject {
             recomputeOnboardingStage()
             return
         }
+        _ = token
         do {
-            let acct = try await CloudClient.fetchMe(baseURL: cloudBaseURL, token: token)
+            let acct = try await withValidCloudToken { tok in
+                try await CloudClient.fetchMe(baseURL: self.cloudBaseURL, token: tok)
+            }
             cloudAccount = acct
             accountCheckFailed = false
             if acct.canStartSession {
@@ -427,14 +527,23 @@ final class AppState: ObservableObject {
     }
 
     func clearCloudSession() {
+        refreshGeneration &+= 1
         checkoutPollTask?.cancel()
         checkoutPollTask = nil
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
         awaitingCheckout = false
         awaitingOAuth = false
         pendingAuthState = nil
         pendingAuthStartedAt = nil
+        if let rt = cloudRefreshToken, !rt.isEmpty {
+            let base = cloudBaseURL
+            Task { await CloudClient.logout(baseURL: base, refreshToken: rt) }
+        }
         Keychain.delete(account: .cloudAuthToken)
+        Keychain.delete(account: .cloudRefreshToken)
         cloudAuthToken = nil
+        cloudRefreshToken = nil
         cloudAccount = nil
         accountCheckFailed = false
         recomputeOnboardingStage()
@@ -446,6 +555,7 @@ final class AppState: ObservableObject {
             clearCloudSession()
             return
         }
+        _ = token
         let plan: String
         if let acct = cloudAccount, acct.subscriptionStatus == "active", acct.balanceSeconds < 60 {
             plan = "topup"
@@ -456,7 +566,9 @@ final class AppState: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let url = try await CloudClient.createCheckoutURL(baseURL: self.cloudBaseURL, token: token, plan: plan)
+                let url = try await self.withValidCloudToken { tok in
+                    try await CloudClient.createCheckoutURL(baseURL: self.cloudBaseURL, token: tok, plan: plan)
+                }
                 NSWorkspace.shared.open(url)
                 self.startCheckoutPolling()
             } catch CloudClientError.unauthorized {
@@ -679,10 +791,9 @@ final class AppState: ObservableObject {
         reconnectTask = nil
         isAttemptingCloudReconnect = false
         cloudReconnectAttempts = 0
-        if let staleSid = activeCloudSessionId, let tok = cloudAuthToken, !tok.isEmpty {
+        if let staleSid = activeCloudSessionId {
             activeCloudSessionId = nil
-            let base = cloudBaseURL
-            Task { await CloudClient.endSession(baseURL: base, token: tok, sessionId: staleSid) }
+            endCloudSessionBestEffort(sessionId: staleSid)
         }
 
         if isLocalDevOverride && isLocalEngineListening(host: localHost, port: localPort) {
@@ -708,14 +819,17 @@ final class AppState: ObservableObject {
     }
 
     private func wakeAndConnectLiveCloud(token: String, generation: UInt64) async {
+        _ = token
         do {
             let nonce = UUID().uuidString
-            let start = try await CloudClient.createSession(
-                baseURL: cloudBaseURL,
-                token: token,
-                clientNonce: nonce,
-                traceOptIn: false
-            )
+            let start = try await withValidCloudToken { tok in
+                try await CloudClient.createSession(
+                    baseURL: self.cloudBaseURL,
+                    token: tok,
+                    clientNonce: nonce,
+                    traceOptIn: false
+                )
+            }
             guard generation == wakeGeneration else { return }
 
             switch start {
@@ -728,13 +842,13 @@ final class AppState: ObservableObject {
 
             case .booting(let sid, _, let eventsUrl):
                 activeCloudSessionId = sid
-                try await streamCloudBootEvents(token: token, eventsUrl: eventsUrl, generation: generation)
+                try await streamCloudBootEvents(eventsUrl: eventsUrl, generation: generation)
 
             case .queued(let sid, let pos, let eventsUrl):
                 activeCloudSessionId = sid
                 wakeStageLabel = "Queue #\(pos)…"
                 wakeProgress = 0.05
-                try await streamCloudBootEvents(token: token, eventsUrl: eventsUrl, generation: generation)
+                try await streamCloudBootEvents(eventsUrl: eventsUrl, generation: generation)
             }
         } catch is CancellationError {
             if generation == wakeGeneration {
@@ -761,45 +875,49 @@ final class AppState: ObservableObject {
             if generation == wakeGeneration {
                 wakeStageLabel = nil
                 phase = "offline"
-                if let sid = activeCloudSessionId {
+                if let sid = activeCloudSessionId, let tok = cloudAuthToken, !tok.isEmpty {
                     activeCloudSessionId = nil
-                    Task { await CloudClient.endSession(baseURL: self.cloudBaseURL, token: token, sessionId: sid) }
+                    Task { await CloudClient.endSession(baseURL: self.cloudBaseURL, token: tok, sessionId: sid) }
+                } else {
+                    activeCloudSessionId = nil
                 }
                 showBanner(error.localizedDescription, isError: true)
             }
         }
     }
 
-    private func streamCloudBootEvents(token: String, eventsUrl: String, generation: UInt64) async throws {
-        let stream = CloudClient.streamEvents(baseURL: cloudBaseURL, token: token, eventsPath: eventsUrl)
-        var connected = false
-        for try await ev in stream {
-            try Task.checkCancellation()
-            guard generation == wakeGeneration else { return }
-            switch ev {
-            case .stage(_, let bootStage, let pct, let eta):
-                wakeProgress = max(0.08, min(0.98, pct / 100.0))
-                wakeEtaSeconds = eta
-                wakeStageLabel = Self.friendlyBootStage(bootStage)
-            case .queue(let pos):
-                wakeStageLabel = "Queue #\(pos)…"
-                wakeProgress = 0.05
-            case .ready(_, let wssUrl, let spki, let jwt):
-                connected = true
-                wakeStageLabel = nil
-                wakeProgress = 1.0
-                wakeEtaSeconds = nil
-                sendCoreConnect(url: wssUrl, jwt: jwt, spki: spki)
-                return
-            case .error(let code, let message):
-                if code == "payment_required" {
-                    throw CloudClientError.paymentRequired(message)
+    private func streamCloudBootEvents(eventsUrl: String, generation: UInt64) async throws {
+        try await withValidCloudToken { tok in
+            let stream = CloudClient.streamEvents(baseURL: self.cloudBaseURL, token: tok, eventsPath: eventsUrl)
+            var connected = false
+            for try await ev in stream {
+                try Task.checkCancellation()
+                guard generation == self.wakeGeneration else { return }
+                switch ev {
+                case .stage(_, let bootStage, let pct, let eta):
+                    self.wakeProgress = max(0.08, min(0.98, pct / 100.0))
+                    self.wakeEtaSeconds = eta
+                    self.wakeStageLabel = Self.friendlyBootStage(bootStage)
+                case .queue(let pos):
+                    self.wakeStageLabel = "Queue #\(pos)…"
+                    self.wakeProgress = 0.05
+                case .ready(_, let wssUrl, let spki, let jwt):
+                    connected = true
+                    self.wakeStageLabel = nil
+                    self.wakeProgress = 1.0
+                    self.wakeEtaSeconds = nil
+                    self.sendCoreConnect(url: wssUrl, jwt: jwt, spki: spki)
+                    return
+                case .error(let code, let message):
+                    if code == "payment_required" {
+                        throw CloudClientError.paymentRequired(message)
+                    }
+                    throw CloudClientError.serverError(500, message)
                 }
-                throw CloudClientError.serverError(500, message)
             }
-        }
-        if !connected && generation == wakeGeneration {
-            throw CloudClientError.invalidResponse("Boot stream closed before session became ready.")
+            if !connected && generation == self.wakeGeneration {
+                throw CloudClientError.invalidResponse("Boot stream closed before session became ready.")
+            }
         }
     }
 
@@ -1023,10 +1141,7 @@ final class AppState: ObservableObject {
         wakeStageLabel = nil
         if let sid = activeCloudSessionId {
             activeCloudSessionId = nil
-            if let token = cloudAuthToken, !token.isEmpty {
-                let base = cloudBaseURL
-                Task { await CloudClient.endSession(baseURL: base, token: token, sessionId: sid) }
-            }
+            endCloudSessionBestEffort(sessionId: sid)
         }
         bridge?.sendCommand(["cmd": "disconnect", "reason": reason])
         sshTunnel.stop()
@@ -1431,11 +1546,13 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled, gen == self.wakeGeneration, self.activeCloudSessionId == sessionId else { return }
             do {
-                let grant = try await CloudClient.reconnectSession(
-                    baseURL: self.cloudBaseURL,
-                    token: token,
-                    sessionId: sessionId
-                )
+                let grant = try await self.withValidCloudToken { tok in
+                    try await CloudClient.reconnectSession(
+                        baseURL: self.cloudBaseURL,
+                        token: tok,
+                        sessionId: sessionId
+                    )
+                }
                 guard gen == self.wakeGeneration else { return }
                 // Keep `isAttemptingCloudReconnect = true` until `phase == "connected"` or `connect_failed`.
                 self.sendCoreConnect(url: grant.wssUrl, jwt: grant.jwt, spki: grant.spkiSha256)
@@ -1458,6 +1575,7 @@ final class AppState: ObservableObject {
         wakeGeneration &+= 1
         wakeTask?.cancel()
         checkoutPollTask?.cancel()
+        activeRefreshTask?.cancel()
         reconnectTask?.cancel()
         autoTerminateTask?.cancel()
         webAuthSession?.cancel()
