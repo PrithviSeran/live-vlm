@@ -418,6 +418,7 @@ fn main() -> Result<()> {
                 if let Some(sys) = &prewarm_sys {
                     model.prefault_ngram_ids(sys);
                 }
+                prewarm_vision(&vision)?;
                 scheduler.prewarm_batch_plans()?;
                 let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
                 warm.add_text(&[1, 2])?;
@@ -493,6 +494,7 @@ fn main() -> Result<()> {
             PromptOptions { voice: voice_mode, canvas: canvas_mode, macos: macos_prompt, zoom: effective_zoom },
         );
         model.prefault_ngram_ids(&prewarm_sys);
+        prewarm_vision(&vision)?;
         let mut warm = Session::new_with_cap_and_keep(model.clone(), Some(vision.clone()), config.image_token_id, 1, 256, 2)?;
         warm.add_text(&[1, 2])?;
         let _ = warm.write(Pick::Best)?;
@@ -516,6 +518,17 @@ fn main() -> Result<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// Warms `Vision::encode_image` (cuBLASLt ViT heuristics + cached `(place, cos, sin)` geometry)
+/// once on a dummy `1280x736` frame (aligned to `vision.unit()`) during `--prewarm`.
+fn prewarm_vision(vision: &Vision) -> Result<()> {
+    let unit = vision.unit().max(1);
+    let w = (1280 / unit).max(1) * unit;
+    let h = (736 / unit).max(1) * unit;
+    let dummy = Image::new(w, h, vec![0u8; w * h * 3])?;
+    let _ = vision.encode_image(&dummy, None)?;
     Ok(())
 }
 
@@ -609,6 +622,18 @@ impl<M: Mind> Mind for Shown<M> {
 
     fn unmark(&mut self, mark: Self::Mark) {
         self.inner.unmark(mark);
+    }
+
+    fn supports_deferred_unread(&self) -> bool {
+        self.inner.supports_deferred_unread()
+    }
+
+    fn discard_unread(&mut self) {
+        self.inner.discard_unread();
+    }
+
+    fn mark_before_unread(&mut self) -> Self::Mark {
+        self.inner.mark_before_unread()
     }
 
     fn back(&mut self, to: Self::Mark) -> Result<()> {

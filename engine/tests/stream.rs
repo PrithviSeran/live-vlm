@@ -3584,3 +3584,274 @@ fn full_frames_mode_emits_full_screens_skips_unchanged_and_compacts_fresh_region
     assert!(!t2.contains("Changed region "), "no Changed region crops after compaction either: {t2:?}");
     check_format(&t2);
 }
+
+#[test]
+fn deferred_unread_mind_eliminates_per_token_snapshots_and_handles_rollbacks() {
+    use engine::stream::{Mind, Part};
+
+    /// Test `Mind` mirroring `Session`'s deferred `live.unread` semantics so we can assert
+    /// exact `mark()` / `mark_before_unread()` / `discard_unread()` counts across `Thought`,
+    /// `Words`, mid-thought `<|im_end|>`, and cancelled `<tool_call>` rollbacks.
+    struct DeferredCountingMind {
+        tok: Arc<Tokenizer>,
+        script: Box<dyn FnMut(&str) -> String + Send>,
+        committed: Vec<u32>,
+        unread: Option<u32>,
+        turn: usize,
+        reply: Option<Vec<u32>>,
+        end: u32,
+        marks: usize,
+        marks_before_unread: usize,
+        discards: usize,
+    }
+
+    impl DeferredCountingMind {
+        fn new(tok: Arc<Tokenizer>, script: impl FnMut(&str) -> String + Send + 'static) -> Self {
+            Self {
+                end: tok.control("<|im_end|>").unwrap(),
+                tok,
+                script: Box::new(script),
+                committed: vec![],
+                unread: None,
+                turn: 0,
+                reply: None,
+                marks: 0,
+                marks_before_unread: 0,
+                discards: 0,
+            }
+        }
+
+        fn flush_unread(&mut self) {
+            if let Some(t) = self.unread.take() {
+                self.committed.push(t);
+            }
+        }
+
+        fn transcript(&self) -> String {
+            let mut all = self.committed.clone();
+            if let Some(t) = self.unread {
+                all.push(t);
+            }
+            self.tok.decode(&all)
+        }
+    }
+
+    impl Mind for DeferredCountingMind {
+        type Mark = (usize, Option<u32>, usize);
+        type Picture = usize;
+
+        fn encode(&mut self, _: &Image, squares: &[usize]) -> anyhow::Result<usize> {
+            Ok(squares.len())
+        }
+
+        fn read(&mut self, parts: &[Part<usize>]) -> anyhow::Result<()> {
+            self.flush_unread();
+            for p in parts {
+                match p {
+                    Part::Text(t) => self.committed.extend(t),
+                    Part::Picture(_) => self.committed.push(self.tok.control("<|image_pad|>")?),
+                }
+            }
+            (self.turn, self.reply) = (self.committed.len(), None);
+            Ok(())
+        }
+
+        fn write(&mut self) -> anyhow::Result<u32> {
+            self.flush_unread();
+            if self.reply.is_none() {
+                let before = self.tok.decode(&self.committed[..self.turn]);
+                self.reply = Some(self.tok.scaffold(&(self.script)(&before)));
+            }
+            let at = self.committed.len() - self.turn;
+            let t = self.reply.as_ref().and_then(|r| r.get(at)).copied().unwrap_or(self.end);
+            self.unread = Some(t);
+            Ok(t)
+        }
+
+        fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+            self.flush_unread();
+            if self.reply.is_none() {
+                let before = self.tok.decode(&self.committed[..self.turn]);
+                self.reply = Some(self.tok.scaffold(&(self.script)(&before)));
+            }
+            let at = self.committed.len() - self.turn;
+            let next = self.reply.as_ref().and_then(|r| r.get(at)).copied().unwrap_or(self.end);
+            Ok((next == token) as u8 as f32)
+        }
+
+        fn mark(&mut self) -> Self::Mark {
+            self.marks += 1;
+            (self.committed.len(), self.unread, self.turn)
+        }
+
+        fn supports_deferred_unread(&self) -> bool {
+            true
+        }
+
+        fn discard_unread(&mut self) {
+            self.discards += 1;
+            self.unread = None;
+        }
+
+        fn mark_before_unread(&mut self) -> Self::Mark {
+            self.marks_before_unread += 1;
+            (self.committed.len(), None, self.turn)
+        }
+
+        fn back(&mut self, (len, unread, turn): Self::Mark) -> anyhow::Result<()> {
+            self.committed.truncate(len);
+            self.unread = unread;
+            (self.turn, self.reply) = (turn, None);
+            Ok(())
+        }
+    }
+
+    // Case 1: Long thought + long spoken reply -> ONLY 1 `mark()` (`turn.opened`), 0 per-token marks!
+    let mind1 = DeferredCountingMind::new(TOK.clone(), |_| {
+        "Thinking carefully through many tokens of reasoning before speaking.</think>Here is a multi word reply to the user.<|im_end|>".into()
+    });
+    let mut st1 = Stream::new(mind1, TOK.clone(), &SYSTEM, Settings { measure_quiet: false, ..Settings::default() }, None).unwrap();
+    st1.deliver(Event::Typed("hello".into()), 0.0).unwrap();
+    for _ in 0..80 {
+        assert!(!st1.needs_pre_write_mark(), "deferred-unread mind must never request eager pre-write mark");
+        if !st1.step(0.1).unwrap().0 {
+            break;
+        }
+    }
+    assert_eq!(st1.mind.marks, 1, "expected ONLY turn.opened mark, got {}", st1.mind.marks);
+    assert_eq!(st1.mind.marks_before_unread, 0);
+    assert_eq!(st1.mind.discards, 0);
+    check_format(&st1.mind.transcript());
+
+    // Case 2: Mid-thought `<|im_end|>` -> uses O(1) `discard_unread()`, 0 extra marks, closes with `</think><|im_end|>\n`!
+    let mind2 = DeferredCountingMind::new(TOK.clone(), |ctx| {
+        if ctx.contains("second") {
+            "done</think>ok<|im_end|>".into()
+        } else {
+            "abrupt thought end<|im_end|>".into()
+        }
+    });
+    let mut st2 = Stream::new(mind2, TOK.clone(), &SYSTEM, Settings { measure_quiet: false, ..Settings::default() }, None).unwrap();
+    st2.deliver(Event::Typed("first".into()), 0.0).unwrap();
+    while st2.step(0.1).unwrap().0 {}
+    assert_eq!(st2.mind.marks, 1);
+    assert_eq!(st2.mind.discards, 1, "mid-thought <|im_end|> must use discard_unread()");
+    st2.deliver(Event::Typed("second".into()), 1.0).unwrap();
+    while st2.step(1.1).unwrap().0 {}
+    let tr2 = st2.mind.transcript();
+    assert!(tr2.contains("abrupt thought end</think><|im_end|>\n"), "unexpected transcript: {tr2:?}");
+    check_format(&tr2);
+
+    // Case 3: Spoken words + cancelled `<tool_call>` -> takes `mark_before_unread()` ONLY on `<tool_call>` and rolls back cleanly!
+    let click = Action::Click((500, 500)).written();
+    let mind3 = DeferredCountingMind::new(TOK.clone(), move |_| {
+        format!("ok</think>Clicking now.{click}<|im_end|>")
+    });
+    let mut st3 = Stream::new(mind3, TOK.clone(), &SYSTEM, Settings { measure_quiet: false, max_cancels: 2, ..Settings::default() }, None).unwrap();
+    st3.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    st3.deliver(Event::Typed("click middle".into()), 0.05).unwrap();
+    // Step until `<tool_call>` is being written, then change target pixels so the call cancels!
+    let mut cancelled = false;
+    let mut mutated = false;
+    for i in 0..80 {
+        let (_, outs) = st3.step(0.1 + i as f64 * 0.01).unwrap();
+        if !mutated && outs.iter().any(|o| matches!(o, Out::Say(_))) {
+            mutated = true;
+            // Change the center square (500, 500) so `target_moved` triggers rollback to `mark_before_unread`.
+            st3.deliver(Event::Frame(Frame { at: 0.15, image: screen(&[(500, 500, 240)]) }), 0.15).unwrap();
+        }
+        if outs.iter().any(|o| matches!(o, Out::Cancelled(_))) {
+            cancelled = true;
+            break;
+        }
+    }
+    assert!(cancelled, "expected tool call to be cancelled after target moved");
+    assert_eq!(st3.mind.marks, 1, "only turn.opened should call mark()");
+    assert_eq!(st3.mind.marks_before_unread, 1, "only <tool_call> should call mark_before_unread()");
+    let tr3 = st3.mind.transcript();
+    let body3 = after_system(&tr3);
+    assert!(body3.contains("Clicking now."), "spoken prefix must be preserved: {body3:?}");
+    assert!(!body3.contains("<tool_call>"), "cancelled tool call must be rolled back completely: {body3:?}");
+}
+
+#[test]
+fn pre_encode_while_hearing_encodes_during_speech_and_skips_vit_on_pause() {
+    use engine::stream::{Mind, Part};
+
+    struct CountingEncodeMind {
+        inner: Scripted,
+        encodes: usize,
+        reads_with_picture: usize,
+    }
+    impl Mind for CountingEncodeMind {
+        type Mark = (usize, usize);
+        type Picture = usize;
+        fn encode(&mut self, image: &Image, squares: &[usize]) -> anyhow::Result<usize> {
+            self.encodes += 1;
+            self.inner.encode(image, squares)
+        }
+        fn encode_full(&mut self, image: &Image) -> anyhow::Result<usize> {
+            self.encodes += 1;
+            self.inner.encode_full(image)
+        }
+        fn read(&mut self, parts: &[Part<usize>]) -> anyhow::Result<()> {
+            if parts.iter().any(|p| matches!(p, Part::Picture(_))) {
+                self.reads_with_picture += 1;
+            }
+            self.inner.read(parts)
+        }
+        fn write(&mut self) -> anyhow::Result<u32> {
+            self.inner.write()
+        }
+        fn chance(&mut self, token: u32) -> anyhow::Result<f32> {
+            self.inner.chance(token)
+        }
+        fn mark(&mut self) -> Self::Mark {
+            self.inner.mark()
+        }
+        fn back(&mut self, to: Self::Mark) -> anyhow::Result<()> {
+            self.inner.back(to)
+        }
+    }
+
+    let clock = Clock::default();
+    let inner = scripted(&clock, Speeds::TARGET, |_| "</think>Got it.<|im_end|>".into());
+    let mind = CountingEncodeMind { inner, encodes: 0, reads_with_picture: 0 };
+    let mut set = Settings::default().with_live();
+    set.frame_mode = engine::stream::FrameMode::Regions;
+    set.full_frames = true;
+    set.hold_frames_while_hearing = true;
+
+    let mut st = Stream::new(mind, TOK.clone(), &SYSTEM, set, None).unwrap();
+    // Initial baseline frame 0.
+    st.deliver(Event::Frame(Frame { at: 0.0, image: screen(&[]) }), 0.0).unwrap();
+    while st.step(0.05).unwrap().0 {}
+    assert_eq!(st.mind.encodes, 1);
+    assert_eq!(st.mind.reads_with_picture, 1);
+
+    // User starts speaking; screen changes mid-sentence.
+    st.deliver(Event::Word("look".into()), 0.2).unwrap();
+    st.step(0.2).unwrap();
+    let changed = screen(&[(200, 200, 230), (240, 200, 230)]);
+    st.deliver(Event::Frame(Frame { at: 0.25, image: changed.clone() }), 0.25).unwrap();
+    // Step while still hearing: must pre-encode via ViT WITHOUT calling `read()` yet!
+    assert!(st.is_interactive_ready(0.26));
+    assert!(st.step(0.26).unwrap().0);
+    assert_eq!(st.mind.encodes, 2, "must pre-encode new frame while self.hearing == true");
+    assert_eq!(st.mind.reads_with_picture, 1, "must NOT prefill image into LLM while speaking");
+
+    // Duplicate identical frame while still hearing must NOT trigger a redundant re-encode!
+    st.deliver(Event::Frame(Frame { at: 0.30, image: changed }), 0.30).unwrap();
+    assert!(!st.step(0.31).unwrap().0);
+    assert_eq!(st.mind.encodes, 2, "identical frame during speech must reuse pre-encoded ViT output");
+
+    // Next word + Pause: image must be read directly from `self.encoded` with ZERO new ViT encode!
+    st.deliver(Event::Word("here".into()), 0.35).unwrap();
+    st.deliver(Event::Pause, 0.40).unwrap();
+    while st.step(0.45).unwrap().0 {}
+    assert_eq!(st.mind.encodes, 2, "Pause must reuse pre-encoded frame with zero extra ViT encode");
+    assert_eq!(st.mind.reads_with_picture, 2, "pre-encoded frame must be read into LLM after Pause");
+    let tr = st.mind.inner.transcript();
+    assert!(tr.contains("Heard: look here"), "Heard: sentence must remain unbroken: {tr:?}");
+    check_format(&tr);
+}

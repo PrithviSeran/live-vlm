@@ -7,9 +7,10 @@ use ed25519_dalek::SigningKey;
 use engine::health::{BootProgress, BootStage};
 use engine::server::auth::{JwtClaims, JwtVerifier, sign_jwt};
 use engine::server::heartbeat::spawn_heartbeat_task;
-use engine::server::scheduler::{MultiUserScheduler, SchedulerConfig};
+use engine::server::scheduler::{AttachError, AttachOutcome, MultiUserScheduler, SchedulerConfig};
+use engine::server::stt_pool::SttOutput;
 use engine::server::ws::{WssServerConfig, spawn_wss_server};
-use engine::stream::{Out, Settings};
+use engine::stream::{Event, Out, Settings};
 use engine::tokenizer::Tokenizer;
 use engine::vision::Vision;
 use engine::wire::{ToEngine, decode_frame, encode_frame};
@@ -287,5 +288,283 @@ async fn wss_tls_two_concurrent_users_auth_503_sticky_reconnect_and_heartbeat() 
     drop(ws1_re);
     drop(ws2);
     handle.drain_and_shutdown(Duration::from_millis(300), &progress).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn scheduler_solo_unchunked_prefill_tiny_bypass_and_resume_not_found() {
+    let t = common::tiny();
+    let vision = Arc::new(Vision::load(&t.config, &t.weights).unwrap());
+    let model = Arc::new(t.model);
+    let tok = Arc::new(Tokenizer::load(&common::assets("qwen4")).unwrap());
+    let system = tok.text("System.");
+    let settings = Settings { max_thought: 4, quiet_when_idle: true, ..Settings::default() };
+
+    let mut scfg = SchedulerConfig::with_defaults(system, t.config.image_token_id, settings);
+    scfg.max_slots = 2;
+    scfg.slot_kv_cap = 512;
+    scfg.snapshot_keep = 4;
+    scfg.prefill_chunk = 8; // small chunk (larger than 5-tok open() scaffold, smaller than 25-tok prompt)
+    scfg.decode_burst = 8;
+    scfg.reconnect_grace_s = 10;
+
+    let mut sched = MultiUserScheduler::new(model, Some(vision), tok, scfg).unwrap();
+    let t0 = std::time::Instant::now();
+
+    // 1. `resume: true` on non-existent session must return `AttachError::ResumeNotFound` (never silently claim fresh slot!).
+    let err = sched
+        .attach("ghost".into(), "sid-missing".into(), true, Some(60), false, t0)
+        .unwrap_err();
+    assert_eq!(err.downcast_ref::<AttachError>(), Some(&AttachError::ResumeNotFound));
+    assert_eq!(sched.free_slots(), 2);
+
+    // 2. Solo user (`active_slots == 1`): bypasses `prefill_chunk = 4` and prefills a >20-token prompt in 1 tick!
+    let AttachOutcome::Fresh { slot_id: s0 } = sched
+        .attach("alice".into(), "sid-a".into(), false, Some(120), false, t0)
+        .unwrap()
+    else {
+        panic!("expected Fresh slot");
+    };
+    let long_prompt = "This is a much longer user message with well over twenty tokens to verify solo unchunked prefill bypass.";
+    sched.deliver(s0, Event::Typed(long_prompt.into()), t0, 0.1, None).unwrap();
+    let (worked, _) = sched.tick(t0, 0.1).unwrap();
+    assert!(worked);
+    assert!(
+        !sched.slot_stream(s0).unwrap().mind().has_pending_prefill(),
+        "solo active_slots == 1 must bypass prefill_chunk and finish prefill in 1 pass"
+    );
+
+    // 3. Attach 2nd user (`active_slots == 2`): long prompt MUST chunk, while tiny `Event::Word` bypasses `decode_burst`!
+    let AttachOutcome::Fresh { slot_id: s1 } = sched
+        .attach("bob".into(), "sid-b".into(), false, Some(120), false, t0)
+        .unwrap()
+    else {
+        panic!("expected Fresh slot");
+    };
+    // Advance s0 into active decoding (`is_decoding_next() == true`, `has_pending_prefill() == false`).
+    let (w_open, _) = sched.tick(t0, 0.12).unwrap();
+    assert!(w_open);
+    assert!(!sched.slot_stream(s0).unwrap().mind().has_pending_prefill());
+    assert!(sched.slot_stream(s0).unwrap().is_decoding_next());
+
+    // Deliver a single spoken word to s1: tiny text prefill must bypass `decode_burst = 8` immediately on next tick!
+    let s1_toks_before = sched.slot_stream(s1).unwrap().mind().session().tokens();
+    let s0_gen_before = sched.slot_tokens_generated(s0);
+    sched.deliver(s1, Event::Word("hello".into()), t0, 0.13, None).unwrap();
+    let (w_tiny, _) = sched.tick(t0, 0.13).unwrap();
+    assert!(w_tiny);
+    assert_eq!(
+        sched.slot_tokens_generated(s0),
+        s0_gen_before,
+        "sibling decode must yield immediately to tiny Event::Word prefill"
+    );
+    assert!(
+        sched.slot_stream(s1).unwrap().mind().session().tokens() > s1_toks_before,
+        "tiny Event::Word prefill must bypass decode_burst ahead of sibling decode"
+    );
+
+    // Deliver a long typed prompt to s1 while `active_slots == 2`: MUST use `prefill_chunk = 4`!
+    sched.deliver(s1, Event::Typed(long_prompt.into()), t0, 0.15, None).unwrap();
+    // Run ticks until s1 starts prefilling its long prompt (at most `decode_burst + 2` ticks).
+    let mut saw_chunked = false;
+    for step in 0..16 {
+        let _ = sched.tick(t0, 0.16 + step as f64 * 0.01).unwrap();
+        if sched.slot_stream(s1).unwrap().mind().has_pending_prefill() {
+            saw_chunked = true;
+            break;
+        }
+    }
+    assert!(saw_chunked, "multi-user long prefill must remain chunked at prefill_chunk");
+
+    // 4. Detach s1 and expire past `reconnect_grace_s = 10` -> `resume: true` must return `ResumeNotFound`!
+    let t_det = t0 + Duration::from_secs(1);
+    sched.detach(s1, t_det).unwrap();
+    let err_exp = sched
+        .attach("bob".into(), "sid-b".into(), true, Some(120), false, t_det + Duration::from_secs(15))
+        .unwrap_err();
+    assert_eq!(err_exp.downcast_ref::<AttachError>(), Some(&AttachError::ResumeNotFound));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wss_503_preserves_jti_forwards_controls_passive_frame_and_instant_stt() {
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let cert_pem = cert_key.cert.pem();
+    let key_pem = cert_key.key_pair.serialize_pem();
+    let tmp = std::env::temp_dir().join(format!("engine_wss_fixes_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cert_path = tmp.join("cert.pem");
+    let key_path = tmp.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let mut roots = RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for c in certs {
+        roots.add(c).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_tls = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let connector = TlsConnector::from(client_tls);
+
+    let t = common::tiny();
+    let vision = Arc::new(Vision::load(&t.config, &t.weights).unwrap());
+    let unit = vision.unit();
+    let model = Arc::new(t.model);
+    let tok = Arc::new(Tokenizer::load(&common::assets("qwen4")).unwrap());
+    let system = tok.text("System.");
+    let settings = Settings {
+        max_thought: 2,
+        quiet_when_idle: false,
+        allow_zoom: true,
+        frame_mode: engine::stream::FrameMode::Regions,
+        ..Settings::default()
+    };
+    let mut scfg = SchedulerConfig::with_defaults(system, t.config.image_token_id, settings);
+    scfg.max_slots = 1;
+    scfg.slot_kv_cap = 512;
+    scfg.snapshot_keep = 4;
+    scfg.reconnect_grace_s = 1; // short grace window so slot expires quickly after disconnect
+    let scheduler = MultiUserScheduler::new(model, Some(vision), tok, scfg).unwrap();
+
+    let sk = SigningKey::from_bytes(&[77u8; 32]);
+    let verifier = Arc::new(JwtVerifier::from_verifying_key(
+        sk.verifying_key(),
+        Some("https://api.test.local".into()),
+        Some("pod-fix".into()),
+    ));
+    let progress = Arc::new(BootProgress::new("pod-fix".into(), "test-sha".into(), 1));
+    progress.set_stage(BootStage::Ready);
+
+    let (stt_tx, stt_rx) = std::sync::mpsc::channel::<SttOutput>();
+    let handle = spawn_wss_server(
+        WssServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            tls_cert: cert_path.clone(),
+            tls_key: key_path.clone(),
+            verifier,
+            progress: progress.clone(),
+            drain_timeout: Duration::from_secs(2),
+        },
+        scheduler,
+        None,
+        Some(stt_rx),
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+
+    let connect = |token: String| {
+        let connector = connector.clone();
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let mut req = format!("wss://localhost:{}/v1/stream", addr.port())
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+            client_async(req, tls).await
+        }
+    };
+
+    // 1. Client 1 claims the sole slot (`slot_id = 0, conn_id = 1`).
+    let tok1 = sign_jwt(&sk, &make_claims("alice", "sid-1", "pod-fix", "jti-1", false, 120)).unwrap();
+    let (mut ws1, _) = connect(tok1).await.unwrap();
+    let msg = ws1.next().await.unwrap().unwrap();
+    assert_eq!(decode_frame::<Out>(&msg.into_data()).unwrap().0, Out::Hello);
+
+    // 2. Client 2 gets HTTP 503 while slot 0 is occupied — MUST NOT burn `jti-2`!
+    let tok2 = sign_jwt(&sk, &make_claims("bob", "sid-2", "pod-fix", "jti-2", false, 120)).unwrap();
+    assert!(connect(tok2.clone()).await.is_err(), "expected 503 while sole slot is full");
+
+    // 3. Forward `NativeZoom`, `CanvasMode`, `UserInput`, and a `PassiveFrame` cleanly:
+    //    PassiveFrame must ingest via `ingest_video_frame` WITHOUT triggering an assistant opening!
+    ws1.send(Message::Binary(encode_frame(&ToEngine::NativeZoom { enabled: true }, &[]).unwrap().into()))
+        .await
+        .unwrap();
+    ws1.send(Message::Binary(encode_frame(&ToEngine::CanvasMode { enabled: true }, &[]).unwrap().into()))
+        .await
+        .unwrap();
+    ws1.send(Message::Binary(encode_frame(&ToEngine::UserInput { at: 0.1, kind: "mouse".into() }, &[]).unwrap().into()))
+        .await
+        .unwrap();
+
+    let passive_img = engine::vision::Image::new(unit, unit, vec![90u8; unit * unit * 3]).unwrap();
+    let passive_png = engine::recorder::encode_png(&passive_img).unwrap();
+    ws1.send(Message::Binary(
+        encode_frame(
+            &ToEngine::Frame {
+                at: 0.2,
+                width: unit,
+                height: unit,
+                moved: None,
+                squares: vec![0],
+                passive: true,
+                active_app: None,
+            },
+            &passive_png,
+        )
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // No assistant opening (`Say`/`Think`/`End`/`Quiet`) should be emitted for a passive video frame!
+    let unexpected = tokio::time::timeout(Duration::from_millis(200), ws1.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "passive frame must NOT trigger an assistant opening, got {unexpected:?}"
+    );
+
+    // 4. Direct STT wakeup (`stt-forward`): emitting `SttOutput::Word` must reach ws1 immediately!
+    stt_tx
+        .send(SttOutput::Word { slot_id: 0, conn_id: 1, word: "testing".into() })
+        .unwrap();
+    let stt_msg = tokio::time::timeout(Duration::from_millis(250), ws1.next())
+        .await
+        .expect("STT word should wake scheduler immediately")
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_frame::<Out>(&stt_msg.into_data()).unwrap().0, Out::Word("testing".into()));
+
+    // 5. Disconnect client 1, wait past `reconnect_grace_s = 1`, then reconnect with the EXACT SAME `tok2`
+    //    that was transiently rejected with 503 -> MUST SUCCEED (proving `jti-2` was NOT burned)!
+    drop(ws1);
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let snap_free = progress.snapshot();
+    assert_eq!(snap_free.capacity.used_slots, 0);
+    assert_eq!(snap_free.capacity.held_slots, 0);
+
+    let (mut ws2, _) = connect(tok2).await.expect("retrying same JWT after transient 503 must succeed");
+    let msg2 = ws2.next().await.unwrap().unwrap();
+    assert_eq!(decode_frame::<Out>(&msg2.into_data()).unwrap().0, Out::Hello);
+
+    drop(ws2);
+    drop(stt_tx);
+    // Give Detach a moment to move slot 0 into `held_slots == 1, used_slots == 0`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snap_held = progress.snapshot();
+    assert_eq!(snap_held.capacity.used_slots, 0);
+    assert_eq!(snap_held.capacity.held_slots, 1);
+    // `drain_and_shutdown` must respect `held_slots` rather than exiting immediately when `used_slots == 0`.
+    let t_drain = std::time::Instant::now();
+    handle.drain_and_shutdown(Duration::from_millis(1600), &progress).await;
+    assert!(
+        t_drain.elapsed() >= Duration::from_millis(700),
+        "drain_and_shutdown must respect held_slots rather than exiting immediately"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

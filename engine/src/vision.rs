@@ -6,6 +6,8 @@ use crate::nn::{Linear, rotate_half, softmax_last};
 use crate::weights::Weights;
 use anyhow::{Result, ensure};
 use candle_core::{DType, Device, Tensor};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 
 /// An RGB image, 8 bits per channel, rows from the top.
 #[derive(Clone, PartialEq)]
@@ -405,6 +407,22 @@ impl LayerNorm {
     }
 }
 
+const GEOM_CACHE_CAP: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+struct GeomKey {
+    rows: usize,
+    cols: usize,
+    only: Option<Vec<usize>>,
+}
+
+#[derive(Clone)]
+struct GeomEntry {
+    place: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+}
+
 pub struct Vision {
     config: VisionConfig,
     embed: Linear,
@@ -416,6 +434,7 @@ pub struct Vision {
     device: Device,
     dtype: DType,
     inv_freq: Vec<f32>,
+    geom_cache: Mutex<VecDeque<(GeomKey, GeomEntry)>>,
 }
 
 impl Vision {
@@ -454,8 +473,14 @@ impl Vision {
             device: w.device.clone(),
             dtype: w.dtype,
             inv_freq: (0..axis / 2).map(|i| 1.0 / 10000f32.powf((2 * i) as f32 / axis as f32)).collect(),
+            geom_cache: Mutex::new(VecDeque::with_capacity(GEOM_CACHE_CAP)),
             config: c,
         })
+    }
+
+    /// Number of cached `(rows, cols, only)` position/rotation entries (max 8).
+    pub fn geom_cache_len(&self) -> usize {
+        self.geom_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Pixels per token side.
@@ -601,12 +626,49 @@ impl Vision {
         Ok(Tensor::cat(&ys, 1)?)
     }
 
+    /// Returns cached `(place, cos, sin)` tensors for `(rows, cols, only)` using an 8-entry LRU cache,
+    /// avoiding repeated CPU trig and H2D uploads on fixed-resolution `--full-frames`.
+    fn cached_geom(&self, rows: usize, cols: usize, only: Option<&[usize]>, order: &[(usize, usize)]) -> Result<(Tensor, Tensor, Tensor)> {
+        {
+            let mut cache = self.geom_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = cache
+                .iter()
+                .position(|(k, _)| k.rows == rows && k.cols == cols && k.only.as_deref() == only)
+            {
+                let item = cache.remove(idx).expect("valid cache index");
+                let out = (item.1.place.clone(), item.1.cos.clone(), item.1.sin.clone());
+                cache.push_front(item);
+                return Ok(out);
+            }
+        }
+        let place = self.place(rows, cols, order)?;
+        let (cos, sin) = self.rotation(order)?;
+        let entry = GeomEntry { place: place.clone(), cos: cos.clone(), sin: sin.clone() };
+        let key = GeomKey { rows, cols, only: only.map(|s| s.to_vec()) };
+        {
+            let mut cache = self.geom_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = cache
+                .iter()
+                .position(|(k, _)| k.rows == rows && k.cols == cols && k.only.as_deref() == only)
+            {
+                let existing = cache.remove(idx).expect("valid cache index");
+                cache.push_front(existing);
+            } else {
+                if cache.len() >= GEOM_CACHE_CAP {
+                    cache.pop_back();
+                }
+                cache.push_front((key, entry));
+            }
+        }
+        Ok((place, cos, sin))
+    }
+
     /// Turns one image into tokens, `[rows * cols / 4, text hidden size]`, or as many as `only` lists.
     pub fn encode(&self, p: &Patches) -> Result<Tensor> {
         let order = self.order(p.rows, p.cols, p.only.as_deref());
         let n = order.len();
         let x = Tensor::from_slice(&p.values, (n, p.values.len() / n), &self.device)?.to_dtype(self.dtype)?;
-        self.encode_patches_tensor(x, p.rows, p.cols, &order)
+        self.encode_patches_tensor(x, p.rows, p.cols, p.only.as_deref(), &order)
     }
 
     /// Directly encodes an `Image` (or a subset of its squares `only`). On CUDA, uploads raw `u8` RGB (8x smaller
@@ -634,18 +696,18 @@ impl Vision {
                 coords.push(c as u32);
             }
             let x = crate::cuda::vit_patchify_u8(&img.rgb, &coords, img.width, p, frames, &self.device, self.dtype)?;
-            return self.encode_patches_tensor(x, rows, cols, &order);
+            return self.encode_patches_tensor(x, rows, cols, only, &order);
         }
         let patches = self.cut(img, only.map(|s| s.to_vec()))?;
         self.encode(&patches)
     }
 
-    fn encode_patches_tensor(&self, x: Tensor, rows: usize, cols: usize, order: &[(usize, usize)]) -> Result<Tensor> {
+    fn encode_patches_tensor(&self, x: Tensor, rows: usize, cols: usize, only: Option<&[usize]>, order: &[(usize, usize)]) -> Result<Tensor> {
         let n = order.len();
         let (heads, hidden) = (self.config.num_heads, self.config.hidden_size);
         let dim = hidden / heads;
-        let mut x = (self.embed.forward(&x)? + self.place(rows, cols, order)?)?;
-        let (cos, sin) = self.rotation(order)?;
+        let (place, cos, sin) = self.cached_geom(rows, cols, only, order)?;
+        let mut x = (self.embed.forward(&x)? + place)?;
         let scale = (dim as f64).powf(-0.5);
         for b in &self.blocks {
             let attn_out = self.block_attn(b, &x, &cos, &sin, scale)?;

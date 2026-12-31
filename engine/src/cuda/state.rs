@@ -287,6 +287,115 @@ impl CudaState {
         self.copy_out_tensor(base, self.layout.dtype, (n, self.layout.hc_count * self.layout.hidden))
     }
 
+    /// Copies `active_buf` and the populated prefix (`0..src.kv_len` of KV/index slabs and
+    /// `0..src.mtp_kv_len` of MTP KV/index slabs) from a prefilled read-only template `CudaState`
+    /// into `self` via async D2D copies (~0.08 ms on H200) while preserving all of `self`'s device
+    /// buffer addresses.
+    pub fn copy_prefix_from(&mut self, src: &CudaState) -> Result<()> {
+        ensure!(!Arc::ptr_eq(&self.slabs, &src.slabs), "cannot copy_prefix_from self");
+        ensure!(
+            self.layout.total_fixed_bytes == src.layout.total_fixed_bytes
+                && self.layout.num_attn == src.layout.num_attn
+                && self.layout.attn_kv_heads == src.layout.attn_kv_heads
+                && self.layout.attn_dim == src.layout.attn_dim
+                && self.layout.attn_group == src.layout.attn_group
+                && self.layout.attn_search_dim == src.layout.attn_search_dim
+                && self.layout.dtype == src.layout.dtype
+                && self.layout.has_mtp == src.layout.has_mtp,
+            "CudaState template layout mismatch"
+        );
+        ensure!(
+            src.kv_len <= self.layout.cap,
+            "template kv_len {} exceeds slot cap {}",
+            src.kv_len,
+            self.layout.cap
+        );
+        ensure!(
+            src.mtp_kv_len <= self.layout.cap,
+            "template mtp_kv_len {} exceeds slot cap {}",
+            src.mtp_kv_len,
+            self.layout.cap
+        );
+        set_device(&self.dev)?;
+        let stream = self.dev.cuda_stream();
+        let raw = stream_ptr(&stream);
+
+        copy_d2d(&self.dev, &src.active_buf, &mut self.active_buf, self.layout.total_fixed_bytes)?;
+
+        let l = &self.layout;
+        let kv_prefix_bytes = src.kv_len * l.attn_kv_heads * l.attn_dim * l.dtype_bytes;
+        let complete = src.kv_len / l.attn_group;
+        let idx_prefix_bytes = complete * l.attn_search_dim * 4;
+        if kv_prefix_bytes > 0 || idx_prefix_bytes > 0 || (l.has_mtp && src.mtp_kv_len > 0) {
+            let src_guard = src.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dst_guard = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let src_slabs = &*src_guard;
+            let dst_slabs = &mut *dst_guard;
+            {
+                let (sk_base, _gsk) = src_slabs.k_slab.device_ptr(&stream);
+                let (sv_base, _gsv) = src_slabs.v_slab.device_ptr(&stream);
+                let (si_base, _gsi) = src_slabs.index_slab.device_ptr(&stream);
+                let (dk_base, _gdk) = dst_slabs.k_slab.device_ptr_mut(&stream);
+                let (dv_base, _gdv) = dst_slabs.v_slab.device_ptr_mut(&stream);
+                let (di_base, _gdi) = dst_slabs.index_slab.device_ptr_mut(&stream);
+                for a in 0..l.num_attn {
+                    if kv_prefix_bytes > 0 {
+                        let src_kv_off = (a * src.layout.kv_layer_bytes) as u64;
+                        let dst_kv_off = (a * l.kv_layer_bytes) as u64;
+                        memcpy_d2d_async(
+                            (dk_base + dst_kv_off) as *mut c_void,
+                            (sk_base + src_kv_off) as *const c_void,
+                            kv_prefix_bytes,
+                            raw,
+                        )?;
+                        memcpy_d2d_async(
+                            (dv_base + dst_kv_off) as *mut c_void,
+                            (sv_base + src_kv_off) as *const c_void,
+                            kv_prefix_bytes,
+                            raw,
+                        )?;
+                    }
+                    if idx_prefix_bytes > 0 {
+                        let src_idx_off = (a * src.layout.index_layer_elems * 4) as u64;
+                        let dst_idx_off = (a * l.index_layer_elems * 4) as u64;
+                        memcpy_d2d_async(
+                            (di_base + dst_idx_off) as *mut c_void,
+                            (si_base + src_idx_off) as *const c_void,
+                            idx_prefix_bytes,
+                            raw,
+                        )?;
+                    }
+                }
+            }
+            if l.has_mtp && src.mtp_kv_len > 0 {
+                let mtp_kv_bytes = src.mtp_kv_len * l.attn_kv_heads * l.attn_dim * l.dtype_bytes;
+                let mtp_idx_bytes = (src.mtp_kv_len / l.attn_group) * l.attn_search_dim * 4;
+                if let (Some(sk), Some(dk)) = (&src_slabs.mtp_k_slab, &mut dst_slabs.mtp_k_slab) {
+                    let (s, _gs) = sk.device_ptr(&stream);
+                    let (d, _gd) = dk.device_ptr_mut(&stream);
+                    memcpy_d2d_async(d as *mut c_void, s as *const c_void, mtp_kv_bytes, raw)?;
+                }
+                if let (Some(sv), Some(dv)) = (&src_slabs.mtp_v_slab, &mut dst_slabs.mtp_v_slab) {
+                    let (s, _gs) = sv.device_ptr(&stream);
+                    let (d, _gd) = dv.device_ptr_mut(&stream);
+                    memcpy_d2d_async(d as *mut c_void, s as *const c_void, mtp_kv_bytes, raw)?;
+                }
+                if mtp_idx_bytes > 0
+                    && let (Some(si), Some(di)) = (&src_slabs.mtp_index_slab, &mut dst_slabs.mtp_index_slab)
+                {
+                    let (s, _gs) = si.device_ptr(&stream);
+                    let (d, _gd) = di.device_ptr_mut(&stream);
+                    memcpy_d2d_async(d as *mut c_void, s as *const c_void, mtp_idx_bytes, raw)?;
+                }
+            }
+        }
+        self.kv_len = src.kv_len;
+        self.mtp_kv_len = src.mtp_kv_len;
+        self.mtp_catchup_meta.clear();
+        self.ngram_buf.clear();
+        Ok(())
+    }
+
     /// Cryptographic-grade tenant zeroization: asynchronously zeroes `active_buf`, KV/index/MTP slabs,
     /// and `mtp_catchup_ring` (~0.33 ms on H200) and resets counters while preserving allocated addresses.
     pub fn zeroize_async(&mut self) -> Result<()> {
@@ -633,4 +742,124 @@ fn copy_d2d(dev: &CudaDevice, src: &CudaSlice<u8>, dst: &mut CudaSlice<u8>, byte
     let (s, _gs) = src.device_ptr(&stream);
     let (d, _gd) = dst.device_ptr_mut(&stream);
     memcpy_d2d_async(d as *mut c_void, s as *const c_void, bytes, stream_ptr(&stream))
+}
+
+/// Cached GPU metadata for `qwen4_ngram_gather_gpu` (shard base pointers + hash parameters),
+/// enabling direct HBM gather on `T > 1` prefill even across multi-shard N-gram checkpoints.
+pub struct NgramGpuGatherCache {
+    dev: CudaDevice,
+    dtype: DType,
+    d_shard_ptrs: CudaSlice<u64>,
+    d_multipliers: CudaSlice<i64>,
+    d_sizes: CudaSlice<i64>,
+    d_offsets: CudaSlice<i64>,
+    num_heads: usize,
+    per_ngram: usize,
+    width: usize,
+    part_rows: usize,
+    eos: u32,
+}
+
+impl NgramGpuGatherCache {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        gpu_parts: &[Tensor],
+        multipliers: &[i64],
+        sizes: &[i64],
+        offsets: &[i64],
+        per_ngram: usize,
+        width: usize,
+        part_rows: usize,
+        eos: u32,
+    ) -> Result<Self> {
+        ensure!(!gpu_parts.is_empty(), "gpu_parts must be non-empty");
+        let dtype = gpu_parts[0].dtype();
+        ensure!(matches!(dtype, DType::F32 | DType::BF16), "unsupported ngram dtype {dtype:?}");
+        let dev = gpu_parts[0].device().as_cuda_device()?.clone();
+        set_device(&dev)?;
+        let stream = dev.cuda_stream();
+        let mut ptrs = Vec::with_capacity(gpu_parts.len());
+        for p in gpu_parts {
+            ensure!(
+                p.is_contiguous() && p.dtype() == dtype,
+                "ngram gpu_part must be contiguous with matching dtype"
+            );
+            let (s, l) = p.storage_and_layout();
+            let Storage::Cuda(c) = &*s else {
+                bail!("ngram gpu_part not on CUDA");
+            };
+            ensure!(dev.same_device(&c.device), "ngram gpu_part device mismatch");
+            let (ptr, _g) = storage_const_ptr(c, l, &stream, dtype)?;
+            ptrs.push(ptr as u64);
+        }
+        let d_shard_ptrs = dev.clone_htod(&ptrs)?;
+        let d_multipliers = dev.clone_htod(multipliers)?;
+        let d_sizes = dev.clone_htod(sizes)?;
+        let d_offsets = dev.clone_htod(offsets)?;
+        Ok(Self {
+            dev,
+            dtype,
+            d_shard_ptrs,
+            d_multipliers,
+            d_sizes,
+            d_offsets,
+            num_heads: sizes.len(),
+            per_ngram,
+            width,
+            part_rows,
+            eos,
+        })
+    }
+
+    /// Gathers `[ids.len(), num_heads * width]` directly from HBM shards via `qwen4_ngram_gather_gpu`.
+    pub fn gather(&self, ids: &[u32], last2: [u32; 2], target_dtype: DType) -> Result<Tensor> {
+        let t = ids.len();
+        ensure!(t > 0, "ngram gather requires t > 0");
+        ensure!(
+            target_dtype == self.dtype,
+            "ngram gather dtype mismatch: {target_dtype:?} != {:?}",
+            self.dtype
+        );
+        set_device(&self.dev)?;
+        let d_ids = self.dev.clone_htod(ids)?;
+        let d_last2 = self.dev.clone_htod(&last2)?;
+        let elems = t * self.num_heads * self.width;
+        let mut out_slice = alloc_slice(&self.dev, self.dtype, elems)?;
+        {
+            let stream = self.dev.cuda_stream();
+            let (p_ids, _g1) = d_ids.device_ptr(&stream);
+            let (p_last2, _g2) = d_last2.device_ptr(&stream);
+            let (p_shards, _g3) = self.d_shard_ptrs.device_ptr(&stream);
+            let (p_mult, _g4) = self.d_multipliers.device_ptr(&stream);
+            let (p_sizes, _g5) = self.d_sizes.device_ptr(&stream);
+            let (p_offs, _g6) = self.d_offsets.device_ptr(&stream);
+            let (p_out, _g7) = slice_mut_ptr(&mut out_slice, &stream);
+            let rc = unsafe {
+                super::qwen4_ngram_gather_gpu(
+                    self.dtype,
+                    p_ids as *const u32,
+                    p_last2 as *const u32,
+                    p_shards as *const u64,
+                    p_mult as *const i64,
+                    p_sizes as *const i64,
+                    p_offs as *const i64,
+                    p_out,
+                    t as std::ffi::c_int,
+                    self.num_heads as std::ffi::c_int,
+                    self.per_ngram as std::ffi::c_int,
+                    self.width as std::ffi::c_int,
+                    self.part_rows,
+                    self.eos,
+                    stream_ptr(&stream),
+                )
+            };
+            super::check_cuda(rc, "qwen4_ngram_gather_gpu")?;
+        }
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage { slice: out_slice, device: self.dev.clone() }),
+            Shape::from((t, self.num_heads * self.width)),
+            BackpropOp::none(),
+            false,
+        ))
+    }
 }

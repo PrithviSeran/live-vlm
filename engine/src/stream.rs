@@ -189,6 +189,19 @@ pub trait Mind {
     fn mark(&mut self) -> Self::Mark;
     /// Releases a snapshot mark that is no longer needed (strict LIFO no-op if superseded).
     fn unmark(&mut self, _mark: Self::Mark) {}
+    /// Returns `true` when `write()` keeps the newly predicted token buffered as unread (not yet
+    /// committed into model state), allowing `discard_unread()` in O(1) and lazy `<tool_call>`
+    /// snapshots via `mark_before_unread()` instead of snapshotting before every token.
+    fn supports_deferred_unread(&self) -> bool {
+        false
+    }
+    /// Discards the most recently written unread token in O(1) (0 GPU bytes).
+    /// Only called when `supports_deferred_unread()` is `true`.
+    fn discard_unread(&mut self) {}
+    /// Captures a snapshot of the state immediately preceding the currently buffered unread token.
+    fn mark_before_unread(&mut self) -> Self::Mark {
+        self.mark()
+    }
     fn back(&mut self, to: Self::Mark) -> Result<()>;
     /// Total tokens currently held in the model's context (`0` if untracked).
     fn context_tokens(&self) -> usize {
@@ -619,6 +632,12 @@ impl<M: Mind> Stream<M> {
     /// Starts a session and reads the start of the conversation: see `prompt::tokens`.
     pub fn new(mut mind: M, tok: Arc<Tokenizer>, system: &[u32], set: Settings, recorder: Option<Recorder>) -> Result<Self> {
         mind.read(&[Part::Text(system.to_vec())])?;
+        Self::new_from_preloaded(mind, tok, set, recorder)
+    }
+
+    /// Starts a session whose `mind` already has the shared system prompt preloaded (e.g., via
+    /// D2D template clone on `MultiUserScheduler::attach()`), avoiding redundant system prefill.
+    pub fn new_from_preloaded(mut mind: M, tok: Arc<Tokenizer>, set: Settings, recorder: Option<Recorder>) -> Result<Self> {
         if set.compact_idle_tokens > 0 || set.compact_hard_tokens > 0 {
             mind.set_base()?;
         }
@@ -777,6 +796,17 @@ impl<M: Mind> Stream<M> {
         }
     }
 
+    /// Enables or disables client-side native-resolution Retina zoom requests (`Out::Zoom`),
+    /// gated by whether zoom is enabled for this session (`allow_zoom`).
+    pub fn set_client_native_zoom(&mut self, enabled: bool) {
+        self.set.client_native_zoom = enabled && self.set.allow_zoom;
+    }
+
+    /// Returns whether client-side native-resolution zoom is currently enabled on this stream.
+    pub fn client_native_zoom(&self) -> bool {
+        self.set.client_native_zoom
+    }
+
     pub fn deliver(&mut self, event: Event, now: f64) -> Result<()> {
         if let Some(r) = &mut self.recorder {
             r.event(&event, now)?;
@@ -792,9 +822,18 @@ impl<M: Mind> Stream<M> {
             Event::Frame(f) => {
                 // The newest picture is all that is needed: whatever an older one showed and this one still shows is
                 // in the difference from what the model has read.
-                if (self.set.hold_frames_while_hearing && self.hearing)
-                    || (self.is_idle_suppressed() && !self.active && self.shown.has().is_some())
-                {
+                if self.set.hold_frames_while_hearing && self.hearing {
+                    if let Some(encoded) = self.encoded.as_mut()
+                        && encoded.frame.image == f.image
+                    {
+                        // Screen pixels did not change since pre-encoding; keep cached ViT output and refresh timestamp.
+                        encoded.frame.at = f.at;
+                        self.times[ENCODED] = Timing { at: f.at, arrived: now, free: now, ..Timing::default() };
+                        self.dropped_frames += self.slot.take().is_some() as usize;
+                        return Ok(());
+                    }
+                    self.dropped_frames += self.encoded.take().is_some() as usize;
+                } else if self.is_idle_suppressed() && !self.active && self.shown.has().is_some() {
                     self.dropped_frames += self.encoded.take().is_some() as usize;
                 }
                 self.dropped_frames += self.slot.is_some() as usize;
@@ -1018,17 +1057,25 @@ impl<M: Mind> Stream<M> {
         }
     }
 
-    /// True when the upcoming `write_token()` step will call `self.mind.mark()` before `self.write()`.
-    /// Used by `MultiUserScheduler` to snapshot pre-token state BEFORE launching a `B >= 2` batch decode step.
-    pub fn needs_pre_write_mark(&self) -> bool {
-        let Some(turn) = &self.turn else {
+    /// Single shared predicate deciding whether `write_token()` takes an eager pre-write `mark()`
+    /// before calling `self.write()`. When `self.mind.supports_deferred_unread()` is `true`,
+    /// `write_token()` skips per-token snapshots (>99.5% reduction) and instead uses
+    /// `discard_unread()` / `mark_before_unread()`.
+    fn eager_pre_write_mark(&self, turn: &Turn<M::Mark>) -> bool {
+        if self.mind.supports_deferred_unread() {
             return false;
-        };
+        }
         match turn.part {
             Writing::Thought { .. } => !self.thought_should_close(turn),
             Writing::Words => turn.silent_resolved || turn.note.thought > 0 || !turn.silent_buf.trim().is_empty(),
             Writing::Call { .. } => false,
         }
+    }
+
+    /// True when the upcoming `write_token()` step will call `self.mind.mark()` before `self.write()`.
+    /// Used by `MultiUserScheduler` to snapshot pre-token state BEFORE launching a `B >= 2` batch decode step.
+    pub fn needs_pre_write_mark(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| self.eager_pre_write_mark(turn))
     }
 
     /// True when this slot has interactive (non-passive) prefill/vision/event/opening work ready right now.
@@ -1041,7 +1088,8 @@ impl<M: Mind> Stream<M> {
         }
         if self.hearing {
             return (self.set.peek_words > 0 && self.words_since_peek >= self.set.peek_words)
-                || (!self.set.hold_frames_while_hearing && (self.slot.is_some() || self.encoded.is_some()));
+                || (!self.set.hold_frames_while_hearing && (self.slot.is_some() || self.encoded.is_some()))
+                || (self.set.hold_frames_while_hearing && self.slot.as_ref().is_some_and(|f| f.at >= self.acted_at));
         }
         if !self.results.is_empty() && self.pending_zoom_req.is_none() {
             return true;
@@ -1070,6 +1118,67 @@ impl<M: Mind> Stream<M> {
             }
             let idle = self.is_idle_suppressed() && !self.active;
             if self.news && self.settle.is_none() && !idle && !self.suppress_idle_open {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when the very next `Stream::step()` call is a tiny text-only prefill (`<= 32` tokens:
+    /// `Event::Word`, `Pause`, short `Typed`, tool results, `open(<think>)`, or `</think>` close)
+    /// that can safely bypass `decode_burst` in multi-user mode without stalling sibling decoders.
+    pub fn has_tiny_interactive_work(&self, now: f64) -> bool {
+        if let Some(turn) = &self.turn {
+            // Non-decoding turn transition (`</think>` close = 1 token or `measure_quiet` probe).
+            return !self.is_decoding_next() && !self.has_urgent_barge_in() && !turn.peek;
+        }
+        if let Some(front) = self.said.front() {
+            return match front {
+                Said::Word(_) | Said::Pause => true,
+                Said::Typed(s) => s.len() <= 128,
+                Said::CanvasEvent { data, .. } => data.len() <= 128,
+            };
+        }
+        if self.hearing {
+            return self.set.peek_words > 0 && self.words_since_peek >= self.set.peek_words;
+        }
+        if !self.results.is_empty() && self.pending_zoom_req.is_none() {
+            let total_bytes: usize = self.results.iter().map(|r| r.as_deref().map_or(16, str::len)).sum();
+            return total_bytes <= 160;
+        }
+        if !self.pending_zooms.is_empty() || (!self.stuck_handoff_sent && self.stuck_handoff.is_some()) {
+            return false;
+        }
+        if !self.asked && !self.pending.is_empty() {
+            return false;
+        }
+        if self.active || self.asked || self.shown.has().is_none() {
+            let settle_elapsed = self.settle.is_none_or(|until| now >= until);
+            let acted = if self.asked || settle_elapsed { f64::NEG_INFINITY } else { self.acted_at };
+            let frame_ready = !self.looked
+                && (self.encoded.as_ref().is_some_and(|e| e.frame.at >= acted)
+                    || self.slot.as_ref().is_some_and(|f| f.at >= acted));
+            if frame_ready {
+                return false;
+            }
+            // Do not treat compaction as a tiny text prefill.
+            if self.pending.is_empty()
+                && self.pending_zooms.is_empty()
+                && !self.asked
+                && self.stuck_handoff.is_none()
+                && self.openings.len() > self.last_compact_openings
+            {
+                let tokens = self.mind.context_tokens();
+                if self.loop_compact_pending
+                    || (!self.active && self.set.compact_idle_tokens > 0 && tokens >= self.set.compact_idle_tokens)
+                    || (self.active && self.set.compact_hard_tokens > 0 && tokens >= self.set.compact_hard_tokens)
+                {
+                    return false;
+                }
+            }
+            let idle = self.is_idle_suppressed() && !self.active;
+            if self.news && self.settle.is_none() && !idle && !self.suppress_idle_open {
+                // `open()` only prefills `<|im_end|>\n<|im_start|>assistant\n<think>` (~5 tokens).
                 return true;
             }
         }
@@ -1212,7 +1321,12 @@ impl<M: Mind> Stream<M> {
                 self.consecutive_zooms = 0;
                 if self.set.full_refresh_every > 0 && self.crops_since_full > 0 {
                     self.force_full_frame = true;
-                    self.seed_full_refresh_slot(now);
+                    let have_full_encoded = self.encoded.as_ref().is_some_and(|e| {
+                        e.items.first().is_some_and(|i| i.region.is_some_and(|(is_full, _)| is_full))
+                    });
+                    if !have_full_encoded {
+                        self.seed_full_refresh_slot(now);
+                    }
                 }
                 if self.set.quiet_when_idle || self.set.hold_frames_while_hearing || self.force_full_frame {
                     self.looked = false;
@@ -1226,14 +1340,19 @@ impl<M: Mind> Stream<M> {
             return Ok(true);
         }
         // 3. While someone is speaking, optionally run a fast zero-think mid-sentence peek every `peek_words` words;
-        // otherwise hold or read frames without writing.
+        // when `hold_frames_while_hearing` is true, pre-encode `self.slot` into `self.encoded` via ViT without
+        // prefilling into the LLM (so `Heard:` stays unbroken and `Event::Pause` skips the 30-100 ms ViT stall).
         if self.hearing {
             if self.set.peek_words > 0 && self.words_since_peek >= self.set.peek_words {
                 self.words_since_peek = 0;
                 self.open_peek(now)?;
                 return Ok(true);
             }
-            return if self.set.hold_frames_while_hearing { Ok(false) } else { self.read_frame() };
+            return if self.set.hold_frames_while_hearing {
+                self.pre_encode_while_hearing()
+            } else {
+                self.read_frame()
+            };
         }
         // 4. What came of its actions (wait for any in-flight native zoom request first so tool results stay in order).
         if !self.results.is_empty() && self.pending_zoom_req.is_none() {
@@ -1877,6 +1996,21 @@ impl<M: Mind> Stream<M> {
             self.shown = ready.after;
             return Ok(true);
         }
+        self.encode_slot_frame(false, false)
+    }
+
+    /// Pre-encodes the newest held frame (`self.slot`) through ViT while `self.hearing == true`
+    /// without prefilling into the LLM, so `Event::Pause` immediately reads `self.encoded`.
+    fn pre_encode_while_hearing(&mut self) -> Result<bool> {
+        let will_force_full = self.set.frame_mode == FrameMode::Regions
+            && (self.set.full_frames
+                || self.force_full_frame
+                || (self.set.full_refresh_every > 0 && self.crops_since_full > 0));
+        self.encode_slot_frame(will_force_full, true)
+    }
+
+    fn encode_slot_frame(&mut self, force_full_override: bool, hearing_pre_encode: bool) -> Result<bool> {
+        let acted_at = self.acted_at;
         let Some(frame) = self.slot.take_if(|f| f.at >= acted_at) else { return Ok(false) };
         // Worked out on a copy: the model's screen moves on when the model reads, and this may never be read.
         let first_frame = self.shown.has().is_none();
@@ -1887,7 +2021,9 @@ impl<M: Mind> Stream<M> {
         };
         let need_full = self.set.frame_mode == FrameMode::Regions
             && !first_frame
-            && (self.force_full_frame || (refresh_every > 0 && self.crops_since_full >= refresh_every));
+            && (force_full_override
+                || self.force_full_frame
+                || (refresh_every > 0 && self.crops_since_full >= refresh_every));
         let mut after = self.shown.clone();
         let squares = after.frame(&frame.image).squares;
         self.dropped_frames += self.encoded.take().is_some() as usize;
@@ -1898,7 +2034,8 @@ impl<M: Mind> Stream<M> {
         }
         // In passive always-live mode (no active tool chain in flight), ignore tiny micro-jitter (menu-bar clock ticks,
         // blinking cursor, webcam sensor grain) without advancing `self.shown` so gradual motion accumulates cleanly.
-        if !first_frame
+        if !hearing_pre_encode
+            && !first_frame
             && !need_full
             && !self.active
             && !self.asked
@@ -2060,22 +2197,30 @@ impl<M: Mind> Stream<M> {
                 turn.part = Writing::Words;
             }
             Writing::Thought { tokens } => {
-                let mark = self.mind.mark();
+                let mark = self.eager_pre_write_mark(&turn).then(|| self.mind.mark());
                 let t = self.write()?;
                 if t == self.think_end {
-                    self.mind.unmark(mark);
+                    if let Some(m) = mark {
+                        self.mind.unmark(m);
+                    }
                     self.flush(out, false);
                     turn.part = Writing::Words;
                 } else if t == self.end {
                     // A turn that ends in the middle of a thought is over. The thought is closed first, so that the
                     // conversation keeps the form the model knows.
-                    self.back(mark)?;
-                    if mark != turn.opened {
-                        self.mind.unmark(mark);
+                    if let Some(m) = mark {
+                        self.back(m)?;
+                        if m != turn.opened {
+                            self.mind.unmark(m);
+                        }
+                    } else if self.mind.supports_deferred_unread() {
+                        self.mind.discard_unread();
                     }
                     return self.finish(turn, CUT, now, out);
                 } else {
-                    self.mind.unmark(mark);
+                    if let Some(m) = mark {
+                        self.mind.unmark(m);
+                    }
                     turn.note.kept = true;
                     turn.note.thought += 1;
                     self.put(t, out, false);
@@ -2086,16 +2231,11 @@ impl<M: Mind> Stream<M> {
                 if self.set.measure_quiet && turn.note.quiet.is_none() {
                     turn.note.quiet = Some(self.chance(self.end)?);
                 }
-                // From before every token once `[silent]` checking resolves (skipping redundant snapshots while
-                // buffering `[silent]` keeps `turn.opened` inside Session's ring buffer for zero-think peeks).
-                // Take a mark whenever text has been kept (or buffered as non-empty silent prefix) or thinking
-                // happened so a subsequent `<tool_call>` rollback can never rewind past `<|im_start|>assistant` while
-                // leaving `turn.note.kept == true`.
-                let mark = if turn.silent_resolved || turn.note.thought > 0 || !turn.silent_buf.trim().is_empty() {
-                    Some(self.mind.mark())
-                } else {
-                    None
-                };
+                // Eager pre-write mark is only needed for non-deferred `Mind`s (`Scripted`, etc.).
+                // Deferred-unread `Mind`s (`Session` / `SlotMind`) skip per-token 64.58 MB snapshots
+                // completely, using O(1) `discard_unread()` on stray control tokens and taking a real
+                // snapshot via `mark_before_unread()` ONLY when `t == self.call_open`.
+                let mark = self.eager_pre_write_mark(&turn).then(|| self.mind.mark());
                 let t = self.write()?;
                 if t == self.end {
                     if let Some(m) = mark {
@@ -2152,8 +2292,15 @@ impl<M: Mind> Stream<M> {
                     } else {
                         self.flush(out, true);
                     }
+                    let call_mark = if let Some(m) = mark {
+                        m
+                    } else if self.mind.supports_deferred_unread() && (turn.note.kept || turn.note.thought > 0) {
+                        self.mind.mark_before_unread()
+                    } else {
+                        turn.opened
+                    };
                     self.call.clear();
-                    turn.part = Writing::Call { mark: mark.unwrap_or(turn.opened), tokens: 0 };
+                    turn.part = Writing::Call { mark: call_mark, tokens: 0 };
                 } else if self.tok.is_control(t) {
                     // A stray marker would garble the conversation. It is taken back, and the turn ends there.
                     if let Some(m) = mark {
@@ -2161,6 +2308,8 @@ impl<M: Mind> Stream<M> {
                         if m != turn.opened {
                             self.mind.unmark(m);
                         }
+                    } else if self.mind.supports_deferred_unread() {
+                        self.mind.discard_unread();
                     }
                     return self.finish(turn, END, now, out);
                 } else if !turn.silent_resolved {
