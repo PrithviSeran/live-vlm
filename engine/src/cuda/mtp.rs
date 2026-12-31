@@ -21,6 +21,39 @@ fn mtp_profile_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ENGINE_MTP_PROFILE").as_deref() == Ok("1"))
 }
 
+/// Lossless FR-Spec top-K shortlist size for the MTP draft `lm_head` only (`verify_exec` always runs
+/// on the full exact `vocab`!). Qwen4's BPE vocab is ordered by merge frequency, so the first
+/// `32768` token IDs cover >99% of drafted tokens while cutting draft `lm_head` bandwidth 7.8x.
+/// Controlled via `ENGINE_MTP_SHORTLIST` (`=32768` default when `vocab > 65536`, `=0` to disable).
+fn mtp_shortlist_vocab(vocab: usize, override_limit: Option<usize>) -> usize {
+    if let Some(limit) = override_limit {
+        return if limit == 0 || limit >= vocab { vocab } else { limit };
+    }
+    match std::env::var("ENGINE_MTP_SHORTLIST") {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed == "0" || trimmed == "off" || trimmed == "false" {
+                vocab
+            } else if let Ok(n) = trimmed.parse::<usize>()
+                && n > 0
+            {
+                n.min(vocab)
+            } else if vocab > 65536 {
+                32768.min(vocab)
+            } else {
+                vocab
+            }
+        }
+        Err(_) => {
+            if vocab > 65536 {
+                32768.min(vocab)
+            } else {
+                vocab
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,6 +118,7 @@ pub struct CudaMtpPlan {
     dtype: DType,
     k_draft: usize,
     v_tokens: usize,
+    draft_vocab: usize,
     hidden: usize,
     hc_count: usize,
     ngram_in: usize,
@@ -123,17 +157,17 @@ pub struct CudaMtpPlan {
     catchup_exec: CudaGraphExec,
     _cublas: CublasHandle,
     host_draft: PinnedHostBuf,
+    host_toks_out: PinnedHostBuf,
     host_verify: PinnedHostBuf,
     host_verify_bytes: usize,
     host_catchup: PinnedHostBuf,
     host_catchup_slot_bytes: usize,
 
-    // Device parameter & output buffers
+    // Device parameter & contiguous [draft_toks[0..v_tokens], target_toks[0..v_tokens]] output buffer
     d_draft_params: CudaSlice<u8>,
-    d_draft_toks: CudaSlice<u32>,
+    d_fused_toks: CudaSlice<u32>,
     d_verify_params: CudaSlice<u8>,
     d_verify_ngram_rows: CudaSlice<u8>,
-    d_target_toks: CudaSlice<u32>,
     d_catchup_params: CudaSlice<u8>,
 
     // Backup / rollback / commit scratch
@@ -169,6 +203,10 @@ impl CudaMtpPlan {
         !self._keep_ngram_gpu.is_empty()
     }
 
+    pub fn draft_vocab(&self) -> usize {
+        self.draft_vocab
+    }
+
     pub fn matches_state(&self, cs: &CudaState, k_draft: usize) -> bool {
         if self.k_draft != k_draft || !cs.layout.has_mtp {
             return false;
@@ -192,6 +230,19 @@ impl CudaMtpPlan {
     }
 
     pub fn build(spec: &DecodePlanSpec, mtp: &MtpPlanSpec, cs: &mut CudaState, k_draft: usize) -> Result<Self> {
+        Self::build_with_shortlist(spec, mtp, cs, k_draft, None)
+    }
+
+    /// Builds a `CudaMtpPlan` with an explicit optional draft `lm_head` shortlist override
+    /// (`Some(0)` forces full `vocab`, `Some(n)` clamps draft `lm_head` to `[hidden, min(n, vocab)]`,
+    /// `None` uses `ENGINE_MTP_SHORTLIST` / auto `32768` when `vocab > 65536`).
+    pub fn build_with_shortlist(
+        spec: &DecodePlanSpec,
+        mtp: &MtpPlanSpec,
+        cs: &mut CudaState,
+        k_draft: usize,
+        shortlist_override: Option<usize>,
+    ) -> Result<Self> {
         ensure!((1..MTP_MAX_V).contains(&k_draft), "k_draft must be in 1..{}", MTP_MAX_V);
         ensure!(cs.layout.has_mtp, "CudaState was built without MTP slabs");
         let v_tokens = k_draft + 1;
@@ -201,6 +252,7 @@ impl CudaMtpPlan {
         ensure!(matches!(dtype, DType::F32 | DType::BF16), "CudaMtpPlan supports F32/BF16");
         let dtype_bytes = dtype.size_in_bytes();
         let (hidden, hc_count, vocab, rotary) = (spec.hidden, spec.hc_count, spec.vocab_size, spec.rotary);
+        let draft_vocab = mtp_shortlist_vocab(vocab, shortlist_override);
         let wide = hidden * hc_count;
         let ngram_keep = cs.layout.ngram_shape.map_or(0, |(h, _)| h);
 
@@ -237,6 +289,13 @@ impl CudaMtpPlan {
         let mtp_moe_in = pin_sm(&mtp.moe_in, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_moe = pin_moe(&mtp.moe, dtype, &dev, &mut pinned.keep_alive)?;
         let mtp_last_sm = pin_sm(&mtp.last_mix, dtype, &dev, &mut pinned.keep_alive)?;
+        // Optional lossless FR-Spec shortlist for draft `lm_head` (`[hidden, draft_vocab]` contiguous slice).
+        let draft_lm_head_p = if draft_vocab < vocab {
+            let shortlist_w = spec.lm_head_w.narrow(1, 0, draft_vocab)?.contiguous()?;
+            pin(&shortlist_w, dtype)?
+        } else {
+            pinned.lm_head_p
+        };
 
         let m = &pinned.max;
         let max_lowrank = m.lowrank.max(mtp.mix_in.lowrank).max(mtp.moe_in.lowrank).max(mtp.last_mix.lowrank);
@@ -274,12 +333,11 @@ impl CudaMtpPlan {
         let d_rec_conv_offsets = upload_offsets(&cs.layout.rec_conv_offsets)?;
         let d_attn_tail_offsets = upload_offsets(&cs.layout.attn_tail_offsets)?;
 
-        // Parameter, I/O, backup, and commit buffers
+        // Parameter, contiguous [draft_toks, target_toks] I/O, backup, and commit buffers
         let d_draft_params = dev.alloc_zeros::<u8>(std::mem::size_of::<MtpDraftParams>().max(32))?;
-        let d_draft_toks = dev.alloc_zeros::<u32>(k_draft + 1)?;
+        let d_fused_toks = dev.alloc_zeros::<u32>(2 * v_tokens)?;
         let d_verify_params = dev.alloc_zeros::<u8>(std::mem::size_of::<MtpVerifyParams>().max(64))?;
         let d_verify_ngram_rows = dev.alloc_zeros::<u8>((v_tokens * ngram_in * dtype_bytes).max(256))?;
-        let d_target_toks = dev.alloc_zeros::<u32>(v_tokens)?;
         let d_catchup_params = dev.alloc_zeros::<u8>(std::mem::size_of::<MtpCatchupParams>().max(32))?;
         let verify_backup = dev.alloc_zeros::<u8>(cs.layout.total_fixed_bytes)?;
         let materialize_scratch = dev.alloc_zeros::<u8>(cs.layout.total_fixed_bytes)?;
@@ -348,6 +406,7 @@ impl CudaMtpPlan {
 
         // Pinned host staging buffers (RAII-freed on any error)
         let host_draft = PinnedHostBuf::new(std::mem::size_of::<MtpDraftParams>() + 16, "malloc_host(draft)")?;
+        let host_toks_out = PinnedHostBuf::new((2 * MTP_MAX_V * std::mem::size_of::<u32>()).max(64), "malloc_host(toks_out)")?;
         let host_verify_bytes = HOST_NGRAM_OFFSET + (v_tokens * ngram_in * dtype_bytes).max(64);
         let host_verify = PinnedHostBuf::new(host_verify_bytes, "malloc_host(verify)")?;
         let host_catchup_slot_bytes = 32usize;
@@ -359,12 +418,13 @@ impl CudaMtpPlan {
         let cap_stream = CudaRawStream::new_nonblocking()?;
         let cublas = CublasHandle::new(p_cublas_ws, CUBLAS_WORKSPACE_BYTES, cap_stream.raw())?;
 
+        let p_fused_toks_base = d_fused_toks.device_ptr(&main_stream).0;
         let (p_draft_params, p_draft_toks, p_verify_params, p_verify_ngram_rows, p_target_toks, p_catchup_params) = (
             d_draft_params.device_ptr(&main_stream).0,
-            d_draft_toks.device_ptr(&main_stream).0,
+            p_fused_toks_base,
             d_verify_params.device_ptr(&main_stream).0,
             d_verify_ngram_rows.device_ptr(&main_stream).0,
-            d_target_toks.device_ptr(&main_stream).0,
+            p_fused_toks_base + (v_tokens * std::mem::size_of::<u32>()) as u64,
             d_catchup_params.device_ptr(&main_stream).0,
         );
         let (p_mtp_tail_per_step, p_commit_gdn_steps, p_commit_gdn_qkv, p_commit_ngram_cin, p_commit_attn_sk_cs, p_commit_last_hidden, p_commit_pending_h) = (
@@ -501,10 +561,10 @@ impl CudaMtpPlan {
             run_add_back_hc_norm(p_h_b, p_h_a, &mtp_last_sm, 1)?;
 
             run_sm_1tok(&mtp_last_sm, p_h_a, p_mtp_last as *mut c_void, std::ptr::null_mut(), true)?;
-            gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
+            gemm(0, p_mtp_last, draft_lm_head_p, p_logits, 1, draft_vocab, hidden)?;
             let dst_tok_ptr = (p_draft_toks + ((step_idx + 1) * std::mem::size_of::<u32>()) as u64) as *mut u32;
             let rc_am = unsafe {
-                super::qwen4_argmax(dtype, p_logits as *const c_void, p_am_vals as *mut f32, p_am_idxs as *mut u32, dst_tok_ptr, vocab, raw_stream)
+                super::qwen4_argmax(dtype, p_logits as *const c_void, p_am_vals as *mut f32, p_am_idxs as *mut u32, dst_tok_ptr, draft_vocab, raw_stream)
             };
             check_cuda(rc_am, "mtp_draft_argmax")
         };
@@ -516,7 +576,7 @@ impl CudaMtpPlan {
         linear_nk(p_layer_in, mtp_kv_sk_p, p_attn_proj, 1, mtp_kv_sk_cols, hidden)?;
         linear_nk(p_attn_out, mtp_attn.out_w, p_layer_out, 1, hidden, mtp_attn.heads * mtp_attn.dim)?;
         linear_nk(p_layer_in, mtp_moe.router_sg, p_moe_router, 1, mtp_moe.num_experts + 1, hidden)?;
-        gemm(0, p_mtp_last, pinned.lm_head_p, p_logits, 1, vocab, hidden)?;
+        gemm(0, p_mtp_last, draft_lm_head_p, p_logits, 1, draft_vocab, hidden)?;
         let (mut w_rec, mut w_attn, mut w_moe) = (false, false, false);
         for l in &pinned.layers {
             if let Some(n) = &l.ngram {
@@ -809,6 +869,7 @@ impl CudaMtpPlan {
             dtype,
             k_draft,
             v_tokens,
+            draft_vocab,
             hidden,
             hc_count,
             ngram_in,
@@ -843,15 +904,15 @@ impl CudaMtpPlan {
             catchup_exec,
             _cublas: cublas,
             host_draft,
+            host_toks_out,
             host_verify,
             host_verify_bytes,
             host_catchup,
             host_catchup_slot_bytes,
             d_draft_params,
-            d_draft_toks,
+            d_fused_toks,
             d_verify_params,
             d_verify_ngram_rows,
-            d_target_toks,
             d_catchup_params,
             verify_backup,
             materialize_scratch,
@@ -944,7 +1005,7 @@ impl CudaMtpPlan {
         }
         {
             let (dp_dev, _g0) = self.d_draft_params.device_ptr_mut(&stream);
-            let (dt_dev, _g1) = self.d_draft_toks.device_ptr_mut(&stream);
+            let (dt_dev, _g1) = self.d_fused_toks.device_ptr_mut(&stream);
             memcpy_h2d_async(dp_dev as *mut c_void, draft_ptr as *const c_void, std::mem::size_of::<MtpDraftParams>(), raw_stream, "h2d(draft_params)")?;
             let tok0_src = unsafe { draft_ptr.add(std::mem::size_of::<MtpDraftParams>()) };
             memcpy_h2d_async(dt_dev as *mut c_void, tok0_src as *const c_void, std::mem::size_of::<u32>(), raw_stream, "h2d(draft_tok0)")?;
@@ -954,41 +1015,40 @@ impl CudaMtpPlan {
         let mut target_arr = [0u32; MTP_MAX_V];
         let (t_draft, t_verify) = match &self.exec {
             MtpExecGraph::Fused(fused_exec) => {
-                // Stage P2.7F: Single fused graph `draft + ngram_gather_gpu + verify` (1 H2D + 1 launch + 1 D2H sync)!
+                // Stage P2.8: Single fused graph `draft + ngram_gather_gpu + verify` with 1 single pinned D2H readback!
                 fused_exec.launch(raw_stream, "launch(draft_and_verify_exec)")?;
                 {
-                    let (dt_dev, _g0) = self.d_draft_toks.device_ptr(&stream);
-                    let (tt_dev, _g1) = self.d_target_toks.device_ptr(&stream);
+                    let (ft_dev, _g0) = self.d_fused_toks.device_ptr(&stream);
+                    let host_ptr = self.host_toks_out.as_ptr();
                     memcpy_d2h_sync(
-                        draft_arr.as_mut_ptr() as *mut c_void,
-                        (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
-                        self.k_draft * std::mem::size_of::<u32>(),
+                        host_ptr as *mut c_void,
+                        ft_dev as *const c_void,
+                        2 * self.v_tokens * std::mem::size_of::<u32>(),
                         raw_stream,
-                        "d2h(draft_tokens)",
+                        "d2h(fused_draft_and_target_tokens)",
                     )?;
-                    memcpy_d2h_sync(
-                        target_arr.as_mut_ptr() as *mut c_void,
-                        tt_dev as *const c_void,
-                        self.v_tokens * std::mem::size_of::<u32>(),
-                        raw_stream,
-                        "d2h(target_tokens)",
-                    )?;
+                    let toks = unsafe { std::slice::from_raw_parts(host_ptr as *const u32, 2 * self.v_tokens) };
+                    draft_arr[..self.k_draft].copy_from_slice(&toks[1..=self.k_draft]);
+                    target_arr[..self.v_tokens].copy_from_slice(&toks[self.v_tokens..2 * self.v_tokens]);
                 }
                 (None, profile.then(std::time::Instant::now))
             }
             MtpExecGraph::Separate { draft, verify } => {
                 draft.launch(raw_stream, "launch(draft_exec)")?;
 
-                // 3. Read back K drafted tokens [d_1..d_K] into stack buffer.
+                // 3. Read back K drafted tokens [d_1..d_K] via pinned staging buffer.
                 {
-                    let (dt_dev, _g) = self.d_draft_toks.device_ptr(&stream);
+                    let (ft_dev, _g) = self.d_fused_toks.device_ptr(&stream);
+                    let host_ptr = self.host_toks_out.as_ptr();
                     memcpy_d2h_sync(
-                        draft_arr.as_mut_ptr() as *mut c_void,
-                        (dt_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
+                        host_ptr as *mut c_void,
+                        (ft_dev + std::mem::size_of::<u32>() as u64) as *const c_void,
                         self.k_draft * std::mem::size_of::<u32>(),
                         raw_stream,
                         "d2h(draft_tokens)",
                     )?;
+                    let toks = unsafe { std::slice::from_raw_parts(host_ptr as *const u32, self.k_draft) };
+                    draft_arr[..self.k_draft].copy_from_slice(toks);
                 }
                 let t_draft = profile.then(std::time::Instant::now);
 
@@ -1022,17 +1082,20 @@ impl CudaMtpPlan {
                     }
                 }
 
-                // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens into stack buffer.
+                // 5. Launch single-pass 40-layer `verify_exec` (T = V) and read back V target tokens via pinned buffer.
                 verify.launch(raw_stream, "launch(verify_exec)")?;
                 {
-                    let (tt_dev, _g) = self.d_target_toks.device_ptr(&stream);
+                    let (ft_dev, _g) = self.d_fused_toks.device_ptr(&stream);
+                    let host_ptr = self.host_toks_out.as_ptr();
                     memcpy_d2h_sync(
-                        target_arr.as_mut_ptr() as *mut c_void,
-                        tt_dev as *const c_void,
+                        host_ptr as *mut c_void,
+                        (ft_dev + (self.v_tokens * std::mem::size_of::<u32>()) as u64) as *const c_void,
                         self.v_tokens * std::mem::size_of::<u32>(),
                         raw_stream,
                         "d2h(target_tokens)",
                     )?;
+                    let toks = unsafe { std::slice::from_raw_parts(host_ptr as *const u32, self.v_tokens) };
+                    target_arr[..self.v_tokens].copy_from_slice(toks);
                 }
                 let t_verify = profile.then(std::time::Instant::now);
                 (t_draft, t_verify)

@@ -560,6 +560,240 @@ __global__ void attn_dense_prefill_wmma_bf16_kernel(
 #endif
 }
 
+// Stage P2.8: GQA-8 BF16 WMMA Tensor-Core Sparse Attention Prefill (16x16x16 MMA, BKV=32, 4 warps = 128 threads).
+// When `complete_total > max_groups` (kv > 2048, 100% of live `--full-frames` prefills), all `share` (<= 16, Qwen4=8)
+// GQA query heads of token `t` share identical `selected_groups[t]` and K/V tokens. Packing the `share` heads into the
+// 16-row WMMA M-dimension runs Q_gqa @ K_sparse^T and P @ V_sparse on Tensor Cores with uint4 SMEM staging and strict
+// FP32 online softmax + fused sigmoid(gate). Dynamic SMEM: 160 * dim + 5440 bytes (46,400 B <= 48 KB at dim = 256).
+__global__ void attn_sparse_prefill_gqa_wmma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_slab,
+    const __nv_bfloat16* __restrict__ v_slab,
+    const int* __restrict__ selected_groups,
+    const __nv_bfloat16* __restrict__ proj,
+    __nv_bfloat16* __restrict__ out,
+    int tokens,
+    int past_len,
+    int heads,
+    int kv_heads,
+    int dim,
+    int group,
+    int max_groups,
+    int proj_cols,
+    float scale,
+    bool q_is_htd
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    const int t = blockIdx.x;
+    const int kv_h = blockIdx.y;
+    if (t >= tokens || kv_h >= kv_heads) return;
+
+    const int share = heads / kv_heads;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int seen_t = past_len + t + 1;
+    const int complete_t = seen_t / group;
+    const bool is_sparse = (complete_t > max_groups);
+    const int sparse_body = max_groups * group;
+    const int tail_rem = seen_t - complete_t * group;
+    const int M = is_sparse ? (sparse_body + tail_rem) : seen_t;
+    const int* sel_t = is_sparse ? (selected_groups + static_cast<size_t>(t) * max_groups) : nullptr;
+
+    extern __shared__ unsigned char smem_raw[];
+    __nv_bfloat16* s_q = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+    __nv_bfloat16* s_kv = s_q + static_cast<size_t>(16) * dim;
+    float* s_o = reinterpret_cast<float*>(s_kv + static_cast<size_t>(32) * dim);
+    float* s_pv = s_o + static_cast<size_t>(16) * dim;
+    __nv_bfloat16* s_p = reinterpret_cast<__nv_bfloat16*>(s_pv + 4 * 256);
+    float* s_m = reinterpret_cast<float*>(s_p + 16 * 32);
+    float* s_l = s_m + 16;
+    float* s_alpha = s_l + 16;
+    int* s_kv_pos = reinterpret_cast<int*>(s_alpha + 16);
+
+    const int dim8 = dim >> 3;
+    const int total_q8 = 16 * dim8;
+    for (int idx = tid; idx < total_q8; idx += 128) {
+        const int r = idx / dim8;
+        const int c8 = idx - r * dim8;
+        if (r < share) {
+            const int qh = kv_h * share + r;
+            const __nv_bfloat16* q_row = q_is_htd
+                ? (q + (static_cast<size_t>(qh) * tokens + t) * dim)
+                : (q + (static_cast<size_t>(t) * heads + qh) * dim);
+            reinterpret_cast<uint4*>(s_q + r * dim)[c8] = reinterpret_cast<const uint4*>(q_row)[c8];
+        } else {
+            reinterpret_cast<uint4*>(s_q + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    const int total_o = share * dim;
+    for (int idx = tid; idx < total_o; idx += 128) {
+        s_o[idx] = 0.0f;
+    }
+    for (int idx = tid; idx < 16 * 32; idx += 128) {
+        s_p[idx] = qwen4::from_f32<__nv_bfloat16>(0.0f);
+    }
+    if (tid < 16) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const int total_kv8 = 32 * dim8;
+    const int kv_half = warp >> 1;  // 0 -> KV rows 0..15, 1 -> KV rows 16..31
+    const int d_phase = warp & 1;   // 0 -> d = 0,32,..., 1 -> d = 16,48,...
+
+    for (int idx0 = 0; idx0 < M; idx0 += 32) {
+        const int tile_n = (M - idx0 < 32) ? (M - idx0) : 32;
+
+        // 0. Precompute the 32 gathered KV token positions once per tile.
+        if (tid < 32) {
+            if (tid < tile_n) {
+                const int pos = idx0 + tid;
+                s_kv_pos[tid] = is_sparse
+                    ? ((pos < sparse_body) ? (sel_t[pos / group] * group + (pos % group))
+                                           : (complete_t * group + (pos - sparse_body)))
+                    : pos;
+            } else {
+                s_kv_pos[tid] = 0;
+            }
+        }
+        __syncthreads();
+
+        // 1. Coalesced uint4 load of K tile [32, dim] into s_kv.
+        for (int idx = tid; idx < total_kv8; idx += 128) {
+            const int r = idx / dim8;
+            const int c8 = idx - r * dim8;
+            if (r < tile_n) {
+                const size_t k_off = (static_cast<size_t>(s_kv_pos[r]) * kv_heads + kv_h) * dim;
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = reinterpret_cast<const uint4*>(k_slab + k_off)[c8];
+            } else {
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 2. Compute S[16, 32] = Q[16, dim] @ K[32, dim]^T on BF16 Tensor Cores (2 warps/16-col K-half).
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+        wmma::fill_fragment(s_frag, 0.0f);
+        const __nv_bfloat16* k_half_ptr = s_kv + static_cast<size_t>(kv_half * 16) * dim;
+        for (int d0 = d_phase * 16; d0 < dim; d0 += 32) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fq;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fk;
+            wmma::load_matrix_sync(fq, s_q + d0, dim);
+            wmma::load_matrix_sync(fk, k_half_ptr + d0, dim);
+            wmma::mma_sync(s_frag, fq, fk, s_frag);
+        }
+        wmma::store_matrix_sync(s_pv + warp * 256, s_frag, 16, wmma::mem_row_major);
+        __syncthreads();
+
+        // 3. Simultaneously: (a) threads 0..share-1 reduce warp partials + online softmax into s_p/s_alpha,
+        //    (b) all 128 threads load V tile [32, dim] into s_kv (disjoint SMEM from s_pv/s_p/s_m/s_l/s_alpha).
+        if (tid < share) {
+            const int r = tid;
+            float row_s[32];
+            float tile_max = -INFINITY;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c < tile_n) {
+                    const int cell = r * 16 + c;
+                    const float v = (s_pv[cell] + s_pv[256 + cell]) * scale;
+                    row_s[c] = v;
+                    tile_max = fmaxf(tile_max, v);
+                } else {
+                    row_s[c] = -INFINITY;
+                }
+            }
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (16 + c < tile_n) {
+                    const int cell = r * 16 + c;
+                    const float v = (s_pv[512 + cell] + s_pv[768 + cell]) * scale;
+                    row_s[16 + c] = v;
+                    tile_max = fmaxf(tile_max, v);
+                } else {
+                    row_s[16 + c] = -INFINITY;
+                }
+            }
+            const float old_m = s_m[r];
+            const float new_m = fmaxf(old_m, tile_max);
+            const float alpha = (old_m == -INFINITY) ? 0.0f : expf(old_m - new_m);
+            float tile_l = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 32; ++c) {
+                const float p = (row_s[c] == -INFINITY) ? 0.0f : expf(row_s[c] - new_m);
+                s_p[r * 32 + c] = qwen4::from_f32<__nv_bfloat16>(p);
+                tile_l += p;
+            }
+            s_m[r] = new_m;
+            s_l[r] = s_l[r] * alpha + tile_l;
+            s_alpha[r] = alpha;
+        }
+        for (int idx = tid; idx < total_kv8; idx += 128) {
+            const int r = idx / dim8;
+            const int c8 = idx - r * dim8;
+            if (r < tile_n) {
+                const size_t v_off = (static_cast<size_t>(s_kv_pos[r]) * kv_heads + kv_h) * dim;
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = reinterpret_cast<const uint4*>(v_slab + v_off)[c8];
+            } else {
+                reinterpret_cast<uint4*>(s_kv + r * dim)[c8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 4. Accumulate O[share, dim] = alpha * O + P[16, 32] @ V[32, dim] across all 4 warps (disjoint d0).
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fp0, fp1;
+        wmma::load_matrix_sync(fp0, s_p, 32);
+        if (tile_n > 16) {
+            wmma::load_matrix_sync(fp1, s_p + 16, 32);
+        }
+        for (int d0 = warp * 16; d0 < dim; d0 += 64) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> fv0;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
+            wmma::fill_fragment(pv_frag, 0.0f);
+            wmma::load_matrix_sync(fv0, s_kv + d0, dim);
+            wmma::mma_sync(pv_frag, fp0, fv0, pv_frag);
+            if (tile_n > 16) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> fv1;
+                wmma::load_matrix_sync(fv1, s_kv + static_cast<size_t>(16) * dim + d0, dim);
+                wmma::mma_sync(pv_frag, fp1, fv1, pv_frag);
+            }
+            float* wpv = s_pv + warp * 256;
+            wmma::store_matrix_sync(wpv, pv_frag, 16, wmma::mem_row_major);
+            __syncwarp();
+            const int valid_elems = share * 16;
+            for (int idx = lane; idx < valid_elems; idx += 32) {
+                const int r = idx >> 4;
+                const int c = idx & 15;
+                float& dst_o = s_o[r * dim + d0 + c];
+                dst_o = fmaf(dst_o, s_alpha[r], wpv[idx]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: normalize by l and apply optional sigmoid(gate).
+    for (int idx = tid; idx < total_o; idx += 128) {
+        const int r = idx / dim;
+        const int d = idx - r * dim;
+        const int qh = kv_h * share + r;
+        const float l_val = s_l[r];
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float val = s_o[idx] * inv_l;
+        if (proj != nullptr) {
+            const __nv_bfloat16* gate_row = proj + static_cast<size_t>(t) * proj_cols + static_cast<size_t>(qh) * (2 * dim) + dim;
+            val *= qwen4::sigmoid_f32(qwen4::to_f32(gate_row[d]));
+            out[(static_cast<size_t>(t) * heads + qh) * dim + d] = qwen4::from_f32<__nv_bfloat16>(val);
+        } else {
+            out[(static_cast<size_t>(qh) * tokens + t) * dim + d] = qwen4::from_f32<__nv_bfloat16>(val);
+        }
+    }
+#endif
+}
+
 // ---------------------------------------------------------------- Host launchers
 
 template <typename T>
@@ -692,12 +926,13 @@ int launch_attn_sparse_forward(
     }
 
     if constexpr (sizeof(T) == 2) {
-        const bool can_wmma_dense = qwen4::device_supports_bf16_wmma()
-            && (complete_total <= max_groups) && (tokens >= 16)
+        const int share = heads / kv_heads;
+        const bool wmma_common = qwen4::device_supports_bf16_wmma()
             && ((dim & 15) == 0) && (dim > 0) && (dim <= 256)
             && ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)
             && ((reinterpret_cast<uintptr_t>(k_slab) & 15u) == 0u)
             && ((reinterpret_cast<uintptr_t>(v_slab) & 15u) == 0u);
+        const bool can_wmma_dense = wmma_common && (complete_total <= max_groups) && (tokens >= 16);
         if (can_wmma_dense) {
             const size_t smem = static_cast<size_t>(128) * static_cast<size_t>(dim) + 4800u;
             const dim3 grid((tokens + 15) / 16, heads);
@@ -708,6 +943,21 @@ int launch_attn_sparse_forward(
                 reinterpret_cast<const __nv_bfloat16*>(proj),
                 reinterpret_cast<__nv_bfloat16*>(out),
                 tokens, past_len, heads, kv_heads, dim, proj_cols, scale, q_is_htd
+            );
+            return static_cast<int>(cudaGetLastError());
+        }
+        const bool can_wmma_sparse_gqa = wmma_common && (share >= 2) && (share <= 16);
+        if (can_wmma_sparse_gqa) {
+            const size_t smem = static_cast<size_t>(160) * static_cast<size_t>(dim) + 5440u;
+            const dim3 grid(tokens, kv_heads);
+            attn_sparse_prefill_gqa_wmma_bf16_kernel<<<grid, 128, smem, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(q),
+                reinterpret_cast<const __nv_bfloat16*>(k_slab),
+                reinterpret_cast<const __nv_bfloat16*>(v_slab),
+                scratch_sel,
+                reinterpret_cast<const __nv_bfloat16*>(proj),
+                reinterpret_cast<__nv_bfloat16*>(out),
+                tokens, past_len, heads, kv_heads, dim, group, max_groups, proj_cols, scale, q_is_htd
             );
             return static_cast<int>(cudaGetLastError());
         }

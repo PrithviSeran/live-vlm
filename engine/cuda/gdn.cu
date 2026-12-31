@@ -1,5 +1,6 @@
 #include "gdn_common.cuh"
 
+#include <cublas_v2.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -542,7 +543,128 @@ __global__ void gdn_chunk_scale_kernel(
     }
 }
 
-// Chunkwise Step 2: Applies causal decay mask to raw_within & raw_lower, then solves inv = (I + lower)^{-1} in SMEM.
+// Chunkwise Step 2 (C == 64 fast path): 3-step 16x16 block inversion in SMEM (5 barriers vs 63).
+// Exact algebraic block lower-triangular inverse: [[A,0],[B,C]]^{-1} = [[A^{-1},0],[-C^{-1}*B*A^{-1},C^{-1}]].
+// Grid: (blocks, heads), Block: 256 threads (100% strict IEEE FP32).
+__global__ void gdn_chunk_mask_and_inv_64_kernel(
+    const float* __restrict__ raw_lower,
+    const float* __restrict__ raw_within,
+    const float* __restrict__ total,
+    float* __restrict__ inv_out,
+    float* __restrict__ within_out,
+    int blocks
+) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t hb = static_cast<size_t>(h) * blocks + b;
+    const size_t mat_off = hb * 4096u;
+    const float* tot_ptr = total + hb * 64u;
+
+    __shared__ float s_tot[64];
+    __shared__ float s_L[64][65];
+    __shared__ float s_X[64][65];
+    __shared__ float s_T[32][33];
+
+    if (tid < 64) {
+        s_tot[tid] = tot_ptr[tid];
+    }
+    __syncthreads();
+
+    // Step 0: Causal mask + initialize s_L and s_X = I across all 256 threads (coalesced).
+    for (int idx = tid; idx < 4096; idx += 256) {
+        const int i = idx >> 6;
+        const int j = idx & 63;
+        if (i >= j) {
+            const float between = expf(fminf(0.0f, s_tot[i] - s_tot[j]));
+            within_out[mat_off + idx] = raw_within[mat_off + idx] * between;
+            s_L[i][j] = (i > j) ? (raw_lower[mat_off + idx] * between) : 0.0f;
+        } else {
+            within_out[mat_off + idx] = 0.0f;
+            s_L[i][j] = 0.0f;
+        }
+        s_X[i][j] = (i == j) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+
+    // Step 1: Invert all 4 diagonal 16x16 blocks D_w = (I + L_{ww})^{-1} in parallel (warp-local, 0 block barriers!).
+    if (warp < 4 && lane < 16) {
+        const int base = warp * 16;
+        const int j = lane;
+        for (int i = 1; i < 16; ++i) {
+            if (j < i) {
+                float acc = 0.0f;
+                for (int m = j; m < i; ++m) {
+                    acc = fmaf(s_L[base + i][base + m], s_X[base + m][base + j], acc);
+                }
+                s_X[base + i][base + j] = -acc;
+            }
+            __syncwarp(0x0000ffffu);
+        }
+    }
+    __syncthreads();
+
+    // Step 2: Merge into two 32x32 inverses: X10 = -D1 * (L10 * D0) and X32 = -D3 * (L32 * D2).
+    {
+        const int r = tid >> 4;  // 0..15
+        const int c = tid & 15;  // 0..15
+        float t10 = 0.0f;
+        float t32 = 0.0f;
+        for (int k = c; k < 16; ++k) {
+            t10 = fmaf(s_L[16 + r][k], s_X[k][c], t10);
+            t32 = fmaf(s_L[48 + r][32 + k], s_X[32 + k][32 + c], t32);
+        }
+        s_T[r][c] = t10;
+        s_T[16 + r][c] = t32;
+    }
+    __syncthreads();
+    {
+        const int r = tid >> 4;
+        const int c = tid & 15;
+        float x10 = 0.0f;
+        float x32 = 0.0f;
+        for (int k = 0; k <= r; ++k) {
+            x10 = fmaf(s_X[16 + r][16 + k], s_T[k][c], x10);
+            x32 = fmaf(s_X[48 + r][48 + k], s_T[16 + k][c], x32);
+        }
+        s_X[16 + r][c] = -x10;
+        s_X[48 + r][32 + c] = -x32;
+    }
+    __syncthreads();
+
+    // Step 3: Merge into full 64x64 inverse: X_bl = -C^{-1} * (L_bl * A^{-1}).
+    for (int idx = tid; idx < 1024; idx += 256) {
+        const int r = idx >> 5;  // 0..31
+        const int c = idx & 31;  // 0..31
+        float acc = 0.0f;
+        for (int k = c; k < 32; ++k) {
+            acc = fmaf(s_L[32 + r][k], s_X[k][c], acc);
+        }
+        s_T[r][c] = acc;
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 1024; idx += 256) {
+        const int r = idx >> 5;
+        const int c = idx & 31;
+        float acc = 0.0f;
+        for (int k = 0; k <= r; ++k) {
+            acc = fmaf(s_X[32 + r][32 + k], s_T[k][c], acc);
+        }
+        s_X[32 + r][c] = -acc;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 4096; idx += 256) {
+        const int i = idx >> 6;
+        const int j = idx & 63;
+        inv_out[mat_off + idx] = s_X[i][j];
+    }
+}
+
+// Chunkwise Step 2 (general C < 64): Applies causal decay mask to raw_within & raw_lower, then solves inv = (I + lower)^{-1} in SMEM.
 // Grid: (blocks, heads), Block: 64 (1 thread per column j in 0..C).
 __global__ void gdn_chunk_mask_and_inv_kernel(
     const float* __restrict__ raw_lower,
@@ -607,8 +729,9 @@ __global__ void gdn_chunk_mask_and_inv_kernel(
     }
 }
 
-// Chunkwise Step 3: On-chip IEEE-FP32 chunk recurrence over all blocks with S[h, kd, v] pinned in registers.
-// Grid: (heads, ceil(vd / 8)), Block: (32, 8) = 256 threads (lane = k-slice, warp = v-column).
+// Chunkwise Step 3: Tiled on-chip IEEE-FP32 chunk recurrence (`vd_tile = 32`, 4x less redundant HBM reads of
+// `reads`, `q_decayed`, `k_decayed`, and `within` vs `vd_tile = 8`, with SMEM-staged 16-row tiles and S pinned in regs).
+// Grid: (heads, ceil(vd / 32)), Block: (32, 8) = 256 threads (lane = k-slice, warp = 4 v-columns).
 // Requires kd <= 128 and C <= 64.
 __global__ void gdn_chunk_recurrence_kernel(
     const float* __restrict__ new_v,
@@ -627,16 +750,22 @@ __global__ void gdn_chunk_recurrence_kernel(
     int vd
 ) {
     const int h = blockIdx.x;
-    const int v_base = blockIdx.y * 8;
+    const int v_base = blockIdx.y * 32;
     const int lane = threadIdx.x;  // 0..31 along kd
-    const int warp = threadIdx.y;  // 0..7 along vd
+    const int warp = threadIdx.y;  // 0..7 -> 4 v-columns per warp
     const int tid = warp * 32 + lane;
-    const int v = v_base + warp;
-    const int v_cnt = (v_base + 8 <= vd) ? 8 : (vd - v_base);
+    const int v_cnt = (v_base + 32 <= vd) ? 32 : (vd - v_base);
 
-    __shared__ float s_tile[128][9];
-    __shared__ float s_written[8][65];
-    __shared__ float s_qdot[8][65];
+    __shared__ float s_written[32][65];
+    __shared__ float s_qdot[32][65];
+    __shared__ union {
+        float tile[128][33];
+        struct {
+            float a[16][128];
+            float b[16][128];
+        } ab;
+        float wi[64][65];
+    } u;
 
     // Coalesced load of S[h, 0..kd, v_base..v_base+v_cnt] via SMEM staging.
     const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(kd) * static_cast<size_t>(vd);
@@ -644,21 +773,23 @@ __global__ void gdn_chunk_recurrence_kernel(
     for (int idx = tid; idx < total_s; idx += 256) {
         const int r = idx / v_cnt;
         const int c = idx - r * v_cnt;
-        s_tile[r][c] = state_in[h_off + static_cast<size_t>(r) * vd + (v_base + c)];
+        u.tile[r][c] = state_in[h_off + static_cast<size_t>(r) * vd + (v_base + c)];
     }
     __syncthreads();
 
-    float s_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (v < vd) {
+    float s_reg[4][4];
+    #pragma unroll
+    for (int vc = 0; vc < 4; ++vc) {
+        const int col = warp * 4 + vc;
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const int k = lane + m * 32;
-            if (k < kd) s_reg[m] = s_tile[k][warp];
+            s_reg[vc][m] = (col < v_cnt && k < kd) ? u.tile[k][col] : 0.0f;
         }
     }
     __syncthreads();
 
-    // Sequential recurrence across all chunks b = 0..blocks-1, keeping S in registers!
+    // Sequential recurrence across all chunks b = 0..blocks-1, keeping S[kd, 32] in registers!
     for (int b = 0; b < blocks; ++b) {
         const size_t hb = static_cast<size_t>(h) * blocks + b;
         const float* nv_b = new_v + hb * static_cast<size_t>(C) * vd;
@@ -668,57 +799,113 @@ __global__ void gdn_chunk_recurrence_kernel(
         const float* wi_b = within + hb * static_cast<size_t>(C) * C;
         const float bd = block_decay[hb];
 
-        // 1. written[i, v] = new_v[i, v] - dot(reads[i], S[:, v])
-        //    qdot[i, v]    = dot(q_decayed[i], S[:, v])
-        for (int i = 0; i < C; ++i) {
-            float r_acc = 0.0f;
-            float q_acc = 0.0f;
-            if (v < vd) {
-                const float* rd_row = rd_b + static_cast<size_t>(i) * kd;
-                const float* qd_row = qd_b + static_cast<size_t>(i) * kd;
+        // 1. Stage 16-row tiles of `reads` & `q_decayed` into SMEM so all 32 v-columns reuse them once!
+        for (int i0 = 0; i0 < C; i0 += 16) {
+            const int tile_c = (C - i0 < 16) ? (C - i0) : 16;
+            const int total_ck = tile_c * kd;
+            for (int idx = tid; idx < total_ck; idx += 256) {
+                const int r = idx / kd;
+                const int k = idx - r * kd;
+                u.ab.a[r][k] = rd_b[static_cast<size_t>(i0 + r) * kd + k];
+                u.ab.b[r][k] = qd_b[static_cast<size_t>(i0 + r) * kd + k];
+            }
+            __syncthreads();
+
+            for (int r = 0; r < tile_c; ++r) {
+                const int i = i0 + r;
+                float r_val[4], q_val[4];
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     const int k = lane + m * 32;
-                    if (k < kd) {
-                        r_acc = fmaf(rd_row[k], s_reg[m], r_acc);
-                        q_acc = fmaf(qd_row[k], s_reg[m], q_acc);
+                    r_val[m] = (k < kd) ? u.ab.a[r][k] : 0.0f;
+                    q_val[m] = (k < kd) ? u.ab.b[r][k] : 0.0f;
+                }
+                #pragma unroll
+                for (int vc = 0; vc < 4; ++vc) {
+                    const int col = warp * 4 + vc;
+                    float r_acc = 0.0f;
+                    float q_acc = 0.0f;
+                    if (col < v_cnt) {
+                        #pragma unroll
+                        for (int m = 0; m < 4; ++m) {
+                            r_acc = fmaf(r_val[m], s_reg[vc][m], r_acc);
+                            q_acc = fmaf(q_val[m], s_reg[vc][m], q_acc);
+                        }
+                    }
+                    r_acc = qwen4::warp_reduce_sum(r_acc);
+                    q_acc = qwen4::warp_reduce_sum(q_acc);
+                    if (lane == 0 && col < v_cnt) {
+                        s_written[col][i] = nv_b[static_cast<size_t>(i) * vd + (v_base + col)] - r_acc;
+                        s_qdot[col][i] = q_acc;
                     }
                 }
             }
-            r_acc = qwen4::warp_reduce_sum(r_acc);
-            q_acc = qwen4::warp_reduce_sum(q_acc);
-            if (lane == 0 && v < vd) {
-                s_written[warp][i] = nv_b[static_cast<size_t>(i) * vd + v] - r_acc;
-                s_qdot[warp][i] = q_acc;
+            __syncthreads();
+        }
+
+        // 2. Update S[:, v] = bd * S[:, v] + sum_i k_decayed[i, :] * written[i, v] via 16-row SMEM-staged `k_decayed`.
+        #pragma unroll
+        for (int vc = 0; vc < 4; ++vc) {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                s_reg[vc][m] *= bd;
             }
+        }
+        for (int i0 = 0; i0 < C; i0 += 16) {
+            const int tile_c = (C - i0 < 16) ? (C - i0) : 16;
+            const int total_ck = tile_c * kd;
+            for (int idx = tid; idx < total_ck; idx += 256) {
+                const int r = idx / kd;
+                const int k = idx - r * kd;
+                u.ab.a[r][k] = kd_b[static_cast<size_t>(i0 + r) * kd + k];
+            }
+            __syncthreads();
+
+            for (int r = 0; r < tile_c; ++r) {
+                const int i = i0 + r;
+                float k_val[4];
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const int k = lane + m * 32;
+                    k_val[m] = (k < kd) ? u.ab.a[r][k] : 0.0f;
+                }
+                #pragma unroll
+                for (int vc = 0; vc < 4; ++vc) {
+                    const int col = warp * 4 + vc;
+                    if (col < v_cnt) {
+                        const float wr = s_written[col][i];
+                        #pragma unroll
+                        for (int m = 0; m < 4; ++m) {
+                            s_reg[vc][m] = fmaf(k_val[m], wr, s_reg[vc][m]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // 3. Stage `within[C, C]` into SMEM once and compute y[h, b*C + i, v] for all 32 v-columns.
+        const int total_cc = C * C;
+        for (int idx = tid; idx < total_cc; idx += 256) {
+            const int i = idx / C;
+            const int j = idx - i * C;
+            u.wi[i][j] = wi_b[idx];
         }
         __syncthreads();
 
-        // 2. Update S[:, v] = bd * S[:, v] + sum_i k_decayed[i, :] * written[i, v]
-        if (v < vd) {
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                const int k = lane + m * 32;
-                if (k < kd) {
-                    float acc = bd * s_reg[m];
-                    for (int i = 0; i < C; ++i) {
-                        acc = fmaf(kd_b[static_cast<size_t>(i) * kd + k], s_written[warp][i], acc);
+        for (int i = lane; i < C; i += 32) {
+            const int t = b * C + i;
+            if (t < tokens) {
+                #pragma unroll
+                for (int vc = 0; vc < 4; ++vc) {
+                    const int col = warp * 4 + vc;
+                    if (col < v_cnt) {
+                        float acc = s_qdot[col][i];
+                        for (int j = 0; j <= i; ++j) {
+                            acc = fmaf(u.wi[i][j], s_written[col][j], acc);
+                        }
+                        s_qdot[col][i] = acc;
                     }
-                    s_reg[m] = acc;
-                }
-            }
-
-            // 3. y[h, b*C + i, v] = qdot[i, v] + sum_{j=0..i} within[i, j] * written[j, v],
-            //    staged in s_qdot[warp][i] for coalesced store along v.
-            for (int i = lane; i < C; i += 32) {
-                const int t = b * C + i;
-                if (t < tokens) {
-                    float acc = s_qdot[warp][i];
-                    const float* w_row = wi_b + static_cast<size_t>(i) * C;
-                    for (int j = 0; j <= i; ++j) {
-                        acc = fmaf(w_row[j], s_written[warp][j], acc);
-                    }
-                    s_qdot[warp][i] = acc;
                 }
             }
         }
@@ -735,11 +922,15 @@ __global__ void gdn_chunk_recurrence_kernel(
     }
 
     // Coalesced store of final S_out via SMEM staging.
-    if (v < vd) {
-        #pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            const int k = lane + m * 32;
-            if (k < kd) s_tile[k][warp] = s_reg[m];
+    #pragma unroll
+    for (int vc = 0; vc < 4; ++vc) {
+        const int col = warp * 4 + vc;
+        if (col < v_cnt) {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int k = lane + m * 32;
+                if (k < kd) u.tile[k][col] = s_reg[vc][m];
+            }
         }
     }
     __syncthreads();
@@ -747,7 +938,7 @@ __global__ void gdn_chunk_recurrence_kernel(
     for (int idx = tid; idx < total_s; idx += 256) {
         const int r = idx / v_cnt;
         const int c = idx - r * v_cnt;
-        state_out[h_off + static_cast<size_t>(r) * vd + (v_base + c)] = s_tile[r][c];
+        state_out[h_off + static_cast<size_t>(r) * vd + (v_base + c)] = u.tile[r][c];
     }
 }
 
@@ -951,9 +1142,15 @@ int qwen4_gdn_chunk_mask_and_inv_f32(
     int heads, int blocks, int chunk_size, cudaStream_t stream
 ) {
     const dim3 grid(blocks, heads);
-    gdn_chunk_mask_and_inv_kernel<<<grid, 64, 0, stream>>>(
-        raw_lower, raw_within, total, inv_out, within_out, blocks, chunk_size
-    );
+    if (chunk_size == 64) {
+        gdn_chunk_mask_and_inv_64_kernel<<<grid, 256, 0, stream>>>(
+            raw_lower, raw_within, total, inv_out, within_out, blocks
+        );
+    } else {
+        gdn_chunk_mask_and_inv_kernel<<<grid, 64, 0, stream>>>(
+            raw_lower, raw_within, total, inv_out, within_out, blocks, chunk_size
+        );
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -963,13 +1160,41 @@ int qwen4_gdn_chunk_recurrence_f32(
     float* state_out, float* y_out,
     int heads, int tokens, int blocks, int chunk_size, int kd, int vd, cudaStream_t stream
 ) {
-    const dim3 grid(heads, (vd + 7) / 8);
+    const dim3 grid(heads, (vd + 31) / 32);
     const dim3 block(32, 8);
     gdn_chunk_recurrence_kernel<<<grid, block, 0, stream>>>(
         new_v, reads, q_decayed, k_decayed, within, block_decay, state_in, state_out, y_out,
         tokens, blocks, chunk_size, kd, vd
     );
     return static_cast<int>(cudaGetLastError());
+}
+
+// Strict IEEE-FP32 strided batched row-major SGEMM for zero-alloc static GDN prefill scratch:
+//   trans_b == 0: C[b, M, N] = A[b, M, K] @ B[b, K, N]
+//   trans_b != 0: C[b, M, N] = A[b, M, K] @ B[b, N, K]^T
+int qwen4_cublas_sgemm_strided_batched(
+    void* handle, int trans_b,
+    const float* a, const float* b, float* c,
+    int m, int n, int k, int batch_count
+) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const int lda = trans_b ? k : n;
+    const long long stride_a = static_cast<long long>(n) * static_cast<long long>(k);
+    const long long stride_b = static_cast<long long>(m) * static_cast<long long>(k);
+    const long long stride_c = static_cast<long long>(m) * static_cast<long long>(n);
+    return static_cast<int>(cublasSgemmStridedBatched(
+        reinterpret_cast<cublasHandle_t>(handle),
+        op_a, CUBLAS_OP_N,
+        n, m, k,
+        &alpha,
+        b, lda, stride_a,
+        a, k, stride_b,
+        &beta,
+        c, n, stride_c,
+        batch_count
+    ));
 }
 
 }  // extern "C"

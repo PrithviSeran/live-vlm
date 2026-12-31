@@ -385,6 +385,11 @@ unsafe extern "C" {
         state_in: *const c_void, state_out: *mut c_void, y_out: *mut c_void,
         heads: c_int, tokens: c_int, blocks: c_int, chunk_size: c_int, kd: c_int, vd: c_int, stream: *mut c_void,
     ) -> c_int;
+    fn qwen4_cublas_sgemm_strided_batched(
+        handle: *mut c_void, trans_b: c_int,
+        a: *const c_void, b: *const c_void, c: *mut c_void,
+        m: c_int, n: c_int, k: c_int, batch_count: c_int,
+    ) -> c_int;
 
     fn qwen4_attn_indexer_topk_f32(
         scores: *const f32, selected_groups: *mut c_int,
@@ -1473,6 +1478,80 @@ fn ngram_launch(
     Ok(out_slice)
 }
 
+/// 64-bit GPU-side N-gram table gather (`qwen4_ngram_gather_gpu`) supporting `1..=128` GPU shards
+/// without 32-bit `index_select` overflow on the 40.96 GB (`20.48e9` BF16 elements) Qwen4 table.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_gather_gpu(
+    ids: &[u32],
+    last: [u32; 2],
+    gpu_parts: &[Tensor],
+    multipliers: &[i64],
+    sizes: &[i64],
+    offsets: &[i64],
+    per_ngram: usize,
+    width: usize,
+    part_rows: usize,
+    eos: u32,
+    dev: &CudaDevice,
+    dtype: DType,
+) -> Result<Tensor> {
+    let tokens = ids.len();
+    let num_heads = sizes.len();
+    ensure!(tokens > 0 && num_heads > 0 && !gpu_parts.is_empty(), "invalid ngram_gather_gpu inputs");
+    ensure!(matches!(dtype, DType::F32 | DType::BF16), "ngram_gather_gpu supports F32/BF16, got {dtype:?}");
+    set_device(dev)?;
+
+    let stream = dev.cuda_stream();
+    let mut shard_ptrs_host = Vec::with_capacity(gpu_parts.len());
+    for part in gpu_parts {
+        ensure!(part.dtype() == dtype && part.is_contiguous(), "ngram_gather_gpu shard dtype/contiguity mismatch");
+        let (st, ly) = part.storage_and_layout();
+        let sc = as_cuda(&st, "ngram_gather_gpu")?;
+        check_same_device(dev, &[sc], "ngram_gather_gpu")?;
+        let (ptr, _g) = storage_const_ptr(sc, ly, &stream, dtype)?;
+        shard_ptrs_host.push(ptr as u64);
+    }
+
+    let d_ids = dev.memcpy_stod(ids)?;
+    let d_last2 = dev.memcpy_stod(&last)?;
+    let d_ptrs = dev.memcpy_stod(&shard_ptrs_host)?;
+    let d_mult = dev.memcpy_stod(multipliers)?;
+    let d_sizes = dev.memcpy_stod(sizes)?;
+    let d_offsets = dev.memcpy_stod(offsets)?;
+    let mut out_slice = alloc_slice(dev, dtype, tokens * num_heads * width)?;
+
+    {
+        let (p_ids, _g1) = d_ids.device_ptr(&stream);
+        let (p_last2, _g2) = d_last2.device_ptr(&stream);
+        let (p_ptrs, _g3) = d_ptrs.device_ptr(&stream);
+        let (p_mult, _g4) = d_mult.device_ptr(&stream);
+        let (p_sizes, _g5) = d_sizes.device_ptr(&stream);
+        let (p_offsets, _g6) = d_offsets.device_ptr(&stream);
+        let (p_out, _g7) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_ngram_gather_gpu(
+                dtype,
+                p_ids as *const u32,
+                p_last2 as *const u32,
+                p_ptrs as *const u64,
+                p_mult as *const i64,
+                p_sizes as *const i64,
+                p_offsets as *const i64,
+                p_out,
+                tokens as c_int,
+                num_heads as c_int,
+                per_ngram as c_int,
+                width as c_int,
+                part_rows,
+                eos,
+                stream_ptr(&stream),
+            )
+        };
+        check_cuda(rc, "qwen4_ngram_gather_gpu")?;
+    }
+    Ok(cuda_tensor(dev, out_slice, (tokens, num_heads * width)))
+}
+
 /// Fused Layer-1 Ngram gating + 3× RmsNorm + dilated causal depthwise conv1d + silu + residual.
 /// Returns `(out[T, wide], new_past[keep, wide])`.
 #[allow(clippy::too_many_arguments)]
@@ -1573,21 +1652,115 @@ pub fn argmax_u32(logits: &Tensor) -> Result<u32> {
     Ok(dev.clone_dtoh(&scratch.argmax_out)?[0])
 }
 
-// ---------------------------------------------------------------- Gated DeltaNet (Stage P2.4)
+// ---------------------------------------------------------------- Gated DeltaNet (Stage P2.4 + P2.8 static prefill scratch)
+
+const GDN_CUBLAS_WS_BYTES: usize = 4 * 1024 * 1024;
 
 struct GdnScratch {
+    // Drop `cublas` before `cublas_ws` so workspace outlives the cuBLAS handle.
+    cublas: Option<graph::CublasHandle>,
+    cublas_ws: CudaSlice<u8>,
     mixed_f32: CudaSlice<f32>,
     y_f32: CudaSlice<f32>,
     past_tmp_bytes: CudaSlice<u8>,
+    // Static reusable chunkwise WY prefill arena (eliminates 600+ cudaMallocAsync per prefill!).
+    q_prep: CudaSlice<f32>,
+    k_prep: CudaSlice<f32>,
+    v_prep: CudaSlice<f32>,
+    dec_prep: CudaSlice<f32>,
+    beta_prep: CudaSlice<f32>,
+    q_pad: CudaSlice<f32>,
+    k_pad: CudaSlice<f32>,
+    q_dec: CudaSlice<f32>,
+    k_dec: CudaSlice<f32>,
+    k_beta: CudaSlice<f32>,
+    k_beta_surv: CudaSlice<f32>,
+    v_beta: CudaSlice<f32>,
+    total: CudaSlice<f32>,
+    block_decay: CudaSlice<f32>,
+    raw_lower: CudaSlice<f32>,
+    raw_within: CudaSlice<f32>,
+    inv: CudaSlice<f32>,
+    within: CudaSlice<f32>,
+    new_v: CudaSlice<f32>,
+    reads: CudaSlice<f32>,
 }
 
 impl GdnScratch {
     fn new(dev: &CudaDevice) -> Result<Self> {
         Ok(Self {
+            cublas: None,
+            cublas_ws: dev.alloc_zeros(16)?,
             mixed_f32: dev.alloc_zeros(8192)?,
             y_f32: dev.alloc_zeros(4096)?,
             past_tmp_bytes: dev.alloc_zeros(128 * 1024)?,
+            q_prep: dev.alloc_zeros(16)?,
+            k_prep: dev.alloc_zeros(16)?,
+            v_prep: dev.alloc_zeros(16)?,
+            dec_prep: dev.alloc_zeros(16)?,
+            beta_prep: dev.alloc_zeros(16)?,
+            q_pad: dev.alloc_zeros(16)?,
+            k_pad: dev.alloc_zeros(16)?,
+            q_dec: dev.alloc_zeros(16)?,
+            k_dec: dev.alloc_zeros(16)?,
+            k_beta: dev.alloc_zeros(16)?,
+            k_beta_surv: dev.alloc_zeros(16)?,
+            v_beta: dev.alloc_zeros(16)?,
+            total: dev.alloc_zeros(16)?,
+            block_decay: dev.alloc_zeros(16)?,
+            raw_lower: dev.alloc_zeros(16)?,
+            raw_within: dev.alloc_zeros(16)?,
+            inv: dev.alloc_zeros(16)?,
+            within: dev.alloc_zeros(16)?,
+            new_v: dev.alloc_zeros(16)?,
+            reads: dev.alloc_zeros(16)?,
         })
+    }
+
+    fn ensure_prep(&mut self, dev: &CudaDevice, tokens: usize, qkv_dim: usize, heads: usize, kd: usize, vd: usize) -> Result<()> {
+        grow(&mut self.mixed_f32, dev, tokens * qkv_dim)?;
+        grow(&mut self.q_prep, dev, heads * tokens * kd)?;
+        grow(&mut self.k_prep, dev, heads * tokens * kd)?;
+        grow(&mut self.v_prep, dev, heads * tokens * vd)?;
+        grow(&mut self.dec_prep, dev, heads * tokens)?;
+        grow(&mut self.beta_prep, dev, heads * tokens)?;
+        grow(&mut self.y_f32, dev, heads * tokens * vd)
+    }
+
+    fn ensure_prefill(
+        &mut self,
+        dev: &CudaDevice,
+        stream: &CudaStream,
+        hb: usize,
+        chunk_size: usize,
+        kd: usize,
+        vd: usize,
+    ) -> Result<()> {
+        if self.cublas.is_none() {
+            grow(&mut self.cublas_ws, dev, GDN_CUBLAS_WS_BYTES)?;
+            let ws_addr = self.cublas_ws.device_ptr(stream).0;
+            self.cublas = Some(graph::CublasHandle::new(ws_addr, GDN_CUBLAS_WS_BYTES, stream_ptr(stream))?);
+        }
+        let hb_ck = hb * chunk_size * kd;
+        let hb_cv = hb * chunk_size * vd;
+        let hb_cc = hb * chunk_size * chunk_size;
+        let hb_c = hb * chunk_size;
+        grow(&mut self.q_pad, dev, hb_ck)?;
+        grow(&mut self.k_pad, dev, hb_ck)?;
+        grow(&mut self.q_dec, dev, hb_ck)?;
+        grow(&mut self.k_dec, dev, hb_ck)?;
+        grow(&mut self.k_beta, dev, hb_ck)?;
+        grow(&mut self.k_beta_surv, dev, hb_ck)?;
+        grow(&mut self.v_beta, dev, hb_cv)?;
+        grow(&mut self.total, dev, hb_c)?;
+        grow(&mut self.block_decay, dev, hb)?;
+        grow(&mut self.raw_lower, dev, hb_cc)?;
+        grow(&mut self.raw_within, dev, hb_cc)?;
+        grow(&mut self.inv, dev, hb_cc)?;
+        grow(&mut self.within, dev, hb_cc)?;
+        grow(&mut self.new_v, dev, hb_cv)?;
+        grow(&mut self.reads, dev, hb_ck)?;
+        Ok(())
     }
 }
 
@@ -1854,133 +2027,150 @@ pub fn gdn_gated_rmsnorm(y_htv: &Tensor, proj: &Tensor, norm_w: &Tensor, z_offse
     Ok(cuda_tensor(&dev, out_slice, (tokens, heads * vd)))
 }
 
-struct ChunkScaled {
-    q_pad: Tensor,
-    k_pad: Tensor,
-    q_dec: Tensor,
-    k_dec: Tensor,
-    k_beta: Tensor,
-    k_beta_surv: Tensor,
-    v_beta: Tensor,
-    total: Tensor,
-    block_decay: Tensor,
-    blocks: usize,
-    chunk_size: usize,
-}
-
 #[allow(clippy::too_many_arguments)]
-fn gdn_chunkwise_scale(
-    dev: &CudaDevice, stream: &CudaStream,
-    qp: *const c_void, kp: *const c_void, vp: *const c_void, dp: *const c_void, bp: *const c_void,
-    heads: usize, tokens: usize, kd: usize, vd: usize,
-) -> Result<ChunkScaled> {
+fn gdn_chunkwise_wy_into_ptr(
+    dev: &CudaDevice,
+    stream: &CudaStream,
+    s: &mut GdnScratch,
+    qp: *const c_void,
+    kp: *const c_void,
+    vp: *const c_void,
+    dp: *const c_void,
+    bp: *const c_void,
+    state_in: *const c_void,
+    state_out: *mut c_void,
+    y_out_ptr: *mut c_void,
+    heads: usize,
+    tokens: usize,
+    kd: usize,
+    vd: usize,
+) -> Result<()> {
     let chunk_size = tokens.next_power_of_two().min(64);
     let blocks = tokens.div_ceil(chunk_size);
     ensure!(
-        i32::try_from(tokens).is_ok() && i32::try_from(blocks).is_ok() && i32::try_from(heads.saturating_mul(blocks)).is_ok(),
+        i32::try_from(tokens).is_ok()
+            && i32::try_from(blocks).is_ok()
+            && i32::try_from(heads.saturating_mul(blocks)).is_ok(),
         "gdn chunkwise dims overflow"
     );
     let hb = heads * blocks;
-    let (hb_ck, hb_cv, hb_c) = (hb * chunk_size * kd, hb * chunk_size * vd, hb * chunk_size);
-    let mut q_pad_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut k_pad_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut q_dec_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut k_dec_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut k_beta_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut k_beta_surv_s = alloc_slice(dev, DType::F32, hb_ck)?;
-    let mut v_beta_s = alloc_slice(dev, DType::F32, hb_cv)?;
-    let mut total_s = alloc_slice(dev, DType::F32, hb_c)?;
-    let mut block_decay_s = alloc_slice(dev, DType::F32, hb)?;
-    {
-        let (p0, _o0) = slice_mut_ptr(&mut q_pad_s, stream);
-        let (p1, _o1) = slice_mut_ptr(&mut k_pad_s, stream);
-        let (p2, _o2) = slice_mut_ptr(&mut q_dec_s, stream);
-        let (p3, _o3) = slice_mut_ptr(&mut k_dec_s, stream);
-        let (p4, _o4) = slice_mut_ptr(&mut k_beta_s, stream);
-        let (p5, _o5) = slice_mut_ptr(&mut k_beta_surv_s, stream);
-        let (p6, _o6) = slice_mut_ptr(&mut v_beta_s, stream);
-        let (p7, _o7) = slice_mut_ptr(&mut total_s, stream);
-        let (p8, _o8) = slice_mut_ptr(&mut block_decay_s, stream);
-        let rc = unsafe {
-            qwen4_gdn_chunk_scale_f32(
-                qp, kp, vp, dp, bp, p0, p1, p2, p3, p4, p5, p6, p7, p8,
-                heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, stream_ptr(stream),
-            )
-        };
-        check_cuda(rc, "qwen4_gdn_chunk_scale")?;
-    }
-    let mk4 = |s, d3| cuda_tensor(dev, s, (heads, blocks, chunk_size, d3));
-    Ok(ChunkScaled {
-        q_pad: mk4(q_pad_s, kd),
-        k_pad: mk4(k_pad_s, kd),
-        q_dec: mk4(q_dec_s, kd),
-        k_dec: mk4(k_dec_s, kd),
-        k_beta: mk4(k_beta_s, kd),
-        k_beta_surv: mk4(k_beta_surv_s, kd),
-        v_beta: mk4(v_beta_s, vd),
-        total: cuda_tensor(dev, total_s, (heads, blocks, chunk_size)),
-        block_decay: cuda_tensor(dev, block_decay_s, (heads, blocks)),
-        blocks,
-        chunk_size,
-    })
+    let raw_stream = stream_ptr(stream);
+
+    s.ensure_prefill(dev, stream, hb, chunk_size, kd, vd)?;
+
+    let cublas = s.cublas.as_ref().expect("gdn cublas initialized");
+    cublas.set_stream(raw_stream)?;
+    let cb_handle = cublas.raw();
+
+    let (p_q_pad, _g0) = s.q_pad.device_ptr_mut(stream);
+    let (p_k_pad, _g1) = s.k_pad.device_ptr_mut(stream);
+    let (p_q_dec, _g2) = s.q_dec.device_ptr_mut(stream);
+    let (p_k_dec, _g3) = s.k_dec.device_ptr_mut(stream);
+    let (p_k_beta, _g4) = s.k_beta.device_ptr_mut(stream);
+    let (p_k_beta_surv, _g5) = s.k_beta_surv.device_ptr_mut(stream);
+    let (p_v_beta, _g6) = s.v_beta.device_ptr_mut(stream);
+    let (p_total, _g7) = s.total.device_ptr_mut(stream);
+    let (p_block_decay, _g8) = s.block_decay.device_ptr_mut(stream);
+    let (p_raw_lower, _g9) = s.raw_lower.device_ptr_mut(stream);
+    let (p_raw_within, _g10) = s.raw_within.device_ptr_mut(stream);
+    let (p_inv, _g11) = s.inv.device_ptr_mut(stream);
+    let (p_within, _g12) = s.within.device_ptr_mut(stream);
+    let (p_new_v, _g13) = s.new_v.device_ptr_mut(stream);
+    let (p_reads, _g14) = s.reads.device_ptr_mut(stream);
+
+    // 1. Scale & pad into static scratch.
+    let rc = unsafe {
+        qwen4_gdn_chunk_scale_f32(
+            qp, kp, vp, dp, bp,
+            p_q_pad as *mut c_void, p_k_pad as *mut c_void,
+            p_q_dec as *mut c_void, p_k_dec as *mut c_void,
+            p_k_beta as *mut c_void, p_k_beta_surv as *mut c_void,
+            p_v_beta as *mut c_void, p_total as *mut c_void, p_block_decay as *mut c_void,
+            heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, raw_stream,
+        )
+    };
+    check_cuda(rc, "qwen4_gdn_chunk_scale")?;
+
+    // 2. Intra-chunk raw_lower = k_beta @ k_pad^T, raw_within = q_pad @ k_pad^T (strict FP32 cuBLAS).
+    let rc_l = unsafe {
+        qwen4_cublas_sgemm_strided_batched(
+            cb_handle, 1, p_k_beta as *const c_void, p_k_pad as *const c_void, p_raw_lower as *mut c_void,
+            chunk_size as c_int, chunk_size as c_int, kd as c_int, hb as c_int,
+        )
+    };
+    graph::check_cublas(rc_l, "gdn_raw_lower_sgemm")?;
+    let rc_w = unsafe {
+        qwen4_cublas_sgemm_strided_batched(
+            cb_handle, 1, p_q_pad as *const c_void, p_k_pad as *const c_void, p_raw_within as *mut c_void,
+            chunk_size as c_int, chunk_size as c_int, kd as c_int, hb as c_int,
+        )
+    };
+    graph::check_cublas(rc_w, "gdn_raw_within_sgemm")?;
+
+    // 3. Causal mask + 3-step 16x16 block inversion inv = (I + lower)^{-1}.
+    let rc_inv = unsafe {
+        qwen4_gdn_chunk_mask_and_inv_f32(
+            p_raw_lower as *const c_void, p_raw_within as *const c_void, p_total as *const c_void,
+            p_inv as *mut c_void, p_within as *mut c_void,
+            heads as c_int, blocks as c_int, chunk_size as c_int, raw_stream,
+        )
+    };
+    check_cuda(rc_inv, "qwen4_gdn_chunk_mask_and_inv")?;
+
+    // 4. WY transforms: new_v = inv @ v_beta, reads = inv @ k_beta_surv (strict FP32 cuBLAS).
+    let rc_nv = unsafe {
+        qwen4_cublas_sgemm_strided_batched(
+            cb_handle, 0, p_inv as *const c_void, p_v_beta as *const c_void, p_new_v as *mut c_void,
+            chunk_size as c_int, vd as c_int, chunk_size as c_int, hb as c_int,
+        )
+    };
+    graph::check_cublas(rc_nv, "gdn_new_v_sgemm")?;
+    let rc_rd = unsafe {
+        qwen4_cublas_sgemm_strided_batched(
+            cb_handle, 0, p_inv as *const c_void, p_k_beta_surv as *const c_void, p_reads as *mut c_void,
+            chunk_size as c_int, kd as c_int, chunk_size as c_int, hb as c_int,
+        )
+    };
+    graph::check_cublas(rc_rd, "gdn_reads_sgemm")?;
+
+    // 5. Tiled vd_tile=32 on-chip FP32 chunk recurrence.
+    let rc_rec = unsafe {
+        qwen4_gdn_chunk_recurrence_f32(
+            p_new_v as *const c_void, p_reads as *const c_void, p_q_dec as *const c_void,
+            p_k_dec as *const c_void, p_within as *const c_void, p_block_decay as *const c_void,
+            state_in, state_out, y_out_ptr,
+            heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, raw_stream,
+        )
+    };
+    check_cuda(rc_rec, "qwen4_gdn_chunk_recurrence")
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gdn_chunkwise_wy_recurrence(
-    dev: &CudaDevice, stream: &CudaStream, scaled: ChunkScaled,
-    state_in: *const c_void, state_out: *mut c_void,
-    heads: usize, tokens: usize, kd: usize, vd: usize,
+fn gdn_chunkwise_wy_static(
+    dev: &CudaDevice,
+    stream: &CudaStream,
+    qp: *const c_void,
+    kp: *const c_void,
+    vp: *const c_void,
+    dp: *const c_void,
+    bp: *const c_void,
+    state_in: *const c_void,
+    state_out: *mut c_void,
+    heads: usize,
+    tokens: usize,
+    kd: usize,
+    vd: usize,
 ) -> Result<Tensor> {
-    let ChunkScaled { q_pad, k_pad, q_dec, k_dec, k_beta, k_beta_surv, v_beta, total, block_decay, blocks, chunk_size } = scaled;
-    let hb = heads * blocks;
-    let kt = k_pad.transpose(2, 3)?;
-    let raw_lower = k_beta.matmul(&kt)?;
-    let raw_within = q_pad.matmul(&kt)?;
-    drop((q_pad, k_pad, k_beta, kt));
-
-    let mut inv_s = alloc_slice(dev, DType::F32, hb * chunk_size * chunk_size)?;
-    let mut within_s = alloc_slice(dev, DType::F32, hb * chunk_size * chunk_size)?;
-    {
-        let ((rls, rll), (rws, rwl), (ts, tl)) = (raw_lower.storage_and_layout(), raw_within.storage_and_layout(), total.storage_and_layout());
-        let (rlp, _g0) = storage_const_ptr(as_cuda(&rls, "gdn")?, rll, stream, DType::F32)?;
-        let (rwp, _g1) = storage_const_ptr(as_cuda(&rws, "gdn")?, rwl, stream, DType::F32)?;
-        let (tp, _g2) = storage_const_ptr(as_cuda(&ts, "gdn")?, tl, stream, DType::F32)?;
-        let (ip, _o0) = slice_mut_ptr(&mut inv_s, stream);
-        let (wp, _o1) = slice_mut_ptr(&mut within_s, stream);
-        let rc = unsafe {
-            qwen4_gdn_chunk_mask_and_inv_f32(rlp, rwp, tp, ip, wp, heads as c_int, blocks as c_int, chunk_size as c_int, stream_ptr(stream))
-        };
-        check_cuda(rc, "qwen4_gdn_chunk_mask_and_inv")?;
-    }
-    drop((raw_lower, raw_within, total));
-
-    let inv = cuda_tensor(dev, inv_s, (heads, blocks, chunk_size, chunk_size));
-    let within = cuda_tensor(dev, within_s, (heads, blocks, chunk_size, chunk_size));
-    let new_v = inv.matmul(&v_beta)?;
-    let reads = inv.matmul(&k_beta_surv)?;
-    drop((inv, v_beta, k_beta_surv));
-
+    let scratch_arc = get_scratch(&GDN_SCRATCH, dev, GdnScratch::new)?;
+    let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
     let mut y_slice = alloc_slice(dev, DType::F32, heads * tokens * vd)?;
     {
-        let ((nvs, nvl), (rds, rdl), (qds, qdl), (kds, kdl), (wis, wil), (bds, bdl)) = (
-            new_v.storage_and_layout(), reads.storage_and_layout(), q_dec.storage_and_layout(),
-            k_dec.storage_and_layout(), within.storage_and_layout(), block_decay.storage_and_layout(),
-        );
-        let (nvp, _g0) = storage_const_ptr(as_cuda(&nvs, "gdn")?, nvl, stream, DType::F32)?;
-        let (rdp, _g1) = storage_const_ptr(as_cuda(&rds, "gdn")?, rdl, stream, DType::F32)?;
-        let (qdp, _g2) = storage_const_ptr(as_cuda(&qds, "gdn")?, qdl, stream, DType::F32)?;
-        let (kdp, _g3) = storage_const_ptr(as_cuda(&kds, "gdn")?, kdl, stream, DType::F32)?;
-        let (wip, _g4) = storage_const_ptr(as_cuda(&wis, "gdn")?, wil, stream, DType::F32)?;
-        let (bdp, _g5) = storage_const_ptr(as_cuda(&bds, "gdn")?, bdl, stream, DType::F32)?;
-        let (yp, _o1) = slice_mut_ptr(&mut y_slice, stream);
-        let rc = unsafe {
-            qwen4_gdn_chunk_recurrence_f32(
-                nvp, rdp, qdp, kdp, wip, bdp, state_in, state_out, yp,
-                heads as c_int, tokens as c_int, blocks as c_int, chunk_size as c_int, kd as c_int, vd as c_int, stream_ptr(stream),
-            )
-        };
-        check_cuda(rc, "qwen4_gdn_chunk_recurrence")?;
+        let (p_y, _gy) = slice_mut_ptr(&mut y_slice, stream);
+        gdn_chunkwise_wy_into_ptr(
+            dev, stream, &mut scratch_guard, qp, kp, vp, dp, bp, state_in, state_out, p_y, heads, tokens, kd, vd,
+        )?;
     }
+    drop(scratch_guard);
     Ok(cuda_tensor(dev, y_slice, (heads, tokens, vd)))
 }
 
@@ -2040,18 +2230,15 @@ pub fn gdn_delta_rule(
         return Ok((cuda_tensor(&dev, y_slice, (heads, 1, vd)), cuda_tensor(&dev, state_out_slice, (heads, kd, vd))));
     }
 
-    let scaled = {
+    let y = {
         let (qp, _g0) = storage_const_ptr(qc, ql, &stream, DType::F32)?;
         let (kp, _g1) = storage_const_ptr(kc, kl, &stream, DType::F32)?;
         let (vp, _g2) = storage_const_ptr(vc, vl, &stream, DType::F32)?;
         let (dp, _g3) = storage_const_ptr(dc, dl, &stream, DType::F32)?;
         let (bp, _g4) = storage_const_ptr(bc, bl, &stream, DType::F32)?;
-        gdn_chunkwise_scale(&dev, &stream, qp, kp, vp, dp, bp, heads, tokens, kd, vd)?
-    };
-    let y = {
         let (sp, _g5) = storage_const_ptr(sc, sl, &stream, DType::F32)?;
         let (sop, _g6) = slice_mut_ptr(&mut state_out_slice, &stream);
-        gdn_chunkwise_wy_recurrence(&dev, &stream, scaled, sp, sop, heads, tokens, kd, vd)?
+        gdn_chunkwise_wy_static(&dev, &stream, qp, kp, vp, dp, bp, sp, sop, heads, tokens, kd, vd)?
     };
     Ok((y, cuda_tensor(&dev, state_out_slice, (heads, kd, vd))))
 }
@@ -2184,7 +2371,8 @@ pub fn gdn_decode_step_state(
     Ok(cuda_tensor(&dev, out_slice, (1, heads * vd)))
 }
 
-/// In-place `T > 1` GDN prefill operating directly on `CudaState::active_buf`.
+/// In-place `T > 1` GDN prefill operating directly on `CudaState::active_buf` with zero intermediate
+/// GPU allocations (all 20 prefill intermediates live in the thread/device-cached `GdnScratch` arena).
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prefill_state(
     proj: &Tensor, conv_w: &Tensor, decay_w: &Tensor, dt_bias: &Tensor, norm_w: &Tensor,
@@ -2193,14 +2381,15 @@ pub fn gdn_prefill_state(
     let (proj, conv_w, decay_w, dt_bias, norm_w) =
         (contig(proj)?, contig(conv_w)?, contig(decay_w)?, contig(dt_bias)?, contig(norm_w)?);
     let dtype = proj.dtype();
-    let (tokens, _) = proj.dims2()?;
+    let (tokens, proj_cols) = proj.dims2()?;
     let qkv_dim = 2 * key_heads * kd + heads * vd;
     let (kernel_size, _) = conv_w.dims2()?;
     let keep = kernel_size - 1;
     let conv_bytes = state.layout.rec_conv_bytes;
     ensure!(
         dtype == state.layout.dtype && tokens > 1 && kd <= 128 && heads <= 65535
-            && tokens.div_ceil(16) <= 65535 && rec_idx < state.layout.num_rec,
+            && tokens.div_ceil(16) <= 65535 && rec_idx < state.layout.num_rec
+            && qkv_dim + heads * vd <= proj_cols && norm_w.dtype() == DType::F32 && norm_w.elem_count() == vd,
         "gdn_prefill_state mismatch"
     );
     let (mem_off, conv_off) = (state.layout.rec_mem_offsets[rec_idx], state.layout.rec_conv_offsets[rec_idx]);
@@ -2208,52 +2397,90 @@ pub fn gdn_prefill_state(
     let dev = state.dev.clone();
     set_device(&dev)?;
     let stream = dev.cuda_stream();
+    let raw_stream = stream_ptr(&stream);
 
-    // 1. Prefill prep + race-free conv past update.
+    let ((ps, pl), (cws, cwl), (ds, dl), (bs, bl), (ns, nl)) = (
+        proj.storage_and_layout(), conv_w.storage_and_layout(), decay_w.storage_and_layout(),
+        dt_bias.storage_and_layout(), norm_w.storage_and_layout(),
+    );
+    let (pc, cwc, dc, bc, nc) = (
+        as_cuda(&ps, "gdn_prefill_state")?, as_cuda(&cws, "gdn_prefill_state")?,
+        as_cuda(&ds, "gdn_prefill_state")?, as_cuda(&bs, "gdn_prefill_state")?,
+        as_cuda(&ns, "gdn_prefill_state")?,
+    );
+    check_same_device(&dev, &[pc, cwc, dc, bc, nc], "gdn_prefill_state")?;
+
+    let mut out_slice = alloc_slice(&dev, dtype, tokens * heads * vd)?;
     let scratch_arc = get_scratch(&GDN_SCRATCH, &dev, GdnScratch::new)?;
     let mut scratch_guard = scratch_arc.lock().unwrap_or_else(|e| e.into_inner());
     let scratch = &mut *scratch_guard;
     if keep > 0 {
         grow(&mut scratch.past_tmp_bytes, &dev, conv_bytes.max(16))?;
     }
-    let (mut q_slice, mut k_slice, mut v_slice, mut dec_slice, mut beta_slice) = {
+    scratch.ensure_prep(&dev, tokens, qkv_dim, heads, kd, vd)?;
+
+    // 1. Prefill prep + race-free conv past update directly into static scratch.
+    let (qp_u64, kp_u64, vp_u64, dp_u64, bp_u64, yp_u64) = {
+        let (pp, _g0) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (cwp, _g1) = storage_const_ptr(cwc, cwl, &stream, dtype)?;
+        let (dp, _g2) = storage_const_ptr(dc, dl, &stream, DType::F32)?;
+        let (bp, _g3) = storage_const_ptr(bc, bl, &stream, DType::F32)?;
+        let (sm_p, _g4) = scratch.mixed_f32.device_ptr_mut(&stream);
         let (pt_p, _g5) = scratch.past_tmp_bytes.device_ptr_mut(&stream);
+        let (qp, _gq) = scratch.q_prep.device_ptr_mut(&stream);
+        let (kp, _gk) = scratch.k_prep.device_ptr_mut(&stream);
+        let (vp, _gv) = scratch.v_prep.device_ptr_mut(&stream);
+        let (decp, _gd) = scratch.dec_prep.device_ptr_mut(&stream);
+        let (betap, _gb) = scratch.beta_prep.device_ptr_mut(&stream);
+        let (yp, _gy) = scratch.y_f32.device_ptr_mut(&stream);
         let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
         let conv_ptr = if keep > 0 { (act_base + conv_off as u64) as *mut c_void } else { std::ptr::null_mut() };
         let past_out_ptr = if keep > 0 { pt_p as *mut c_void } else { std::ptr::null_mut() };
-        let slices = gdn_prefill_prep_launch(
-            &dev, &stream, dtype, &proj, &conv_w, &decay_w, &dt_bias,
-            conv_ptr as *const c_void, past_out_ptr, tokens, key_heads, heads, kd, vd, kernel_size,
-            &mut scratch.mixed_f32, "qwen4_gdn_prefill_prep_state",
-        )?;
+        let rc = unsafe {
+            qwen4_gdn_prefill_prep(
+                dtype, pp, conv_ptr as *const c_void, cwp, dp, bp, sm_p as *mut f32,
+                qp as *mut c_void, kp as *mut c_void, vp as *mut c_void,
+                decp as *mut c_void, betap as *mut c_void, past_out_ptr,
+                tokens as c_int, key_heads as c_int, heads as c_int, kd as c_int, vd as c_int, kernel_size as c_int,
+                raw_stream,
+            )
+        };
+        check_cuda(rc, "qwen4_gdn_prefill_prep_state")?;
         if keep > 0 {
-            memcpy_d2d_async(conv_ptr, past_out_ptr as *const c_void, conv_bytes, stream_ptr(&stream))?;
+            memcpy_d2d_async(conv_ptr, past_out_ptr as *const c_void, conv_bytes, raw_stream)?;
         }
-        slices
+        (qp, kp, vp, decp, betap, yp)
     };
-    drop(scratch_guard);
 
-    // 2. Chunkwise IEEE-FP32 WY + on-chip recurrence updating `active_buf + mem_off` in-place.
-    let scaled = {
-        let (qp, _g0) = slice_mut_ptr(&mut q_slice, &stream);
-        let (kp, _g1) = slice_mut_ptr(&mut k_slice, &stream);
-        let (vp, _g2) = slice_mut_ptr(&mut v_slice, &stream);
-        let (dp, _g3) = slice_mut_ptr(&mut dec_slice, &stream);
-        let (bp, _g4) = slice_mut_ptr(&mut beta_slice, &stream);
-        gdn_chunkwise_scale(
-            &dev, &stream,
-            qp as *const c_void, kp as *const c_void, vp as *const c_void, dp as *const c_void, bp as *const c_void,
-            heads, tokens, kd, vd,
-        )?
-    };
-    drop((q_slice, k_slice, v_slice, dec_slice, beta_slice));
-
-    let y = {
+    // 2. Chunkwise IEEE-FP32 WY + tiled vd_tile=32 recurrence directly into `scratch.y_f32` and `active_buf + mem_off`.
+    {
         let (act_base, _ga) = state.active_buf.device_ptr_mut(&stream);
         let mem_ptr = (act_base + mem_off as u64) as *mut c_void;
-        gdn_chunkwise_wy_recurrence(&dev, &stream, scaled, mem_ptr as *const c_void, mem_ptr, heads, tokens, kd, vd)?
-    };
-    gdn_gated_rmsnorm(&y, &proj, &norm_w, qkv_dim, eps)
+        gdn_chunkwise_wy_into_ptr(
+            &dev, &stream, scratch,
+            qp_u64 as *const c_void, kp_u64 as *const c_void, vp_u64 as *const c_void,
+            dp_u64 as *const c_void, bp_u64 as *const c_void,
+            mem_ptr as *const c_void, mem_ptr, yp_u64 as *mut c_void,
+            heads, tokens, kd, vd,
+        )?;
+    }
+
+    // 3. Fused gated RMSNorm reading `scratch.y_f32` -> `out_slice` (only 1 output alloc per layer!).
+    {
+        let (pp, _g1) = storage_const_ptr(pc, pl, &stream, dtype)?;
+        let (np, _g2) = storage_const_ptr(nc, nl, &stream, DType::F32)?;
+        let (op, _g3) = slice_mut_ptr(&mut out_slice, &stream);
+        let rc = unsafe {
+            qwen4_gdn_gated_rmsnorm(
+                dtype, yp_u64 as *const c_void, pp, np, op,
+                tokens as c_int, heads as c_int, vd as c_int,
+                proj_cols as c_int, qkv_dim as c_int, eps as f32, raw_stream,
+            )
+        };
+        check_cuda(rc, "qwen4_gdn_gated_rmsnorm")?;
+    }
+    drop(scratch_guard);
+    Ok(cuda_tensor(&dev, out_slice, (tokens, heads * vd)))
 }
 
 /// Fused Sparse Attention forward directly on `CudaState`'s static KV/index slabs and flat `tail` buffer.

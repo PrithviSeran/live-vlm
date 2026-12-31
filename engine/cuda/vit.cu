@@ -6,6 +6,67 @@
 
 namespace {
 
+// Single-read / single-write register-cached vectorized BF16 LayerNorm for 16B-aligned rows
+// with `cols % 8 == 0` and `cols <= 4096` (covers Qwen4 ViT `cols = 1152` in 1 uint4/thread).
+// Keeps exact 2-pass mean-centered FP32 variance in registers (Group A exact math).
+__global__ void layernorm_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ scale,
+    const float* __restrict__ shift,
+    __nv_bfloat16* __restrict__ out,
+    int cols,
+    float eps
+) {
+    const size_t row = static_cast<size_t>(blockIdx.x);
+    const size_t n = static_cast<size_t>(cols);
+    const size_t n8 = n >> 3;
+    const uint4* row_x8 = reinterpret_cast<const uint4*>(x + row * n);
+    uint4* row_out8 = reinterpret_cast<uint4*>(out + row * n);
+    const float4* scale4 = reinterpret_cast<const float4*>(scale);
+    const float4* shift4 = reinterpret_cast<const float4*>(shift);
+
+    float vals[8];
+    const bool active = static_cast<size_t>(threadIdx.x) < n8;
+    float sum = 0.0f;
+    if (active) {
+        const uint4 raw = row_x8[threadIdx.x];
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f = __bfloat1622float2(p2[k]);
+            vals[2 * k] = f.x;
+            vals[2 * k + 1] = f.y;
+            sum += f.x + f.y;
+        }
+    }
+    const float mean = qwen4::block_reduce_sum(sum) / static_cast<float>(cols);
+
+    float sum_sq = 0.0f;
+    if (active) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float d = vals[k] - mean;
+            vals[k] = d;
+            sum_sq = fmaf(d, d, sum_sq);
+        }
+    }
+    const float inv = 1.0f / sqrtf(qwen4::block_reduce_sum(sum_sq) / static_cast<float>(cols) + eps);
+
+    if (active) {
+        const float4 s0 = scale4[2 * threadIdx.x];
+        const float4 s1 = scale4[2 * threadIdx.x + 1];
+        const float4 b0 = shift4[2 * threadIdx.x];
+        const float4 b1 = shift4[2 * threadIdx.x + 1];
+        uint4 out_raw;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+        o2[0] = __float22bfloat162_rn(make_float2(fmaf(vals[0] * inv, s0.x, b0.x), fmaf(vals[1] * inv, s0.y, b0.y)));
+        o2[1] = __float22bfloat162_rn(make_float2(fmaf(vals[2] * inv, s0.z, b0.z), fmaf(vals[3] * inv, s0.w, b0.w)));
+        o2[2] = __float22bfloat162_rn(make_float2(fmaf(vals[4] * inv, s1.x, b1.x), fmaf(vals[5] * inv, s1.y, b1.y)));
+        o2[3] = __float22bfloat162_rn(make_float2(fmaf(vals[6] * inv, s1.z, b1.z), fmaf(vals[7] * inv, s1.w, b1.w)));
+        row_out8[threadIdx.x] = out_raw;
+    }
+}
+
 template <typename T>
 __global__ void layernorm_kernel(
     const T* __restrict__ x,
@@ -489,6 +550,14 @@ int qwen4_layernorm_f32(const float* x, const float* scale, const float* shift, 
 }
 
 int qwen4_layernorm_bf16(const __nv_bfloat16* x, const float* scale, const float* shift, __nv_bfloat16* out, int rows, int cols, float eps, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return static_cast<int>(cudaSuccess);
+    if ((cols & 7) == 0 && cols <= 4096
+        && qwen4::is_aligned16(x) && qwen4::is_aligned16(out)
+        && qwen4::is_aligned16(scale) && qwen4::is_aligned16(shift)) {
+        const int threads = qwen4::next_pow2_clamped(cols >> 3, 512);
+        layernorm_bf16_vec8_kernel<<<rows, threads, 0, stream>>>(x, scale, shift, out, cols, eps);
+        return static_cast<int>(cudaGetLastError());
+    }
     return launch_layernorm<__nv_bfloat16>(x, scale, shift, out, rows, cols, eps, stream);
 }
 
