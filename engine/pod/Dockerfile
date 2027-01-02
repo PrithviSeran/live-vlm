@@ -25,7 +25,8 @@ COPY engine/src ./engine/src
 COPY engine/assets/qwen4 ./engine/assets/qwen4
 
 # Target NVIDIA H200 SXM (sm_90a) with exact IEEE BF16 math (no --use_fast_math).
-ENV QWEN4_CUDA_ARCH=90a
+ENV QWEN4_CUDA_ARCH=90a \
+    CUDA_COMPUTE_CAP=90
 RUN cd engine && cargo build --release --features cuda,server --bin engine --bin merge_pack
 
 # ---------------------------------------------------------------- Runtime image
