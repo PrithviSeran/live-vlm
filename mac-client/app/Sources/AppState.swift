@@ -556,18 +556,12 @@ final class AppState: ObservableObject {
             return
         }
         _ = token
-        let plan: String
-        if let acct = cloudAccount, acct.subscriptionStatus == "active", acct.balanceSeconds < 60 {
-            plan = "topup"
-        } else {
-            plan = "starter"
-        }
         awaitingCheckout = true
         Task { [weak self] in
             guard let self else { return }
             do {
                 let url = try await self.withValidCloudToken { tok in
-                    try await CloudClient.createCheckoutURL(baseURL: self.cloudBaseURL, token: tok, plan: plan)
+                    try await CloudClient.createBillingPlansURL(baseURL: self.cloudBaseURL, token: tok)
                 }
                 NSWorkspace.shared.open(url)
                 self.startCheckoutPolling()

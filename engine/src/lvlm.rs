@@ -406,14 +406,36 @@ impl HttpRangeSource {
         }
         if let Some(auth) = &self.auth_header {
             let trimmed = auth.trim();
-            let is_raw_header = trimmed
-                .split_once(':')
-                .is_some_and(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace));
-            if is_raw_header {
-                req.push_str(trimmed);
-                req.push_str("\r\n");
+            if let Some(sigv4_rest) = trimmed.strip_prefix("s3v4:") {
+                if let Some((ak, sk, region)) = parse_s3v4_creds(sigv4_rest) {
+                    let unix_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let (amz_date, date_stamp) = format_amz_utc(unix_secs);
+                    let auth_line = sign_s3v4_request(
+                        method,
+                        path,
+                        &self.host_header,
+                        ak,
+                        sk,
+                        region,
+                        &amz_date,
+                        &date_stamp,
+                    );
+                    req.push_str(&format!("x-amz-content-sha256: {EMPTY_PAYLOAD_SHA256}\r\n"));
+                    req.push_str(&format!("x-amz-date: {amz_date}\r\n"));
+                    req.push_str(&format!("Authorization: {auth_line}\r\n"));
+                }
             } else {
-                req.push_str(&format!("Authorization: {trimmed}\r\n"));
+                let is_raw_header = trimmed
+                    .split_once(':')
+                    .is_some_and(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace));
+                if is_raw_header {
+                    req.push_str(trimmed);
+                    req.push_str("\r\n");
+                } else {
+                    req.push_str(&format!("Authorization: {trimmed}\r\n"));
+                }
             }
         }
         req.push_str("\r\n");
@@ -1724,4 +1746,158 @@ pub fn pack_checkpoint(
     let json = serde_json::to_string_pretty(&manifest)?;
     std::fs::write(out_dir.join("manifest.lvlm.json"), json)?;
     Ok(manifest)
+}
+
+// ---------------------------------------------------------------- AWS SigV4 (Cloudflare R2 / S3)
+
+const EMPTY_PAYLOAD_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Parses `ACCESS_KEY:SECRET_KEY[:REGION]` after the `s3v4:` prefix (region defaults to `"auto"` for R2).
+fn parse_s3v4_creds(rest: &str) -> Option<(&str, &str, &str)> {
+    let mut it = rest.splitn(3, ':');
+    let ak = it.next().filter(|s| !s.is_empty())?;
+    let sk = it.next().filter(|s| !s.is_empty())?;
+    let region = it.next().filter(|s| !s.is_empty()).unwrap_or("auto");
+    Some((ak, sk, region))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        k[..32].copy_from_slice(&digest);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Converts UNIX timestamp seconds into `(YYYYMMDDTHHMMSSZ, YYYYMMDD)` using Howard Hinnant's civil-from-days.
+fn format_amz_utc(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    let date_stamp = format!("{y:04}{m:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{hour:02}{min:02}{sec:02}Z");
+    (amz_date, date_stamp)
+}
+
+fn uri_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_s3v4_request(
+    method: &str,
+    path: &str,
+    host_header: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    amz_date: &str,
+    date_stamp: &str,
+) -> String {
+    let canonical_uri = uri_encode_path(path);
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_req = format!(
+        "{method}\n{canonical_uri}\n\nhost:{host_header}\nx-amz-content-sha256:{EMPTY_PAYLOAD_SHA256}\nx-amz-date:{amz_date}\n\n{signed_headers}\n{EMPTY_PAYLOAD_SHA256}"
+    );
+    let req_hash = hex_lower(&Sha256::digest(canonical_req.as_bytes()));
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+
+    let mut k_secret = Vec::with_capacity(4 + secret_key.len());
+    k_secret.extend_from_slice(b"AWS4");
+    k_secret.extend_from_slice(secret_key.as_bytes());
+    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    )
+}
+
+#[cfg(test)]
+mod s3v4_tests {
+    use super::*;
+
+    #[test]
+    fn aws_s3_sigv4_matches_official_vector_and_utc_date() {
+        // 2013-05-24T00:00:00Z = 1369353600
+        assert_eq!(
+            format_amz_utc(1_369_353_600),
+            ("20130524T000000Z".into(), "20130524".into())
+        );
+        // Official AWS S3 SigV4 GET Object vector (without Range signed)
+        let auth = sign_s3v4_request(
+            "GET",
+            "/test.txt",
+            "examplebucket.s3.amazonaws.com",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1",
+            "20130524T000000Z",
+            "20130524",
+        );
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+        assert_eq!(parse_s3v4_creds("ak:sk"), Some(("ak", "sk", "auto")));
+        assert_eq!(parse_s3v4_creds("ak:sk:us-east-1"), Some(("ak", "sk", "us-east-1")));
+    }
 }

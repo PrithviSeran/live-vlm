@@ -81,7 +81,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
 /// Control Plane HTTP + SSE client for `live-vlm-cloud`.
 /// Strictly handles Auth, Billing, Allocation, and SSE progress — never proxies screen/audio media.
 enum CloudClient {
-    static let productionBaseURL = "https://cloud.livevlm.ai"
+    static let productionBaseURL = "https://live-vlm-cloud.fly.dev"
 
     private static let noRedirectDelegate = NoRedirectDelegate()
     private static let apiSession: URLSession = {
@@ -220,6 +220,30 @@ enum CloudClient {
             maxConcurrent: maxConc,
             canStartSession: canStart
         )
+    }
+
+    /// Requests a short-lived signed URL for the hosted LiveVLM Plan Selection page (`/billing/plans`).
+    static func createBillingPlansURL(baseURL: String, token: String) async throws -> URL {
+        let base = try validatedBaseURL(baseURL)
+        var req = URLRequest(url: base.appendingPathComponent("v1/billing/portal"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("LiveVLM-Mac/0.1.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, resp) = try await apiSession.data(for: req)
+        try checkStatus(resp: resp, data: data)
+
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let urlStr = obj["plans_url"] as? String,
+              let plansURL = URL(string: urlStr),
+              let scheme = plansURL.scheme?.lowercased(),
+              let host = plansURL.host?.lowercased(),
+              scheme == "https" || (scheme == "http" && (host == "127.0.0.1" || host == "localhost"))
+        else {
+            throw CloudClientError.invalidResponse("Invalid plans URL returned.")
+        }
+        return plansURL
     }
 
     static func createCheckoutURL(baseURL: String, token: String, plan: String) async throws -> URL {
